@@ -341,3 +341,149 @@ def test_worker_routes_mixed_installed_policy_versions_after_restart(outbox):
         assert db.execute(
             "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'delivered'"
         ).fetchone()["n"] == 2
+
+
+def test_poison_intent_bounded_backoff_and_audited_dlq(outbox):
+    from psycopg.errors import CheckViolation
+
+    sample = alerts.event()
+    score(outbox, sample)
+    with alerts.connect(outbox) as db:
+        db.execute("ALTER TABLE evaluation_alerts ADD CHECK (false) NOT VALID")
+    for attempt in range(1, 4):
+        with alerts.connect(outbox) as db:
+            materializer = worker(db)
+            claim = materializer.claim()
+            assert claim is not None and claim.event_id == sample.event_id
+            with pytest.raises(CheckViolation):
+                materializer.materialize(claim)
+            materializer.record_failure(claim)
+            with pytest.raises(AlertLeaseLost):
+                materializer.record_failure(claim)
+            assert materializer.claim() is None
+            row = db.execute(
+                "SELECT state, attempts, failure_category, lease_token FROM shadow_alert_delivery"
+            ).fetchone()
+            assert row == {
+                "state": "pending" if attempt < 3 else "dead_letter",
+                "attempts": attempt, "failure_category": "materialization_failed",
+                "lease_token": None,
+            }
+            if attempt < 3:
+                # Deterministic virtual passage of the backoff deadline.
+                db.execute("UPDATE shadow_alert_delivery SET available_at = clock_timestamp()")
+    with alerts.connect(outbox) as db:
+        assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 0
+        assert count(db, "shadow_evaluations") == count(db, "shadow_alert_intents") == 1
+        assert db.execute(
+            "SELECT action, reason FROM security_audit_events WHERE action = 'alert.dead_letter'"
+        ).fetchall() == [{"action": "alert.dead_letter", "reason": "materialization_failed"}]
+    assert score(outbox, sample).effective_action is DecisionAction.NO_ACTION_SHADOW
+    # Another decision must still commit despite the poison terminal intent.
+    assert score(outbox, alerts.event()).effective_action is DecisionAction.NO_ACTION_SHADOW
+
+
+def test_expired_final_lease_is_not_reclaimed_and_dlq_audit_is_atomic(outbox):
+    from psycopg.errors import CheckViolation
+
+    sample = alerts.event()
+    score(outbox, sample)
+    for attempt in range(1, 4):
+        with alerts.connect(outbox) as db:
+            claim = worker(db).claim()
+            assert claim is not None
+            db.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE lease_token = %s", (claim.token,),
+            )
+    with alerts.connect(outbox) as db:
+        db.execute(
+            "ALTER TABLE security_audit_events ADD CONSTRAINT deny_dlq"
+            " CHECK (action <> 'alert.dead_letter') NOT VALID"
+        )
+    with alerts.connect(outbox) as db:
+        materializer = worker(db)
+        with pytest.raises(CheckViolation):
+            materializer.claim()
+        row = db.execute(
+            "SELECT state, attempts, lease_token FROM shadow_alert_delivery"
+        ).fetchone()
+        assert row == {"state": "pending", "attempts": 3, "lease_token": claim.token}
+        db.execute("ALTER TABLE security_audit_events DROP CONSTRAINT deny_dlq")
+    assert score(outbox, sample).effective_action is DecisionAction.NO_ACTION_SHADOW
+    with alerts.connect(outbox) as db:
+        materializer = worker(db)
+        assert materializer.claim() is None
+        with pytest.raises(AlertLeaseLost):
+            materializer.materialize(claim)
+        with pytest.raises(AlertLeaseLost):
+            materializer.record_failure(claim)
+        assert materializer.claim() is None
+        row = db.execute(
+            "SELECT state, attempts, failure_category, lease_token FROM shadow_alert_delivery"
+        ).fetchone()
+        assert row == {
+            "state": "dead_letter", "attempts": 3,
+            "failure_category": "lease_expired", "lease_token": None,
+        }
+        assert db.execute(
+            "SELECT reason FROM security_audit_events WHERE action = 'alert.dead_letter'"
+        ).fetchall() == [{"reason": "lease_expired"}]
+        assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 0
+
+
+@pytest.mark.parametrize("failure", ["revoked", "unavailable", "changed_identity"])
+def test_materializer_final_authority_loss_rolls_back_effect_and_ack(outbox, failure):
+    from gasha.security.access import CredentialRejected
+
+    sample = alerts.event()
+    score(outbox, sample)
+    identity = alerts.principal()
+    with alerts.connect(outbox) as db:
+        claim = worker(db).claim()
+        assert claim is not None
+        before = count(db, "security_audit_events")
+        db.commit()
+        calls = 0
+
+        def credential():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return identity
+            assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 1
+            assert db.execute(
+                "SELECT state FROM shadow_alert_delivery"
+            ).fetchone()["state"] == "delivered"
+            if failure == "revoked":
+                raise CredentialRejected("revoked synthetic credential")
+            if failure == "unavailable":
+                raise RuntimeError("synthetic verifier unavailable")
+            return replace(identity, subject="changed-synthetic-subject")
+
+        expected = {
+            "revoked": CredentialRejected,
+            "unavailable": RuntimeError,
+            "changed_identity": ValueError,
+        }[failure]
+        with pytest.raises(expected):
+            worker(db, credential=credential).materialize(claim)
+        assert calls == 2
+        row = db.execute(
+            "SELECT state, attempts, lease_token FROM shadow_alert_delivery"
+        ).fetchone()
+        assert row == {"state": "pending", "attempts": 1, "lease_token": claim.token}
+        assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 0
+        assert count(db, "security_audit_events") == before
+        for table in (
+            "fraud_decision_audit", "shadow_evaluations",
+            "evaluation_alert_policy_provenance", "shadow_alert_intents",
+        ):
+            assert count(db, table) == 1
+        db.commit()
+        worker(db).materialize(claim)
+        assert worker(db).claim() is None
+        assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 1
+        assert db.execute(
+            "SELECT count(*) AS n FROM security_audit_events WHERE action = 'alert.generate'"
+        ).fetchone()["n"] == 1
