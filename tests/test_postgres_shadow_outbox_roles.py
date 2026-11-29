@@ -1473,3 +1473,129 @@ def test_restricted_worker_reads_only_verified_locked_case_history(claim_outbox)
         assert db.info.transaction_status.name == "IDLE"
         with intents.alerts.connect(schema_name) as admin:
             assert {table: intents.count(admin, table) for table in tables} == before
+
+
+def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbox):
+    from hashlib import sha256
+
+    from psycopg import sql
+    from psycopg.errors import CheckViolation, InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    from gasha.cases.shadow_alert_worker import AlertClaim
+    from gasha.domain.models import DecisionAction
+
+    schema_name, connect, roles = claim_outbox
+    principal = intents.alerts.principal()
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    complete = "SELECT * FROM shadow_complete_claimed_alert(%s,%s,%s,%s,%s,%s,%s)"
+    with intents.alerts.connect(schema_name) as admin:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+    grant_claim(schema_name, roles["work_a"][0])
+    grant_claim(schema_name, roles["work_b"][0])
+    with connect("work_a") as db, connect("work_b") as foreign:
+        first = db.execute(CLAIM_SQL, claim_args()).fetchone()
+        other = foreign.execute(CLAIM_SQL, claim_args()).fetchone()
+        claim = AlertClaim("tenant-a", first["event_id"], first["lease_token"])
+        args = (claim.event_id, claim.token, *claim_args()[:3], principal.audit_actor, digest)
+        with pytest.raises(InsufficientPrivilege):
+            db.execute(complete, args)
+        with intents.alerts.connect(schema_name) as admin:
+            for role in ("work_a", "work_b"):
+                admin.execute(
+                    """INSERT INTO shadow_materializer_authority
+                       (binding_id, actor_ref, credential_digest, expires_at)
+                       SELECT binding_id, %s, %s, %s
+                       FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid""",
+                    (principal.audit_actor, digest, principal.expires_at, roles[role][0]),
+                )
+                for function in ("shadow_read_claimed_alert", "shadow_read_claimed_case_history"):
+                    admin.execute(sql.SQL(
+                        "GRANT EXECUTE ON FUNCTION {}(uuid,uuid,text,text,text) TO {}"
+                    ).format(sql.Identifier(function), sql.Identifier(roles[role][0])))
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION shadow_complete_claimed_alert"
+                    "(uuid,uuid,text,text,text,text,text) TO {}"
+                ).format(sql.Identifier(roles[role][0])))
+            admin.execute(
+                "ALTER TABLE security_audit_events ADD CONSTRAINT synthetic_audit_outage "
+                "CHECK (action <> 'alert.generate') NOT VALID"
+            )
+        with pytest.raises(InsufficientPrivilege):
+            db.execute(complete, (*args[:-2], "0" * 64, digest))
+        with pytest.raises(InsufficientPrivilege):
+            db.execute(complete, (*args[:-1], "0" * 64))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            foreign.execute(complete, args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            db.execute(complete, (args[0], uuid4(), *args[2:]))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            db.execute(complete, (other["event_id"], other["lease_token"], *args[2:]))
+        for table in ("evaluation_alerts", "analyst_case_events", "security_audit_events",
+                      "shadow_delivery_receipts", "shadow_materializer_authority"):
+            with pytest.raises(InsufficientPrivilege):
+                db.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
+        db.autocommit = False
+        worker = intents.worker(db, credential=lambda: principal)
+        canonical = (
+            "shadow_evaluations", "fraud_decision_audit",
+            "evaluation_alert_policy_provenance", "shadow_alert_intents",
+        )
+        effects = (
+            "evaluation_alerts", "analyst_case_events", "security_audit_events",
+            "shadow_delivery_receipts",
+        )
+        with intents.alerts.connect(schema_name) as admin:
+            before = {t: admin.execute(sql.SQL("SELECT * FROM {}").format(
+                sql.Identifier(t))).fetchall() for t in canonical}
+        with pytest.raises(CheckViolation):
+            worker.materialize_restricted(claim)
+        assert db.info.transaction_status.name == "IDLE"
+        with intents.alerts.connect(schema_name) as admin:
+            assert all(intents.count(admin, t) == 0 for t in effects)
+            assert all(admin.execute(sql.SQL("SELECT * FROM {}").format(
+                sql.Identifier(t))).fetchall() == before[t] for t in canonical)
+            assert admin.execute(
+                "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+                (claim.event_id,),
+            ).fetchone()["state"] == "pending"
+        second = intents.alerts.event()
+        assert intents.score(schema_name, second).effective_action is DecisionAction.NO_ACTION_SHADOW
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute("ALTER TABLE security_audit_events DROP CONSTRAINT synthetic_audit_outage")
+        # Explicit rollback after successful effect SQL must also leave no effects.
+        db.execute(complete, args).fetchone()
+        db.rollback()
+        with intents.alerts.connect(schema_name) as admin:
+            assert all(intents.count(admin, t) == 0 for t in effects)
+        case_id = worker.materialize_restricted(claim)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            worker.materialize_restricted(claim)
+        db.autocommit = True
+        next_row = db.execute(CLAIM_SQL, claim_args()).fetchone()
+        assert next_row["event_id"] == second.event_id
+        next_claim = AlertClaim("tenant-a", next_row["event_id"], next_row["lease_token"])
+        db.autocommit = False
+        assert worker.materialize_restricted(next_claim) == case_id
+        with intents.alerts.connect(schema_name) as admin:
+            assert intents.count(admin, "evaluation_alerts") == 2
+            assert intents.count(admin, "analyst_case_events") == 1
+            assert intents.count(admin, "shadow_delivery_receipts") == 2
+            assert intents.count(admin, "security_audit_events") == 3
+            assert intents.count(admin, "shadow_evaluations") == 3
+            assert admin.execute(
+                "SELECT DISTINCT case_id FROM evaluation_alerts"
+            ).fetchall() == [{"case_id": case_id}]
+            assert admin.execute(
+                """SELECT count(*) AS n FROM shadow_delivery_receipts r
+                   JOIN security_audit_events s ON
+                   (r.actor_ref, r.event_ref, r.attempt_ref, r.effect_xid) =
+                   (s.actor_ref, s.event_ref, s.attempt_ref, s.delivery_effect_xid)
+                   JOIN shadow_outbox_binding_history b
+                   ON b.binding_id = r.binding_id AND b.lifecycle = 'issued'
+                   WHERE r.tenant_id = 'tenant-a' AND b.tenant_id = r.tenant_id
+                   AND s.action = 'alert.generate' AND s.result = 'allowed'"""
+            ).fetchone()["n"] == 2
+            assert admin.execute(
+                "SELECT state FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
+            ).fetchone()["state"] == "pending"
