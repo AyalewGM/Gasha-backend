@@ -3,6 +3,8 @@
 Disposable fictional data only. No worker activation, Bank KPI or payment action.
 """
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
 from time import monotonic
 
 import pytest
@@ -27,7 +29,7 @@ def outbox(installation):
     return installation
 
 
-def score(outbox, sample, tenant="tenant-a"):
+def score(outbox, sample, tenant="tenant-a", policy=alerts.ALERT_POLICY):
     with alerts.connect(outbox) as db:
         db.execute("SET statement_timeout = '5s'")
         db.commit()
@@ -35,7 +37,7 @@ def score(outbox, sample, tenant="tenant-a"):
             {sample.tenant_id: alerts.POLICY},
             persistence=PostgresEvaluationPersistence(
                 db, tenant_ids=(tenant,),
-                intent_policy=AlertIntentPolicy(tenant, alerts.ALERT_POLICY),
+                intent_policy=AlertIntentPolicy(tenant, policy),
             ),
         ).evaluate(sample)
 
@@ -128,10 +130,10 @@ def test_legacy_evaluation_is_not_backfilled_and_intent_is_immutable(outbox):
         assert count(check, "shadow_evaluations") == 2
 
 
-def worker(db, tenant="tenant-a", credential=None):
+def worker(db, tenant="tenant-a", credential=None, policy=alerts.ALERT_POLICY):
     identity = alerts.principal(tenant=tenant)
     return PostgresShadowAlertWorker(
-        db, AlertIntentPolicy(tenant, alerts.ALERT_POLICY),
+        db, AlertIntentPolicy(tenant, policy),
         credential or (lambda: identity),
     )
 
@@ -206,3 +208,136 @@ def test_worker_foreign_credential_cannot_claim(outbox):
     with alerts.connect(outbox) as db:
         assert db.execute("SELECT attempts FROM shadow_alert_delivery").fetchone()["attempts"] == 0
         assert count(db, "evaluation_alerts") == 0
+
+
+def test_worker_rejects_repeatable_read_without_effect(outbox):
+    from psycopg import IsolationLevel
+
+    score(outbox, alerts.event())
+    with alerts.connect(outbox) as db:
+        baseline_audit = count(db, "security_audit_events")
+        db.commit()
+        db.isolation_level = IsolationLevel.REPEATABLE_READ
+        with pytest.raises(ValueError, match="read committed"):
+            worker(db).claim()
+        db.isolation_level = IsolationLevel.READ_COMMITTED
+        claim = worker(db).claim()
+        assert claim is not None
+        db.isolation_level = IsolationLevel.REPEATABLE_READ
+        with pytest.raises(ValueError, match="read committed"):
+            worker(db).materialize(claim)
+    with alerts.connect(outbox) as check:
+        row = check.execute("SELECT state, attempts FROM shadow_alert_delivery").fetchone()
+        assert row == {"state": "pending", "attempts": 1}
+        assert count(check, "evaluation_alerts") == count(check, "analyst_case_events") == 0
+        assert count(check, "security_audit_events") == baseline_audit
+
+
+@pytest.mark.parametrize("failure", ["revoked", "unavailable", "changed_identity"])
+def test_claim_reverifies_after_update_and_rolls_back_on_authority_loss(outbox, failure):
+    from gasha.security.access import CredentialRejected
+
+    score(outbox, alerts.event())
+    identity = alerts.principal()
+    calls = 0
+    with alerts.connect(outbox) as db:
+        def credential():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return identity
+            # Deterministically inject authority loss after the claim's SQL,
+            # before commit; the same transaction sees its tentative lease.
+            row = db.execute("SELECT attempts, lease_token FROM shadow_alert_delivery").fetchone()
+            assert row["attempts"] == 1 and row["lease_token"] is not None
+            if failure == "revoked":
+                raise CredentialRejected("revoked synthetic credential")
+            if failure == "unavailable":
+                raise RuntimeError("synthetic verifier unavailable")
+            return replace(identity, subject="changed-synthetic-subject")
+
+        expected = {
+            "revoked": CredentialRejected,
+            "unavailable": RuntimeError,
+            "changed_identity": ValueError,
+        }[failure]
+        with pytest.raises(expected):
+            worker(db, credential=credential).claim()
+        assert calls == 2
+    with alerts.connect(outbox) as check:
+        row = check.execute(
+            "SELECT state, attempts, lease_token, leased_until FROM shadow_alert_delivery"
+        ).fetchone()
+        assert row == {
+            "state": "pending", "attempts": 0, "lease_token": None, "leased_until": None,
+        }
+        assert count(check, "evaluation_alerts") == count(check, "analyst_case_events") == 0
+        assert count(check, "shadow_evaluations") == 1
+
+
+def test_concurrent_workers_materialize_same_group_once(outbox):
+    for sample in (alerts.event(), alerts.event()):
+        score(outbox, sample)
+    both_claimed = Barrier(2, timeout=10)
+
+    def drain_one():
+        with alerts.connect(outbox) as db:
+            db.execute("SET statement_timeout = '10s'")
+            db.commit()
+            materializer = worker(db)
+            claim = materializer.claim()
+            assert claim is not None
+            both_claimed.wait()
+            materializer.materialize(claim)
+            return claim.event_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(drain_one) for _ in range(2)]
+        assert len({future.result(timeout=20) for future in futures}) == 2
+    # A subsequent alert in the same group must also attach successfully.
+    score(outbox, alerts.event())
+    with alerts.connect(outbox) as db:
+        materializer = worker(db)
+        claim = materializer.claim()
+        assert claim is not None
+        materializer.materialize(claim)
+        assert materializer.claim() is None
+        assert count(db, "evaluation_alerts") == 3
+        assert count(db, "analyst_case_events") == 1
+        assert db.execute(
+            "SELECT count(DISTINCT case_id) AS n FROM evaluation_alerts"
+        ).fetchone()["n"] == 1
+        assert db.execute(
+            "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'delivered'"
+        ).fetchone()["n"] == 3
+
+
+def test_worker_routes_mixed_installed_policy_versions_after_restart(outbox):
+    next_policy = replace(alerts.ALERT_POLICY, version="synthetic-alerts-v2")
+    alerts.install_policy(outbox, next_policy)
+    older, newer = alerts.event(), alerts.event()
+    score(outbox, older)
+    score(outbox, newer, policy=next_policy)
+
+    with alerts.connect(outbox) as db:
+        new_worker = worker(db, policy=next_policy)
+        claim = new_worker.claim()
+        assert claim is not None and claim.event_id == newer.event_id
+        new_worker.materialize(claim)
+        assert new_worker.claim() is None
+        old_row = db.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
+            (older.event_id,),
+        ).fetchone()
+        assert old_row == {"state": "pending", "attempts": 0}
+    # A separately authorized worker pinned to the old installation drains it.
+    with alerts.connect(outbox) as db:
+        old_worker = worker(db)
+        claim = old_worker.claim()
+        assert claim is not None and claim.event_id == older.event_id
+        old_worker.materialize(claim)
+        assert old_worker.claim() is None
+        assert count(db, "evaluation_alerts") == 2
+        assert db.execute(
+            "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'delivered'"
+        ).fetchone()["n"] == 2
