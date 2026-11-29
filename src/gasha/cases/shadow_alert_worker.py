@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 from gasha.cases.evaluation_alerts import (
@@ -15,13 +16,16 @@ from gasha.cases.evaluation_alerts import (
 from gasha.decision.audit import audit_record
 from gasha.domain.models import FraudDecision
 from gasha.orchestration import ShadowEvaluationRecord
-from gasha.postgres import Connection
+from gasha.postgres import Connection, Cursor
 from gasha.postgres_evaluations import (
     AlertIntentPolicy,
     _persist_alert_intent,
     _verify_alert_policy_provenance,
 )
-from gasha.security.access import TrustedPrincipal
+from gasha.security.access import TrustedPrincipal, tenant_audit_ref
+
+# Fixed, versioned synthetic retry policy; changing it requires a ledger migration.
+MAX_ATTEMPTS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +74,105 @@ class PostgresShadowAlertWorker:
         writer.require_current_principal()
         return writer
 
+    @staticmethod
+    def _audit_terminal(
+        cursor: Cursor, writer: PostgresEvaluationAlertWriter, event_id: str, category: str,
+    ) -> None:
+        # Correlate to the intent identity without trusting a potentially poison
+        # payload or retaining exception text. Context identifies the pinned policy.
+        event_ref = sha256(json.dumps(
+            ["gasha-alert-v1", writer.tenant_id, event_id], separators=(",", ":"),
+        ).encode()).hexdigest()
+        cursor.execute(
+            """INSERT INTO security_audit_events (
+                   occurred_at, action, result, actor_ref, tenant_ref,
+                   reason, attempt_ref, event_ref, context_ref
+               ) VALUES (clock_timestamp(), %s, %s, %s, %s, %s, %s, %s, %s)""",
+            ("alert.dead_letter", "allowed", writer.principal.audit_actor,
+             tenant_audit_ref(writer.tenant_id), category, uuid4().hex,
+             event_ref, alert_policy_digest(writer.policy)),
+        )
+
+    def _reap_final_lease(
+        self, cursor: Cursor, writer: PostgresEvaluationAlertWriter,
+    ) -> None:
+        """Retire at most one expired final lease per poll; never re-claim it."""
+        policy = writer.policy
+        cursor.execute(
+            """WITH candidate AS (
+                 SELECT d.tenant_id, d.event_id FROM shadow_alert_delivery d
+                 JOIN shadow_alert_intents i USING (tenant_id, event_id)
+                 WHERE d.tenant_id = %s AND i.qualified AND d.state = 'pending'
+                   AND i.intent_json->>'policy_id' = %s
+                   AND i.intent_json->>'policy_version' = %s
+                   AND i.intent_json->>'policy_digest' = %s
+                   AND d.attempts = %s AND d.leased_until <= clock_timestamp()
+                 ORDER BY d.leased_until, d.event_id
+                 LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+               )
+               UPDATE shadow_alert_delivery d
+               SET state = 'dead_letter', failure_category = 'lease_expired',
+                   lease_token = NULL, leased_until = NULL
+               FROM candidate c
+               WHERE d.tenant_id = c.tenant_id AND d.event_id = c.event_id
+               RETURNING d.event_id""",
+            (writer.tenant_id, policy.policy_id, policy.version,
+             alert_policy_digest(policy), MAX_ATTEMPTS),
+        )
+        row = cursor.fetchone()
+        if row is not None:
+            self._audit_terminal(cursor, writer, str(row["event_id"]), "lease_expired")
+
+    def record_failure(self, claim: AlertClaim) -> None:
+        """After a rolled-back effect, release a live fence with bounded backoff.
+
+        The final failed attempt commits its redacted audit and DLQ state together.
+        A caller must never pass exception messages or mark a stale claim failed.
+        If the verifier/database is unavailable the lease remains recoverable.
+        """
+        writer = self._writer()
+        if type(claim) is not AlertClaim or claim.tenant_id != writer.tenant_id:
+            raise ValueError("alert claim outside worker tenant")
+        policy = writer.policy
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute("SHOW transaction_isolation", ())
+                if cursor.fetchone() != {"transaction_isolation": "read committed"}:
+                    raise ValueError("alert worker requires read committed isolation")
+                cursor.execute(
+                    """UPDATE shadow_alert_delivery d
+                       SET state = CASE WHEN d.attempts = %s THEN 'dead_letter'
+                                        ELSE 'pending' END,
+                           failure_category = 'materialization_failed',
+                           available_at = clock_timestamp() +
+                               power(2, d.attempts) * interval '1 second',
+                           lease_token = NULL, leased_until = NULL
+                       FROM shadow_alert_intents i
+                       WHERE d.tenant_id = i.tenant_id AND d.event_id = i.event_id
+                         AND d.tenant_id = %s AND d.event_id = %s AND d.lease_token = %s
+                         AND d.state = 'pending' AND d.leased_until > clock_timestamp()
+                         AND d.attempts BETWEEN 1 AND %s AND i.qualified
+                         AND i.intent_json->>'policy_id' = %s
+                         AND i.intent_json->>'policy_version' = %s
+                         AND i.intent_json->>'policy_digest' = %s
+                       RETURNING d.state""",
+                    (MAX_ATTEMPTS, writer.tenant_id, str(claim.event_id), str(claim.token),
+                     MAX_ATTEMPTS, policy.policy_id, policy.version, alert_policy_digest(policy)),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise AlertLeaseLost("delivery fence lost before failure recording")
+                if row["state"] == "dead_letter":
+                    self._audit_terminal(
+                        cursor, writer, str(claim.event_id), "materialization_failed",
+                    )
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during failure recording")
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+
     def claim(self) -> AlertClaim | None:
         """Claim only committed qualified intents; expired claims may be reclaimed."""
         writer = self._writer()
@@ -81,6 +184,7 @@ class PostgresShadowAlertWorker:
                 cursor.execute("SHOW transaction_isolation", ())
                 if cursor.fetchone() != {"transaction_isolation": "read committed"}:
                     raise ValueError("alert worker requires read committed isolation")
+                self._reap_final_lease(cursor, writer)
                 cursor.execute(
                     """WITH candidate AS (
                          SELECT d.tenant_id, d.event_id
@@ -90,6 +194,7 @@ class PostgresShadowAlertWorker:
                            AND i.intent_json->>'policy_id' = %s
                            AND i.intent_json->>'policy_version' = %s
                            AND i.intent_json->>'policy_digest' = %s
+                           AND d.attempts < %s
                            AND d.available_at <= clock_timestamp()
                            AND (d.leased_until IS NULL OR d.leased_until <= clock_timestamp())
                          ORDER BY d.available_at, d.event_id
@@ -103,7 +208,7 @@ class PostgresShadowAlertWorker:
                        WHERE d.tenant_id = c.tenant_id AND d.event_id = c.event_id
                        RETURNING d.event_id""",
                     (tenant, policy.policy_id, policy.version, alert_policy_digest(policy),
-                     str(token), self._lease_seconds),
+                     MAX_ATTEMPTS, str(token), self._lease_seconds),
                 )
                 row = cursor.fetchone()
             # Reverify after SQL, immediately before commit. The external
