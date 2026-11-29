@@ -270,3 +270,134 @@ def test_initial_delivery_policy_matches_immutable_qualification(restricted_outb
                 "ALTER TABLE shadow_alert_delivery ENABLE TRIGGER "
                 "shadow_alert_delivery_initial_only"
             )
+
+@pytest.fixture
+def claim_outbox(restricted_outbox):
+    from psycopg import sql
+
+    schema_name, connect, roles = restricted_outbox
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(
+            (intents.alerts.MIGRATIONS.parent / "shadow_outbox_claim.sql").read_text()
+        )
+        admin.commit()
+    return schema_name, connect, roles
+
+
+CLAIM_SQL = "SELECT * FROM shadow_claim_alert(%s, %s, %s, %s)"
+
+
+def grant_claim(schema_name, role):
+    from psycopg import sql
+
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_claim_alert(text,text,text,integer) TO {}"
+        ).format(sql.Identifier(role)))
+
+
+def claim_args():
+    from gasha.cases.evaluation_alerts import alert_policy_digest
+
+    policy = intents.alerts.ALERT_POLICY
+    return (policy.policy_id, policy.version, alert_policy_digest(policy), 30)
+
+
+def test_claim_default_deny_and_misgranted_scorer(claim_outbox):
+    from psycopg.errors import InsufficientPrivilege
+
+    schema_name, connect, roles = claim_outbox
+    with intents.alerts.connect(schema_name) as admin:
+        before = admin.execute("SELECT * FROM shadow_alert_delivery ORDER BY tenant_id").fetchall()
+    with connect("work_a") as worker:
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(CLAIM_SQL, claim_args())
+    grant_claim(schema_name, roles["score_a"][0])
+    with connect("score_a") as scorer:
+        with pytest.raises(InsufficientPrivilege):
+            scorer.execute(CLAIM_SQL, claim_args())
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall() == before
+
+
+def test_claim_pinned_policy_and_session_tenant(claim_outbox):
+    from psycopg.errors import InvalidParameterValue
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    grant_claim(schema_name, roles["work_b"][0])
+    with intents.alerts.connect(schema_name) as admin:
+        evidence = {
+            table: admin.execute(f"SELECT * FROM {table} ORDER BY tenant_id, event_id").fetchall()
+            for table in (
+                "shadow_evaluations", "fraud_decision_audit",
+                "evaluation_alert_policy_provenance", "shadow_alert_intents",
+            )
+        }
+        audit_before = intents.count(admin, "security_audit_events")
+        a, b = admin.execute(
+            "SELECT event_id FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall()
+    args = claim_args()
+    with connect("work_a") as worker:
+        worker.execute("SELECT set_config('gasha.tenant_id', 'tenant-b', false)")
+        assert worker.execute(CLAIM_SQL, (*args[:2], "0" * 64, 30)).fetchall() == []
+        with pytest.raises(InvalidParameterValue):
+            worker.execute(CLAIM_SQL, (*args[:3], 301))
+        first = worker.execute(CLAIM_SQL, args).fetchone()
+        assert first["event_id"] == a["event_id"]
+        assert first["lease_token"] is not None
+        assert worker.execute(CLAIM_SQL, args).fetchall() == []
+    with connect("work_b") as worker:
+        second = worker.execute(CLAIM_SQL, args).fetchone()
+        assert second["event_id"] == b["event_id"]
+        assert second["lease_token"] != first["lease_token"]
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall() == [{"state": "pending", "attempts": 1}] * 2
+        for table, rows in evidence.items():
+            assert admin.execute(
+                f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+            ).fetchall() == rows
+        assert intents.count(admin, "security_audit_events") == audit_before
+        assert intents.count(admin, "evaluation_alerts") == 0
+        assert intents.count(admin, "analyst_case_events") == 0
+
+
+def test_claim_recovery_cap_and_revocation(claim_outbox):
+    from psycopg.errors import InsufficientPrivilege
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    with connect("work_a") as worker:
+        tokens = set()
+        for attempt in range(1, 4):
+            claim = worker.execute(CLAIM_SQL, claim_args()).fetchone()
+            assert claim["lease_token"] not in tokens
+            tokens.add(claim["lease_token"])
+            with intents.alerts.connect(schema_name) as admin:
+                assert admin.execute(
+                    "SELECT attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+                ).fetchone()["attempts"] == attempt
+                admin.execute(
+                    "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                    " WHERE tenant_id = 'tenant-a'"
+                )
+        assert worker.execute(CLAIM_SQL, claim_args()).fetchall() == []
+        with intents.alerts.connect(schema_name) as admin:
+            before = admin.execute("SELECT * FROM shadow_alert_delivery ORDER BY tenant_id").fetchall()
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["work_a"][0],),
+            )
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(CLAIM_SQL, claim_args())
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall() == before
+        assert intents.count(admin, "evaluation_alerts") == 0
+        assert intents.count(admin, "analyst_case_events") == 0
