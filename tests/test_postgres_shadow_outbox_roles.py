@@ -1001,11 +1001,11 @@ def test_claimed_canonical_input_is_owner_fenced_and_read_only(claim_outbox):
             owner.execute(READ_CLAIM_SQL, new_args)
 
 
-def test_delivery_commit_requires_same_transaction_alert_case_and_audit(restricted_outbox):
+def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
     """Optional DB guard rejects fabricated delivery and accepts canonical worker effects."""
     from psycopg.errors import CheckViolation
 
-    schema_name, _, _ = restricted_outbox
+    schema_name = outbox
     with intents.alerts.connect(schema_name) as admin:
         admin.execute(
             (intents.alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
