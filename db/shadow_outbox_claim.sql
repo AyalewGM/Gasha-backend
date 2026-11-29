@@ -454,3 +454,116 @@ $claimed$;
 REVOKE ALL ON FUNCTION shadow_read_claimed_alert(uuid,uuid,text,text,text) FROM PUBLIC;
 -- No runtime grant. The eventual effect operation must not accept caller
 -- assertions that these bytes were validated or that a case/audit exists.
+
+
+-- First controlled case-selection step for the restricted delivery writer.
+-- No caller-provided group, case, tenant, or policy provenance. Locks are
+-- transaction-scoped: the eventual effect writer must use this operation
+-- inside its own transaction, not trust a prior selection from a caller.
+-- The ASCII tenant restriction preserves the existing Python case-lock JSON
+-- byte encoding; non-ASCII installation support requires shared encoding.
+CREATE FUNCTION shadow_lock_claimed_case(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text
+) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $case_selection$
+DECLARE
+    intent jsonb;
+    bound_tenant text;
+    group_key text;
+    candidates uuid[];
+    selected uuid;
+    latest_operation text;
+BEGIN
+    SELECT r.intent_json INTO STRICT intent
+    FROM shadow_read_claimed_alert(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest
+    ) r;
+    bound_tenant := intent->>'tenant_id';
+    group_key := intent->>'group_ref';
+    IF bound_tenant IS NULL OR bound_tenant COLLATE "C" !~ '^[ -~]+$'
+       OR group_key IS NULL OR group_key !~ '^[0-9a-f]{64}$'
+       OR intent->>'event_id' IS DISTINCT FROM p_event_id::text
+       OR NOT EXISTS (
+           SELECT 1 FROM shadow_outbox_role_bindings b
+           WHERE b.role_oid = session_user::regrole::oid
+             AND b.lane = 'materializer' AND b.tenant_id = bound_tenant
+       ) THEN
+        RAISE EXCEPTION 'invalid canonical case lock identity' USING ERRCODE = '55000';
+    END IF;
+
+    -- Same group lock and candidate definition as the canonical Python
+    -- writer. Do not silently choose one of multiple open cases.
+    PERFORM pg_advisory_xact_lock(hashtextextended(group_key, 0));
+    SELECT array_agg(candidate.case_id) INTO candidates FROM (
+        SELECT DISTINCT a.case_id
+        FROM evaluation_alerts a
+        JOIN analyst_case_events initial
+          ON initial.tenant_id = a.tenant_id AND initial.case_id = a.case_id
+         AND initial.revision = 1 AND initial.source_event_id = a.event_id
+         AND initial.source_context_ref = a.context_ref
+        JOIN LATERAL (
+            SELECT c.event_json->>'operation' AS operation
+            FROM analyst_case_events c
+            WHERE c.tenant_id = a.tenant_id AND c.case_id = a.case_id
+            ORDER BY c.revision DESC LIMIT 1
+        ) latest ON latest.operation IN ('create', 'triage', 'assign')
+        WHERE a.tenant_id = bound_tenant AND a.group_ref = group_key
+        LIMIT 2
+    ) candidate;
+    IF cardinality(candidates) > 1 THEN
+        RAISE EXCEPTION 'multiple open cases for alert group' USING ERRCODE = '55000';
+    END IF;
+    selected := candidates[1];
+    IF selected IS NOT NULL THEN
+        -- Match lock_case_history's compact JSON on the supported tenant
+        -- encoding; serialize with concurrent analyst transitions.
+        PERFORM pg_advisory_xact_lock(hashtextextended(
+            format('["gasha-case-v1",%s,"%s"]', to_json(bound_tenant)::text, selected), 0));
+        SELECT c.event_json->>'operation' INTO latest_operation
+        FROM analyst_case_events c
+        WHERE c.tenant_id = bound_tenant AND c.case_id = selected
+        ORDER BY c.revision DESC LIMIT 1;
+        IF latest_operation IS NULL THEN
+            RAISE EXCEPTION 'selected case history missing' USING ERRCODE = '55000';
+        ELSIF latest_operation NOT IN ('create', 'triage', 'assign') THEN
+            selected := NULL;
+        ELSIF NOT EXISTS (
+            SELECT 1 FROM analyst_case_events initial
+            JOIN evaluation_alerts root
+              ON (root.tenant_id, root.case_id, root.event_id, root.context_ref) =
+                 (initial.tenant_id, initial.case_id, initial.source_event_id,
+                  initial.source_context_ref)
+            JOIN evaluation_alert_policy_provenance p
+              ON (p.tenant_id, p.event_id) = (root.tenant_id, root.event_id)
+            WHERE initial.tenant_id = bound_tenant AND initial.case_id = selected
+              AND initial.revision = 1 AND initial.event_json->>'operation' = 'create'
+              AND root.group_ref = group_key AND root.policy_version = p_policy_version
+              AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+              AND p.content_digest = p_policy_digest
+        ) THEN
+            RAISE EXCEPTION 'selected case policy provenance mismatch' USING ERRCODE = '55000';
+        END IF;
+    END IF;
+    -- Waiting on group/case locks can outlive the lease. Re-read the live
+    -- owner fence after all waits; do not lock canonical scoring rows.
+    PERFORM 1 FROM shadow_read_claimed_alert(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+    RETURN selected;
+END;
+$case_selection$;
+
+DO $case_selection$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_lock_claimed_case(uuid,uuid,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$case_selection$;
+REVOKE ALL ON FUNCTION shadow_lock_claimed_case(uuid,uuid,text,text,text) FROM PUBLIC;
+-- No runtime grant or effect mutation. Full typed history validation and
+-- restricted atomic create/alert/audit/ack remain required before activation.
