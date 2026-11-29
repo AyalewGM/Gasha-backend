@@ -227,10 +227,10 @@ class PostgresShadowAlertWorker:
             # before any SQL effects or transaction-local settings.
             writer = self._writer()
             with self._connection.cursor() as cursor:
-                cursor.execute("SET LOCAL statement_timeout = '15000ms'")
-                cursor.execute("SET LOCAL lock_timeout = '5000ms'")
+                cursor.execute("SET LOCAL statement_timeout = '15000ms'", ())
+                cursor.execute("SET LOCAL lock_timeout = '5000ms'", ())
                 cursor.execute(
-                    "SET LOCAL idle_in_transaction_session_timeout = '20000ms'"
+                    "SET LOCAL idle_in_transaction_session_timeout = '20000ms'", (),
                 )
             record, history = self.read_claimed_delivery(claim)
             if self._writer().principal != writer.principal:
