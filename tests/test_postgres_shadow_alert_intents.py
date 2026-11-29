@@ -119,9 +119,8 @@ def test_legacy_evaluation_is_not_backfilled_and_intent_is_immutable(outbox):
         score(outbox, legacy)
     sample = alerts.event()
     score(outbox, sample)
-    with pytest.raises(RaiseException, match="immutable"):
-        with alerts.connect(outbox) as db:
-            db.execute("UPDATE shadow_alert_intents SET qualified = false")
+    with pytest.raises(RaiseException, match="immutable"), alerts.connect(outbox) as db:
+        db.execute("UPDATE shadow_alert_intents SET qualified = false")
     with alerts.connect(outbox) as check:
         assert count(check, "shadow_alert_intents") == 1
         assert count(check, "shadow_evaluations") == 2
