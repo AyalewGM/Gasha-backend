@@ -1128,3 +1128,108 @@ def test_delivery_guard_rejects_wrong_tenant_alert_audit(outbox):
             "SELECT count(*) AS n FROM security_audit_events "
             "WHERE action = 'alert.generate'"
         ).fetchone()["n"] == 0
+
+
+def test_delivery_guard_accepts_canonical_case_reuse(outbox):
+    first, second = intents.alerts.event(), intents.alerts.event()
+    for sample in (first, second):
+        intents.score(outbox, sample)
+    with intents.alerts.connect(outbox) as admin:
+        admin.execute(
+            (intents.alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
+        )
+    with intents.alerts.connect(outbox) as db:
+        worker = intents.worker(db)
+        for _ in range(2):
+            claim = worker.claim()
+            assert claim is not None
+            worker.materialize(claim)
+        assert worker.claim() is None
+    with intents.alerts.connect(outbox) as db:
+        assert intents.count(db, "evaluation_alerts") == 2
+        assert intents.count(db, "analyst_case_events") == 1
+        assert db.execute(
+            "SELECT count(DISTINCT case_id) AS n FROM evaluation_alerts"
+        ).fetchone()["n"] == 1
+        assert db.execute(
+            "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'delivered'"
+        ).fetchone()["n"] == 2
+
+
+@pytest.mark.parametrize("fault", ["wrong_group_case", "duplicate_audit"])
+def test_delivery_guard_rejects_case_or_audit_effect_mismatch(outbox, fault):
+    """A same-tenant case alone or a duplicated audit is not delivery proof."""
+    from psycopg.errors import CheckViolation
+
+    alerts = intents.alerts
+    if fault == "wrong_group_case":
+        inbound = alerts.inbound_for(alerts.envelope())
+        inbound.payload = {
+            **inbound.payload,
+            "device_id": "unrelated-synthetic-device",
+            "intelligence": alerts.IntelligenceSnapshot(device_session_risk=0.91).model_dump(),
+        }
+        unrelated = alerts.IngestionService(
+            {inbound.source_system: alerts.ReferenceJsonAdapter()}
+        ).ingest(inbound).envelope
+        assert unrelated is not None
+        alerts.evaluate(outbox, unrelated)
+    sample = alerts.event()
+    intents.score(outbox, sample)
+    with alerts.connect(outbox) as admin:
+        admin.execute(
+            (alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
+        )
+        if fault == "wrong_group_case":
+            admin.execute("""
+                CREATE FUNCTION redirect_synthetic_case()
+                RETURNS trigger LANGUAGE plpgsql AS $body$
+                BEGIN
+                    SELECT case_id INTO NEW.case_id FROM evaluation_alerts LIMIT 1;
+                    RETURN NEW;
+                END;
+                $body$;
+                CREATE TRIGGER redirect_alert
+                BEFORE INSERT ON evaluation_alerts
+                FOR EACH ROW EXECUTE FUNCTION redirect_synthetic_case();
+            """)
+        else:
+            admin.execute("""
+                CREATE FUNCTION duplicate_synthetic_alert_audit()
+                RETURNS trigger LANGUAGE plpgsql AS $body$
+                BEGIN
+                    IF pg_trigger_depth() = 1 THEN
+                        INSERT INTO security_audit_events (
+                            occurred_at, action, result, actor_ref, tenant_ref,
+                            reason, attempt_ref, event_ref, context_ref
+                        ) VALUES (
+                            NEW.occurred_at, NEW.action, NEW.result, NEW.actor_ref,
+                            NEW.tenant_ref, NEW.reason, replace(gen_random_uuid()::text, '-', ''),
+                            NEW.event_ref, NEW.context_ref
+                        );
+                    END IF;
+                    RETURN NEW;
+                END;
+                $body$;
+                CREATE TRIGGER duplicate_alert_audit
+                AFTER INSERT ON security_audit_events
+                FOR EACH ROW WHEN (NEW.action = 'alert.generate')
+                EXECUTE FUNCTION duplicate_synthetic_alert_audit();
+            """)
+        tables = (
+            "shadow_evaluations", "fraud_decision_audit", "shadow_alert_intents",
+            "evaluation_alerts", "analyst_case_events", "security_audit_events",
+        )
+        before = {table: intents.count(admin, table) for table in tables}
+    with alerts.connect(outbox) as db:
+        worker = intents.worker(db)
+        claim = worker.claim()
+        assert claim is not None and claim.event_id == sample.event_id
+        with pytest.raises(CheckViolation):
+            worker.materialize(claim)
+    with alerts.connect(outbox) as db:
+        assert db.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+            (sample.event_id,),
+        ).fetchone()["state"] == "pending"
+        assert {table: intents.count(db, table) for table in tables} == before
