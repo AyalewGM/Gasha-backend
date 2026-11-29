@@ -38,6 +38,8 @@ BEGIN
         '     WHERE s.action = ''alert.generate'' '
         '       AND s.result = ''allowed'' '
         '       AND s.context_ref = a.context_ref '
+        '       AND s.tenant_ref = encode(pg_catalog.sha256('
+        '           pg_catalog.convert_to(a.tenant_id, ''UTF8'')), ''hex'') '
         '       AND s.xmin::text = ($3 %% 4294967296)::text'
         '  )'
         ')', TG_TABLE_SCHEMA
