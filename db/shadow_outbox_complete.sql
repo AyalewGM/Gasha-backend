@@ -217,3 +217,48 @@ REVOKE ALL ON FUNCTION shadow_complete_claimed_alert(uuid,uuid,text,text,text,te
 -- No application/runtime EXECUTE or table grants. The Python adapter must
 -- validate the typed scoring record and locked case history and reverify the
 -- external credential before commit. Direct EXECUTE is a synthetic test only.
+
+-- Owner-only PG16 watchdog primitive. The caller must be an independently
+-- controlled database operator with signal permission, never a worker.
+-- No scheduling, runtime grants or total-revocation SLA is implied here.
+-- A fresh snapshot and a dedicated binding constrain the signal target.
+CREATE FUNCTION shadow_terminate_overdue_materializer(
+    p_binding_id uuid, p_max_age_seconds integer
+) RETURNS TABLE (terminated_pid integer, terminated boolean)
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $watchdog$
+BEGIN
+    IF p_binding_id IS NULL OR p_max_age_seconds IS NULL
+       OR p_max_age_seconds NOT BETWEEN 1 AND 30 THEN
+        RAISE EXCEPTION 'invalid materializer deadline' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_stat_clear_snapshot();
+    RETURN QUERY
+    SELECT s.pid, pg_terminate_backend(s.pid, 1000)
+    FROM pg_stat_activity s
+    JOIN shadow_outbox_role_bindings b ON b.role_oid = s.usesysid
+    JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
+    JOIN pg_roles r ON r.oid = b.role_oid
+    WHERE b.binding_id = p_binding_id AND b.lane = 'materializer'
+      AND s.datname = current_database() AND s.backend_type = 'client backend'
+      AND s.pid <> pg_backend_pid()
+      AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+          OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+      AND (
+          a.expires_at <= clock_timestamp()
+          OR s.xact_start <= clock_timestamp() - make_interval(secs => p_max_age_seconds)
+      );
+END;
+$watchdog$;
+DO $watchdog$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_terminate_overdue_materializer(uuid,integer) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$watchdog$;
+REVOKE ALL ON FUNCTION shadow_terminate_overdue_materializer(uuid,integer) FROM PUBLIC;
+-- The operator must also fence new checkouts/logins and retire authority.
+-- Signalling is not a commit barrier and can race a commit already underway.
