@@ -999,3 +999,49 @@ def test_claimed_canonical_input_is_owner_fenced_and_read_only(claim_outbox):
             )
         with pytest.raises(InsufficientPrivilege):
             owner.execute(READ_CLAIM_SQL, new_args)
+
+
+def test_delivery_commit_requires_same_transaction_alert_case_and_audit(restricted_outbox):
+    """Optional DB guard rejects fabricated delivery and accepts canonical worker effects."""
+    from psycopg.errors import CheckViolation
+
+    schema_name, _, _ = restricted_outbox
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(
+            (intents.alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
+        )
+    with pytest.raises(CheckViolation), intents.alerts.connect(schema_name) as db:
+        # The owner can mutate the ledger in this disposable test, but cannot
+        # bypass the deferred consistency check at transaction commit.
+        db.execute(
+            "UPDATE shadow_alert_delivery "
+            "SET state = 'delivered', delivered_at = clock_timestamp() "
+            "WHERE tenant_id = 'tenant-a'"
+        )
+    with intents.alerts.connect(schema_name) as db:
+        assert db.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+        ).fetchone()["state"] == "pending"
+        assert intents.count(db, "evaluation_alerts") == 0
+        assert intents.count(db, "analyst_case_events") == 0
+        assert db.execute(
+            "SELECT count(*) AS n FROM security_audit_events "
+            "WHERE action = 'alert.generate'"
+        ).fetchone()["n"] == 0
+    # Existing canonical materializer emits all downstream effects and the
+    # acknowledgment in one transaction; the new gate is not a replacement.
+    with intents.alerts.connect(schema_name) as db:
+        materializer = intents.worker(db)
+        claim = materializer.claim()
+        assert claim is not None
+        materializer.materialize(claim)
+    with intents.alerts.connect(schema_name) as db:
+        assert db.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+        ).fetchone()["state"] == "delivered"
+        assert intents.count(db, "evaluation_alerts") == 1
+        assert intents.count(db, "analyst_case_events") == 1
+        assert db.execute(
+            "SELECT count(*) AS n FROM security_audit_events "
+            "WHERE action = 'alert.generate'"
+        ).fetchone()["n"] == 1
