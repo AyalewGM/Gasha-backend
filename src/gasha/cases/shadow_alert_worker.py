@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import UUID, uuid4
 
 from gasha.cases.evaluation_alerts import (
+    ALERT_POLICY_DIGEST_SCHEMA,
     PostgresEvaluationAlertWriter,
     alert_evidence,
+    alert_policy_content,
     alert_policy_digest,
 )
 from gasha.decision.audit import audit_record
@@ -19,6 +21,7 @@ from gasha.orchestration import ShadowEvaluationRecord
 from gasha.postgres import Connection, Cursor
 from gasha.postgres_evaluations import (
     AlertIntentPolicy,
+    canonical_alert_intent,
     _persist_alert_intent,
     _verify_alert_policy_provenance,
 )
@@ -37,6 +40,52 @@ class AlertClaim:
 
 class AlertLeaseLost(RuntimeError):
     """No effect may commit under a stale delivery fence."""
+
+
+def _validated_scoring_record(
+    row: Mapping[str, object], claim: AlertClaim, configuration: AlertIntentPolicy,
+) -> ShadowEvaluationRecord:
+    """Same typed canonical validation for legacy and restricted delivery reads."""
+    tenant = configuration.tenant_id
+    record = ShadowEvaluationRecord.model_validate_json(str(row["record_json"]))
+    decision = FraudDecision.model_validate_json(str(row["decision_json"]))
+    expected = audit_record(
+        record.evaluation.decision,
+        signal_policy_versions=record.event.signal_policy_versions,
+    )
+    if (
+        (record.event.tenant_id, record.event.event_id)
+        != (tenant, claim.event_id)
+        or expected.decision != decision
+        or list(expected.signal_policy_versions)
+        != json.loads(str(row["signal_policy_versions_json"]))
+        or [item.model_dump(mode="json") for item in expected.evidence]
+        != json.loads(str(row["evidence_json"]))
+        or alert_evidence(tenant, record, configuration.policy) is None
+    ):
+        raise ValueError("invalid canonical scoring evidence")
+    return record
+
+
+def validate_claimed_evidence(
+    row: Mapping[str, object], claim: AlertClaim, configuration: AlertIntentPolicy,
+) -> ShadowEvaluationRecord:
+    """Verify the fenced SQL result, not a caller assertion of validation."""
+    record = _validated_scoring_record(row, claim, configuration)
+    intent, qualified = canonical_alert_intent(record, configuration)
+    installation_ref = row["installation_ref"]
+    if (
+        claim.tenant_id != configuration.tenant_id
+        or not qualified
+        or row["intent_json"] != intent
+        or row["digest_schema"] != ALERT_POLICY_DIGEST_SCHEMA
+        or row["policy_content"] != alert_policy_content(configuration.policy)
+        or not isinstance(installation_ref, str)
+        or len(installation_ref) != 64
+        or any(char not in "0123456789abcdef" for char in installation_ref)
+    ):
+        raise ValueError("invalid claimed alert intent or installed policy")
+    return record
 
 
 class PostgresShadowAlertWorker:
@@ -73,6 +122,34 @@ class PostgresShadowAlertWorker:
         )
         writer.require_current_principal()
         return writer
+
+    def read_claimed_evidence(self, claim: AlertClaim) -> ShadowEvaluationRecord:
+        """Restricted input adapter for a future atomic writer, not delivery authority.
+
+        Holds the fenced row lock in the caller-owned transaction. No commit,
+        effect writes or runtime activation; on error roll back the connection.
+        """
+        writer = self._writer()
+        if type(claim) is not AlertClaim or claim.tenant_id != writer.tenant_id:
+            raise ValueError("alert claim outside worker tenant")
+        policy = writer.policy
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_read_claimed_alert(%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy)),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise AlertLeaseLost("missing claimed evidence")
+                record = validate_claimed_evidence(row, claim, self._configuration)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during evidence read")
+            return record
+        except Exception:
+            self._connection.rollback()
+            raise
 
     @staticmethod
     def _audit_terminal(
@@ -260,23 +337,7 @@ class PostgresShadowAlertWorker:
                 row = cursor.fetchone()
                 if row is None:
                     raise ValueError("missing canonical scoring evidence")
-                record = ShadowEvaluationRecord.model_validate_json(str(row["record_json"]))
-                decision = FraudDecision.model_validate_json(str(row["decision_json"]))
-                expected = audit_record(
-                    record.evaluation.decision,
-                    signal_policy_versions=record.event.signal_policy_versions,
-                )
-                if (
-                    (record.event.tenant_id, record.event.event_id)
-                    != (tenant, claim.event_id)
-                    or expected.decision != decision
-                    or list(expected.signal_policy_versions)
-                    != json.loads(str(row["signal_policy_versions_json"]))
-                    or [item.model_dump(mode="json") for item in expected.evidence]
-                    != json.loads(str(row["evidence_json"]))
-                    or alert_evidence(tenant, record, writer.policy) is None
-                ):
-                    raise ValueError("invalid canonical scoring evidence")
+                record = _validated_scoring_record(row, claim, self._configuration)
                 _verify_alert_policy_provenance(
                     cursor, record, alerts=self._configuration, inserted=False,
                 )
