@@ -1648,3 +1648,101 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
             assert admin.execute(
                 "SELECT state FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
             ).fetchone()["state"] == "pending"
+
+
+@pytest.mark.parametrize("expiry", ["lease", "authority"])
+def test_restricted_atomic_writer_rechecks_expiry_after_real_group_lock_wait(claim_outbox, expiry):
+    """A blocked writer cannot deliver after its lease or installed authority expires."""
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+    from time import monotonic, sleep
+
+    from psycopg import sql
+    from psycopg.errors import ObjectNotInPrerequisiteState
+
+    from gasha.domain.models import DecisionAction
+
+    schema_name, connect, roles = claim_outbox
+    principal = intents.alerts.principal()
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    complete = "SELECT * FROM shadow_complete_claimed_alert(%s,%s,%s,%s,%s,%s,%s)"
+    role = roles["work_a"][0]
+    with intents.alerts.connect(schema_name) as admin:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        admin.execute(
+            """INSERT INTO shadow_materializer_authority
+               (binding_id, actor_ref, credential_digest, expires_at)
+               SELECT binding_id, %s, %s, %s
+               FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid""",
+            (principal.audit_actor, digest, principal.expires_at, role),
+        )
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_complete_claimed_alert"
+            "(uuid,uuid,text,text,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
+    grant_claim(schema_name, role)
+    with connect("work_a") as worker, intents.alerts.connect(schema_name) as blocker:
+        worker.execute("SET statement_timeout = '15s'")
+        lease_seconds = 5 if expiry == "lease" else 60
+        claim = worker.execute(CLAIM_SQL, (*claim_args()[:3], lease_seconds)).fetchone()
+        assert claim is not None
+        with intents.alerts.connect(schema_name) as admin:
+            group = admin.execute(
+                "SELECT intent_json->>'group_ref' AS group_ref FROM shadow_alert_intents "
+                "WHERE tenant_id = 'tenant-a' AND event_id = %s", (claim["event_id"],),
+            ).fetchone()["group_ref"]
+            if expiry == "authority":
+                deadline = admin.execute(
+                    """UPDATE shadow_materializer_authority
+                       SET expires_at = clock_timestamp() + interval '5 seconds'
+                       RETURNING expires_at"""
+                ).fetchone()["expires_at"]
+            else:
+                deadline = admin.execute(
+                    "SELECT leased_until FROM shadow_alert_delivery "
+                    "WHERE tenant_id = 'tenant-a' AND event_id = %s", (claim["event_id"],),
+                ).fetchone()["leased_until"]
+        blocker.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (group,))
+        args = (claim["event_id"], claim["lease_token"], *claim_args()[:3],
+                principal.audit_actor, digest)
+        pid = worker.info.backend_pid
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delivery = pool.submit(lambda: worker.execute(complete, args).fetchone())
+            try:
+                limit = monotonic() + 3
+                while not blocker.execute(
+                    "SELECT cardinality(pg_blocking_pids(%s)) > 0 AS blocked", (pid,),
+                ).fetchone()["blocked"]:
+                    assert not delivery.done(), "writer completed before the lock was released"
+                    assert monotonic() < limit, "writer never waited on the group lock"
+                    sleep(0.02)
+                # Scoring another event in this same group commits while the
+                # downstream writer is genuinely blocked, before releasing it.
+                later = intents.alerts.event()
+                result = pool.submit(intents.score, schema_name, later).result(timeout=8)
+                assert result.effective_action is DecisionAction.NO_ACTION_SHADOW
+                assert not delivery.done()
+                blocker.execute(
+                    "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM "
+                    "(%s::timestamptz - clock_timestamp()))) + 0.05)", (deadline,),
+                )
+            finally:
+                blocker.commit()
+            with pytest.raises(ObjectNotInPrerequisiteState):
+                delivery.result(timeout=8)
+        assert worker.info.transaction_status.name == "IDLE"
+    with intents.alerts.connect(schema_name) as admin:
+        for table in ("shadow_evaluations", "fraud_decision_audit",
+                      "shadow_alert_intents", "evaluation_alert_policy_provenance"):
+            assert intents.count(admin, table) == 3
+        for table in ("evaluation_alerts", "analyst_case_events",
+                      "security_audit_events", "shadow_delivery_receipts"):
+            assert intents.count(admin, table) == 0
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery "
+            "WHERE tenant_id = 'tenant-a' AND event_id = %s", (claim["event_id"],),
+        ).fetchone() == {"state": "pending", "attempts": 1}
+        assert admin.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE event_id = %s", (later.event_id,),
+        ).fetchone()["state"] == "pending"
