@@ -1787,3 +1787,136 @@ def test_restricted_atomic_writer_rechecks_expiry_after_real_group_lock_wait(cla
         assert admin.execute(
             "SELECT state FROM shadow_alert_delivery WHERE event_id = %s", (later.event_id,),
         ).fetchone()["state"] == "pending"
+
+
+@pytest.mark.parametrize("reason", ["transaction_age", "authority_expiry"])
+def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_outbox, reason):
+    """Actual PG16 sessions: an owner signal aborts uncommitted downstream effects."""
+    from hashlib import sha256
+
+    from psycopg import OperationalError, sql
+    from psycopg.errors import InsufficientPrivilege
+
+    from gasha.domain.models import DecisionAction
+
+    schema_name, connect, roles = claim_outbox
+    principal = intents.alerts.principal()
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    role = roles["work_a"][0]
+    watchdog = "SELECT * FROM shadow_terminate_overdue_materializer(%s,%s)"
+    complete = "SELECT * FROM shadow_complete_claimed_alert(%s,%s,%s,%s,%s,%s,%s)"
+    with intents.alerts.connect(schema_name) as operator:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            operator.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        binding = operator.execute(
+            """INSERT INTO shadow_materializer_authority
+               (binding_id, actor_ref, credential_digest, expires_at)
+               SELECT binding_id, %s, %s, %s
+               FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid
+               RETURNING binding_id""",
+            (principal.audit_actor, digest, principal.expires_at, role),
+        ).fetchone()["binding_id"]
+        operator.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_complete_claimed_alert"
+            "(uuid,uuid,text,text,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
+        if reason == "authority_expiry":
+            deadline = operator.execute(
+                """UPDATE shadow_materializer_authority
+                   SET expires_at = clock_timestamp() + interval '5 seconds'
+                   WHERE binding_id = %s RETURNING expires_at""", (binding,),
+            ).fetchone()["expires_at"]
+        else:
+            deadline = None
+    grant_claim(schema_name, role)
+    canonical = (
+        "shadow_evaluations", "fraud_decision_audit",
+        "evaluation_alert_policy_provenance", "shadow_alert_intents",
+    )
+    effects = (
+        "evaluation_alerts", "analyst_case_events",
+        "security_audit_events", "shadow_delivery_receipts",
+    )
+    worker = connect("work_a")
+    try:
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(watchdog, (binding, 1))
+        claim = worker.execute(CLAIM_SQL, (*claim_args()[:3], 60)).fetchone()
+        assert claim is not None
+        args = (claim["event_id"], claim["lease_token"], *claim_args()[:3],
+                principal.audit_actor, digest)
+        pid = worker.info.backend_pid
+        worker.autocommit = False
+        worker.execute("SET LOCAL statement_timeout = '15s'")
+        worker.execute("SET LOCAL idle_in_transaction_session_timeout = '20s'")
+        tentative = worker.execute(complete, args).fetchone()
+        assert tentative["selected_case_id"] is not None
+        worker.execute("SET CONSTRAINTS shadow_delivery_commit_evidence IMMEDIATE")
+
+        # Scoring must remain independent while the downstream transaction
+        # holds its locks and is stalled before COMMIT.
+        later = intents.alerts.event()
+        assert intents.score(schema_name, later).effective_action is DecisionAction.NO_ACTION_SHADOW
+        with intents.alerts.connect(schema_name) as operator:
+            before = {
+                table: operator.execute(sql.SQL("SELECT * FROM {}").format(
+                    sql.Identifier(table))).fetchall() for table in canonical
+            }
+            assert all(intents.count(operator, table) == 0 for table in effects)
+            assert operator.execute(
+                "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
+                (claim["event_id"],),
+            ).fetchone() == {"state": "pending", "attempts": 1}
+
+        # Repeated short statements do not reset xact_start. All sibling
+        # connections use real, independent PostgreSQL login sessions.
+        with connect("work_b") as foreign, connect("peer_a") as peer, connect("score_a") as scorer:
+            for sibling in (foreign, peer, scorer):
+                sibling.autocommit = False
+                sibling.execute("SELECT 1")
+            for _ in range(3):
+                worker.execute("SELECT pg_sleep(0.4)")
+            with intents.alerts.connect(schema_name) as operator:
+                if deadline is not None:
+                    operator.execute(
+                        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM "
+                        "(%s::timestamptz - clock_timestamp()))) + 0.05)", (deadline,),
+                    )
+                age_limit = 1 if deadline is None else 30
+                if deadline is None:
+                    # A freshly connected, idle session of the same identity
+                    # is not an overdue transaction and must not be killed.
+                    with connect("work_a") as fresh:
+                        result = operator.execute(watchdog, (binding, age_limit)).fetchall()
+                        assert fresh.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                else:
+                    result = operator.execute(watchdog, (binding, age_limit)).fetchall()
+                assert result == [{"terminated_pid": pid, "terminated": True}]
+            with pytest.raises(OperationalError):
+                worker.execute("SELECT 1")
+            for sibling in (foreign, peer, scorer):
+                assert sibling.execute("SELECT 1 AS n").fetchone()["n"] == 1
+        with intents.alerts.connect(schema_name) as operator:
+            assert all(intents.count(operator, table) == 0 for table in effects)
+            assert all(operator.execute(sql.SQL("SELECT * FROM {}").format(
+                sql.Identifier(table))).fetchall() == before[table] for table in canonical)
+            assert operator.execute(
+                "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
+                (claim["event_id"],),
+            ).fetchone() == {"state": "pending", "attempts": 1}
+            assert operator.execute(
+                "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+                (later.event_id,),
+            ).fetchone()["state"] == "pending"
+
+            # Retiring the binding invalidates its old epoch. This does not
+            # itself disable new logins: the owner must also fence the login.
+            operator.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
+            )
+            assert operator.execute(watchdog, (binding, 1)).fetchall() == []
+            operator.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+        with pytest.raises(OperationalError):
+            connect("work_a")
+    finally:
+        worker.close()
