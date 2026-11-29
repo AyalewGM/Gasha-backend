@@ -1,0 +1,182 @@
+-- #47: bounded, owner-installed atomic effect operation; not a migration.
+-- Install after shadow_outbox_roles, shadow_outbox_claim and delivery_guard.
+-- No runtime grants. The owner provisions external actor/credential references
+-- from a trusted verifier. Matching references are not cryptographic proof of
+-- fresh external authorization; verifier mediation and bounded revocation
+-- remain activation gates. Never grant this to a general database client.
+CREATE TABLE shadow_materializer_authority (
+    binding_id uuid PRIMARY KEY,
+    actor_ref text NOT NULL CHECK (actor_ref ~ '^[0-9a-f]{64}$'),
+    credential_digest text NOT NULL CHECK (credential_digest ~ '^[0-9a-f]{64}$'),
+    expires_at timestamptz NOT NULL
+);
+REVOKE ALL ON shadow_materializer_authority FROM PUBLIC;
+ALTER TABLE shadow_materializer_authority ENABLE ROW LEVEL SECURITY;
+
+-- Preserve the actual binding epoch and the specific audit identity even
+-- after lease fields are cleared and the binding is retired.
+CREATE TABLE shadow_delivery_receipts (
+    tenant_id text NOT NULL,
+    event_id uuid NOT NULL,
+    binding_id uuid NOT NULL,
+    actor_ref text NOT NULL CHECK (actor_ref ~ '^[0-9a-f]{64}$'),
+    event_ref text NOT NULL CHECK (event_ref ~ '^[0-9a-f]{64}$'),
+    attempt_ref text NOT NULL,
+    effect_xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    PRIMARY KEY (tenant_id, event_id),
+    FOREIGN KEY (tenant_id, event_id) REFERENCES evaluation_alerts (tenant_id, event_id)
+);
+REVOKE ALL ON shadow_delivery_receipts FROM PUBLIC;
+ALTER TABLE shadow_delivery_receipts ENABLE ROW LEVEL SECURITY;
+CREATE TRIGGER shadow_delivery_receipts_immutable
+    BEFORE UPDATE OR DELETE ON shadow_delivery_receipts
+    FOR EACH ROW EXECUTE FUNCTION reject_alert_policy_provenance_mutation();
+CREATE TRIGGER shadow_delivery_receipts_no_truncate
+    BEFORE TRUNCATE ON shadow_delivery_receipts
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_outbox_history_mutation();
+
+CREATE FUNCTION shadow_complete_claimed_alert(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text,
+    p_actor_ref text, p_credential_digest text
+) RETURNS TABLE (selected_case_id uuid, created_case jsonb)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $complete$
+DECLARE
+    bound_tenant text;
+    bound_id uuid;
+    authority shadow_materializer_authority%ROWTYPE;
+    intent jsonb;
+    selected uuid;
+    root_payload jsonb;
+    at_time timestamptz;
+    tenant_json text;
+    tenant_ref text;
+    source_context text;
+    key_ref text;
+    command_ref text;
+    alert_event_ref text;
+    alert_attempt_ref text;
+BEGIN
+    -- Select from the live authenticated binding, never caller tenant/actor.
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'delivery requires bound materializer login' USING ERRCODE = '42501';
+    END IF;
+    SELECT a.* INTO authority FROM shadow_materializer_authority a
+    WHERE a.binding_id = bound_id FOR SHARE;
+    IF NOT FOUND OR authority.actor_ref IS DISTINCT FROM p_actor_ref
+       OR authority.credential_digest IS DISTINCT FROM p_credential_digest
+       OR authority.expires_at <= clock_timestamp() THEN
+        RAISE EXCEPTION 'delivery actor or credential binding denied' USING ERRCODE = '42501';
+    END IF;
+
+    -- Re-derive both the claim and case selection in this transaction.
+    -- No caller-supplied case, risk score, policy result, or success assertion.
+    selected := shadow_lock_claimed_case(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+    SELECT r.intent_json INTO STRICT intent FROM shadow_read_claimed_alert(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest) r;
+    at_time := clock_timestamp();
+    IF authority.expires_at <= at_time
+       OR intent->>'schema' IS DISTINCT FROM 'gasha-shadow-alert-intent-v1'
+       OR intent->'enforcement_activated' IS DISTINCT FROM 'false'::jsonb
+       OR intent->>'context_ref' IS NULL
+       OR intent->>'context_ref' !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'delivery authority or intent lost' USING ERRCODE = '55000';
+    END IF;
+    tenant_json := to_json(bound_tenant)::text;
+    tenant_ref := encode(sha256(convert_to(bound_tenant, 'UTF8')), 'hex');
+    source_context := intent->>'context_ref';
+
+    -- Root event fields and fingerprints match the shared Python CREATE
+    -- kernel on the ASCII tenant domain admitted by shadow_lock_claimed_case.
+    -- No user-supplied JSON or arbitrary transition is accepted.
+    IF selected IS NULL THEN
+        selected := gen_random_uuid();
+        PERFORM pg_advisory_xact_lock(hashtextextended(
+            format('["gasha-case-v1",%s,"%s"]', tenant_json, selected), 0));
+        key_ref := encode(sha256(convert_to(format(
+            '{"actor":"%s","domain":"gasha-case-key-v1","key":"%s","tenant":%s}',
+            authority.actor_ref, replace(p_event_id::text, '-', ''), tenant_json), 'UTF8')), 'hex');
+        command_ref := encode(sha256(convert_to(format(
+            '{"actor":"%s","assignee":null,"case":"%s","disposition":null,"domain":"gasha-case-command-v1","expected_revision":0,"operation":"create","reason":"source_evaluation","source":"%s","tenant":%s}',
+            authority.actor_ref, selected, p_event_id, tenant_json), 'UTF8')), 'hex');
+        root_payload := jsonb_build_object(
+            'tenant_id', bound_tenant, 'case_id', selected,
+            'source_event_id', p_event_id, 'source_context_ref', source_context,
+            'revision', 1, 'previous_revision', NULL, 'operation', 'create',
+            'actor_ref', authority.actor_ref,
+            'recorded_at', to_char(at_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+            'reason_code', 'source_evaluation', 'disposition', NULL,
+            'assignee_ref', NULL, 'idempotency_ref', key_ref,
+            'command_ref', command_ref, 'bank_execution', 'unknown');
+        INSERT INTO analyst_case_events (
+            tenant_id, case_id, revision, previous_revision, source_event_id,
+            source_context_ref, actor_ref, occurred_at, idempotency_ref, command_ref,
+            event_json, bank_execution
+        ) VALUES (bound_tenant, selected, 1, NULL, p_event_id, source_context,
+            authority.actor_ref, at_time, key_ref, command_ref, root_payload, 'unknown');
+        INSERT INTO security_audit_events (
+            occurred_at, action, result, actor_ref, tenant_ref, reason,
+            attempt_ref, event_ref, context_ref
+        ) VALUES (at_time, 'case.create', 'allowed', authority.actor_ref, tenant_ref,
+            'case_transition_committed', replace(gen_random_uuid()::text, '-', ''),
+            encode(sha256(convert_to(format('["gasha-case-event-v1",%s,"%s",1]',
+                tenant_json, selected), 'UTF8')), 'hex'), source_context);
+    END IF;
+
+    INSERT INTO evaluation_alerts (
+        tenant_id, event_id, case_id, group_ref, context_ref, policy_version,
+        decision_action, risk_score, priority_seed, scenario_ids, generated_at
+    ) VALUES (bound_tenant, p_event_id, selected, intent->>'group_ref',
+        source_context, p_policy_version, intent->>'decision_action',
+        (intent->>'risk_score')::double precision, (intent->>'priority_seed')::integer,
+        intent->'scenario_ids', at_time);
+    alert_event_ref := encode(sha256(convert_to(format('["gasha-alert-v1",%s,"%s"]',
+        tenant_json, p_event_id), 'UTF8')), 'hex');
+    alert_attempt_ref := replace(gen_random_uuid()::text, '-', '');
+    INSERT INTO security_audit_events (
+        occurred_at, action, result, actor_ref, tenant_ref, reason,
+        attempt_ref, event_ref, context_ref
+    ) VALUES (at_time, 'alert.generate', 'allowed', authority.actor_ref, tenant_ref,
+        'alert_committed', alert_attempt_ref, alert_event_ref, source_context);
+    INSERT INTO shadow_delivery_receipts (
+        tenant_id, event_id, binding_id, actor_ref, event_ref, attempt_ref
+    ) VALUES (bound_tenant, p_event_id, bound_id, authority.actor_ref,
+        alert_event_ref, alert_attempt_ref);
+
+    -- Recheck the live lease and installed authority after all effect SQL.
+    -- A failure here rolls back the case, alert, audit and receipt together.
+    UPDATE shadow_alert_delivery d
+    SET state = 'delivered', delivered_at = clock_timestamp(),
+        lease_token = NULL, leased_until = NULL, lease_owner_binding_id = NULL,
+        failure_category = NULL
+    WHERE d.tenant_id = bound_tenant AND d.event_id = p_event_id
+      AND d.state = 'pending' AND d.lease_token = p_lease_token
+      AND d.lease_owner_binding_id = bound_id
+      AND d.leased_until > clock_timestamp()
+      AND authority.expires_at > clock_timestamp();
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'delivery lease or authority expired before acknowledgement'
+            USING ERRCODE = '55000';
+    END IF;
+    RETURN QUERY SELECT selected, root_payload;
+END;
+$complete$;
+DO $complete$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_complete_claimed_alert(uuid,uuid,text,text,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$complete$;
+REVOKE ALL ON FUNCTION shadow_complete_claimed_alert(uuid,uuid,text,text,text,text,text) FROM PUBLIC;
+-- No application/runtime EXECUTE or table grants. The Python adapter must
+-- validate the typed scoring record and locked case history and reverify the
+-- external credential before commit. Direct EXECUTE is a synthetic test only.
