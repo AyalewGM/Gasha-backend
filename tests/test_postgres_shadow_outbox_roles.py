@@ -775,3 +775,132 @@ def test_final_live_owner_failure_atomic_audit_and_immutable_evidence(claim_outb
                 "SELECT binding_id FROM shadow_outbox_role_bindings WHERE role_oid = %s",
                 (issued["role_oid"],),
             ).fetchone()["binding_id"] == history[2]["binding_id"]
+
+REAP_SQL = "SELECT shadow_reap_final_alert(%s, %s, %s, %s)"
+
+
+def test_expired_final_recovery_requires_separate_authority_and_audit(claim_outbox):
+    from hashlib import sha256
+
+    from psycopg import Rollback, sql
+    from psycopg.errors import (
+        CheckViolation,
+        InsufficientPrivilege,
+        ObjectNotInPrerequisiteState,
+    )
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    tables = (
+        "shadow_evaluations", "fraud_decision_audit",
+        "evaluation_alert_policy_provenance", "shadow_alert_intents",
+    )
+    with connect("work_a") as owner, connect("peer_a") as peer:
+        first = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        args = (first["event_id"], *claim_args()[:3])
+        with pytest.raises(InsufficientPrivilege):
+            peer.execute(REAP_SQL, args)
+        # Even explicit accidental grant to a scorer does not confer authority.
+        with intents.alerts.connect(schema_name) as admin:
+            for key in ("peer_a", "work_b", "score_a"):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION shadow_reap_final_alert(uuid,text,text,text) TO {}"
+                ).format(sql.Identifier(roles[key][0])))
+            admin.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE tenant_id = 'tenant-a'"
+            )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(REAP_SQL, args)
+        for attempt in (2, 3):
+            assert owner.execute(CLAIM_SQL, claim_args()).fetchone()["event_id"] == args[0]
+            if attempt == 2:
+                with intents.alerts.connect(schema_name) as admin:
+                    admin.execute(
+                        "UPDATE shadow_alert_delivery"
+                        " SET leased_until = clock_timestamp() - interval '1s'"
+                        " WHERE tenant_id = 'tenant-a'"
+                    )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(REAP_SQL, args)
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE tenant_id = 'tenant-a'"
+            )
+            before = admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall()
+            evidence = {
+                table: admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall()
+                for table in tables
+            }
+            audit_before = intents.count(admin, "security_audit_events")
+            actor = admin.execute(
+                "SELECT binding_id FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["peer_a"][0],),
+            ).fetchone()["binding_id"]
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["work_a"][0],),
+            )
+        with connect("work_b") as foreign, pytest.raises(ObjectNotInPrerequisiteState):
+            foreign.execute(REAP_SQL, args)
+        with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+            scorer.execute(REAP_SQL, args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(REAP_SQL, (*args[:-1], "0" * 64))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            admin.execute(
+                "ALTER TABLE security_audit_events ADD CONSTRAINT fail_reap_audit"
+                " CHECK (action <> 'alert.dead_letter') NOT VALID"
+            )
+        with pytest.raises(CheckViolation):
+            peer.execute(REAP_SQL, args)
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            assert intents.count(admin, "security_audit_events") == audit_before
+            admin.execute("ALTER TABLE security_audit_events DROP CONSTRAINT fail_reap_audit")
+        with peer.transaction():
+            peer.execute(REAP_SQL, args)
+            raise Rollback
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            assert intents.count(admin, "security_audit_events") == audit_before
+        peer.execute(REAP_SQL, args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(REAP_SQL, args)
+        with intents.alerts.connect(schema_name) as admin:
+            rows = admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall()
+            assert rows[1] == before[1]
+            assert rows[0] == {
+                **before[0], "state": "dead_letter", "failure_category": "lease_expired",
+                "lease_token": None, "lease_owner_binding_id": None, "leased_until": None,
+            }
+            assert intents.count(admin, "security_audit_events") == audit_before + 1
+            audit = admin.execute(
+                "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
+            ).fetchone()
+            assert audit["reason"] == "lease_expired"
+            assert audit["result"] == "allowed"
+            assert audit["context_ref"] == args[-1]
+            assert audit["actor_ref"] == sha256(
+                f'["gasha-db-binding-v1", "{actor}"]'.encode()
+            ).hexdigest()
+            for table, old_rows in evidence.items():
+                assert admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall() == old_rows
+            assert intents.count(admin, "evaluation_alerts") == 0
+            assert intents.count(admin, "analyst_case_events") == 0
