@@ -1006,10 +1006,16 @@ def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
     from psycopg.errors import CheckViolation
 
     schema_name = outbox
+    sample = intents.alerts.event()
+    intents.score(schema_name, sample)
     with intents.alerts.connect(schema_name) as admin:
         admin.execute(
             (intents.alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
         )
+        assert admin.execute(
+            "SELECT count(*) AS n FROM shadow_alert_delivery WHERE tenant_id = %s",
+            (sample.tenant_id,),
+        ).fetchone()["n"] == 1
     with pytest.raises(CheckViolation), intents.alerts.connect(schema_name) as db:
         # The owner can mutate the ledger in this disposable test, but cannot
         # bypass the deferred consistency check at transaction commit.
