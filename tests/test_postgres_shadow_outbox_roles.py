@@ -1538,6 +1538,21 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
                 db.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
         db.autocommit = False
         worker = intents.worker(db, credential=lambda: principal)
+        # A previously valid worker can be handed a connection reset by a
+        # pool. Never execute effects outside the owned transaction.
+        db.autocommit = True
+        with pytest.raises(ValueError, match="non-autocommit"):
+            worker.materialize_restricted(claim)
+        db.autocommit = False
+
+        def drifted_connection():
+            db.autocommit = True
+            return principal
+
+        with pytest.raises(ValueError, match="non-autocommit"):
+            intents.worker(db, credential=drifted_connection).materialize_restricted(claim)
+        assert db.info.transaction_status.name == "IDLE"
+        db.autocommit = False
         canonical = (
             "shadow_evaluations", "fraud_decision_audit",
             "evaluation_alert_policy_provenance", "shadow_alert_intents",
@@ -1564,8 +1579,13 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
         assert intents.score(schema_name, second).effective_action is DecisionAction.NO_ACTION_SHADOW
         with intents.alerts.connect(schema_name) as admin:
             admin.execute("ALTER TABLE security_audit_events DROP CONSTRAINT synthetic_audit_outage")
-        # Explicit rollback after successful effect SQL must also leave no effects.
+        # Early constraint execution is not a way to bypass ownership or
+        # make a tentative delivery durable. Restricted login cannot mutate
+        # the effect/receipt records even after the consistency check fires.
+        db.execute("SET CONSTRAINTS shadow_delivery_commit_evidence IMMEDIATE")
         db.execute(complete, args).fetchone()
+        with pytest.raises(InsufficientPrivilege):
+            db.execute("UPDATE shadow_delivery_receipts SET actor_ref = repeat('0', 64)")
         db.rollback()
         with intents.alerts.connect(schema_name) as admin:
             assert all(intents.count(admin, t) == 0 for t in effects)
