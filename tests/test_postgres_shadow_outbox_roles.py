@@ -1564,8 +1564,29 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
         with intents.alerts.connect(schema_name) as admin:
             before = {t: admin.execute(sql.SQL("SELECT * FROM {}").format(
                 sql.Identifier(t))).fetchall() for t in canonical}
+        # The restricted worker bounds blocking and idle SQL while retaining
+        # full rollback when the independent audit writer fails.
+        verifier_calls = 0
+
+        def bounded_credential():
+            nonlocal verifier_calls
+            verifier_calls += 1
+            if verifier_calls > 1:
+                with db.cursor() as cursor:
+                    assert cursor.execute(
+                        "SELECT current_setting('statement_timeout') AS v"
+                    ).fetchone()["v"] == "15s"
+                    assert cursor.execute(
+                        "SELECT current_setting('lock_timeout') AS v"
+                    ).fetchone()["v"] == "5s"
+                    assert cursor.execute(
+                        "SELECT current_setting('idle_in_transaction_session_timeout') AS v"
+                    ).fetchone()["v"] == "20s"
+            return principal
+
         with pytest.raises(CheckViolation):
-            worker.materialize_restricted(claim)
+            intents.worker(db, credential=bounded_credential).materialize_restricted(claim)
+        assert verifier_calls > 1
         assert db.info.transaction_status.name == "IDLE"
         with intents.alerts.connect(schema_name) as admin:
             assert all(intents.count(admin, t) == 0 for t in effects)
