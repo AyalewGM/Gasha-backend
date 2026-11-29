@@ -577,3 +577,125 @@ def test_retry_requires_current_claim_owner_even_with_disclosed_token(claim_outb
             assert intents.count(admin, "security_audit_events") == audit
             assert intents.count(admin, "evaluation_alerts") == 0
             assert intents.count(admin, "analyst_case_events") == 0
+
+
+FINAL_SQL = "SELECT shadow_fail_final_alert(%s, %s, %s, %s, %s)"
+
+
+def grant_final(schema_name, role):
+    from psycopg import sql
+
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_fail_final_alert(uuid,uuid,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
+
+
+def test_final_live_owner_failure_atomic_audit_and_immutable_evidence(claim_outbox):
+    from hashlib import sha256
+
+    from psycopg import Rollback
+    from psycopg.errors import (
+        CheckViolation,
+        InsufficientPrivilege,
+        ObjectNotInPrerequisiteState,
+    )
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    tables = (
+        "shadow_evaluations", "fraud_decision_audit",
+        "evaluation_alert_policy_provenance", "shadow_alert_intents",
+    )
+    with connect("work_a") as owner:
+        first = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute(FINAL_SQL, retry_args(first))
+        for key in ("work_a", "peer_a", "work_b", "score_a"):
+            grant_final(schema_name, roles[key][0])
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(FINAL_SQL, retry_args(first))
+        for _ in range(2):
+            with intents.alerts.connect(schema_name) as admin:
+                admin.execute(
+                    "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                    " WHERE tenant_id = 'tenant-a'"
+                )
+            final = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        assert final["event_id"] == first["event_id"]
+        with intents.alerts.connect(schema_name) as admin:
+            before = admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall()
+            evidence = {
+                table: admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall()
+                for table in tables
+            }
+            audit_before = intents.count(admin, "security_audit_events")
+        for key in ("peer_a", "work_b"):
+            with connect(key) as peer, pytest.raises(ObjectNotInPrerequisiteState):
+                peer.execute(FINAL_SQL, retry_args(final))
+        with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+            scorer.execute(FINAL_SQL, retry_args(final))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(FINAL_SQL, retry_args(first))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(FINAL_SQL, (*retry_args(final)[:-1], "0" * 64))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            admin.execute(
+                "ALTER TABLE security_audit_events ADD CONSTRAINT fail_terminal_audit"
+                " CHECK (action <> 'alert.dead_letter') NOT VALID"
+            )
+        with pytest.raises(CheckViolation):
+            owner.execute(FINAL_SQL, retry_args(final))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            assert intents.count(admin, "security_audit_events") == audit_before
+            admin.execute(
+                "ALTER TABLE security_audit_events DROP CONSTRAINT fail_terminal_audit"
+            )
+        with owner.transaction():
+            owner.execute(FINAL_SQL, retry_args(final))
+            raise Rollback
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            assert intents.count(admin, "security_audit_events") == audit_before
+        owner.execute(FINAL_SQL, retry_args(final))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(FINAL_SQL, retry_args(final))
+        assert owner.execute(CLAIM_SQL, claim_args()).fetchall() == []
+        with intents.alerts.connect(schema_name) as admin:
+            rows = admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall()
+            assert rows[1] == before[1]
+            assert rows[0] == {
+                **before[0], "state": "dead_letter",
+                "failure_category": "materialization_failed",
+                "lease_token": None, "lease_owner_binding_id": None,
+                "leased_until": None,
+            }
+            assert intents.count(admin, "security_audit_events") == audit_before + 1
+            audit = admin.execute(
+                "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
+            ).fetchone()
+            assert audit["result"] == "allowed"
+            assert audit["tenant_ref"] == sha256(b"tenant-a").hexdigest()
+            assert audit["context_ref"] == claim_args()[2]
+            assert audit["reason"] == "materialization_failed"
+            assert len(audit["actor_ref"]) == len(audit["event_ref"]) == 64
+            for table, old_rows in evidence.items():
+                assert admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall() == old_rows
+            assert intents.count(admin, "evaluation_alerts") == 0
+            assert intents.count(admin, "analyst_case_events") == 0
