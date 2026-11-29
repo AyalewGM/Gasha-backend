@@ -128,8 +128,16 @@ class PostgresShadowAlertWorker:
         self._lease_seconds = lease_seconds
 
     def _writer(self) -> PostgresEvaluationAlertWriter:
+        # Pool checkout/reset can change a connection after construction.
+        # In autocommit, restricted SQL effects would commit before the final
+        # external verifier check, making the promised rollback impossible.
+        if getattr(self._connection, "autocommit", None) is not False:
+            raise ValueError("alert worker requires non-autocommit connection")
+        principal = self._credential()
+        if getattr(self._connection, "autocommit", None) is not False:
+            raise ValueError("alert worker requires non-autocommit connection")
         writer = PostgresEvaluationAlertWriter(
-            self._configuration.tenant_id, self._configuration.policy, self._credential(),
+            self._configuration.tenant_id, self._configuration.policy, principal,
         )
         writer.require_current_principal()
         return writer
