@@ -52,12 +52,14 @@ DECLARE
     root_payload jsonb;
     at_time timestamptz;
     tenant_json text;
-    tenant_ref text;
+    audit_tenant_ref text;
     source_context text;
-    key_ref text;
-    command_ref text;
+    case_key_ref text;
+    case_command_ref text;
     alert_event_ref text;
     alert_attempt_ref text;
+    case_attempt_ref text;
+    case_event_ref text;
 BEGIN
     -- Select from the live authenticated binding, never caller tenant/actor.
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
@@ -90,7 +92,7 @@ BEGIN
         RAISE EXCEPTION 'delivery authority or intent lost' USING ERRCODE = '55000';
     END IF;
     tenant_json := to_json(bound_tenant)::text;
-    tenant_ref := encode(sha256(convert_to(bound_tenant, 'UTF8')), 'hex');
+    audit_tenant_ref := encode(sha256(convert_to(bound_tenant, 'UTF8')), 'hex');
     source_context := intent->>'context_ref';
 
     -- Root event fields and fingerprints match the shared Python CREATE
@@ -100,10 +102,10 @@ BEGIN
         selected := gen_random_uuid();
         PERFORM pg_advisory_xact_lock(hashtextextended(
             format('["gasha-case-v1",%s,"%s"]', tenant_json, selected), 0));
-        key_ref := encode(sha256(convert_to(format(
+        case_key_ref := encode(sha256(convert_to(format(
             '{"actor":"%s","domain":"gasha-case-key-v1","key":"%s","tenant":%s}',
             authority.actor_ref, replace(p_event_id::text, '-', ''), tenant_json), 'UTF8')), 'hex');
-        command_ref := encode(sha256(convert_to(format(
+        case_command_ref := encode(sha256(convert_to(format(
             '{"actor":"%s","assignee":null,"case":"%s","disposition":null,"domain":"gasha-case-command-v1","expected_revision":0,"operation":"create","reason":"source_evaluation","source":"%s","tenant":%s}',
             authority.actor_ref, selected, p_event_id, tenant_json), 'UTF8')), 'hex');
         root_payload := jsonb_build_object(
@@ -113,21 +115,40 @@ BEGIN
             'actor_ref', authority.actor_ref,
             'recorded_at', to_char(at_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
             'reason_code', 'source_evaluation', 'disposition', NULL,
-            'assignee_ref', NULL, 'idempotency_ref', key_ref,
-            'command_ref', command_ref, 'bank_execution', 'unknown');
+            'assignee_ref', NULL, 'idempotency_ref', case_key_ref,
+            'command_ref', case_command_ref, 'bank_execution', 'unknown');
         INSERT INTO analyst_case_events (
             tenant_id, case_id, revision, previous_revision, source_event_id,
             source_context_ref, actor_ref, occurred_at, idempotency_ref, command_ref,
             event_json, bank_execution
         ) VALUES (bound_tenant, selected, 1, NULL, p_event_id, source_context,
-            authority.actor_ref, at_time, key_ref, command_ref, root_payload, 'unknown');
+            authority.actor_ref, at_time, case_key_ref, case_command_ref, root_payload, 'unknown');
+        case_attempt_ref := replace(gen_random_uuid()::text, '-', '');
+        case_event_ref := encode(sha256(convert_to(format('["gasha-case-event-v1",%s,"%s",1]',
+                tenant_json, selected), 'UTF8')), 'hex');
         INSERT INTO security_audit_events (
             occurred_at, action, result, actor_ref, tenant_ref, reason,
             attempt_ref, event_ref, context_ref
-        ) VALUES (at_time, 'case.create', 'allowed', authority.actor_ref, tenant_ref,
-            'case_transition_committed', replace(gen_random_uuid()::text, '-', ''),
-            encode(sha256(convert_to(format('["gasha-case-event-v1",%s,"%s",1]',
-                tenant_json, selected), 'UTF8')), 'hex'), source_context);
+        ) VALUES (at_time, 'case.create', 'allowed', authority.actor_ref, audit_tenant_ref,
+            'case_transition_committed', case_attempt_ref, case_event_ref, source_context);
+        IF NOT EXISTS (
+            SELECT 1 FROM analyst_case_events c
+            WHERE c.tenant_id = bound_tenant AND c.case_id = selected AND c.revision = 1
+              AND c.previous_revision IS NULL AND c.source_event_id = p_event_id
+              AND c.source_context_ref = source_context AND c.actor_ref = authority.actor_ref
+              AND c.occurred_at = at_time AND c.idempotency_ref = case_key_ref
+              AND c.command_ref = case_command_ref AND c.event_json = root_payload
+              AND c.bank_execution = 'unknown'
+        ) OR 1 <> (
+            SELECT count(*) FROM security_audit_events s
+            WHERE s.action = 'case.create' AND s.result = 'allowed'
+              AND s.actor_ref = authority.actor_ref AND s.tenant_ref = audit_tenant_ref
+              AND s.event_ref = case_event_ref AND s.attempt_ref = case_attempt_ref
+              AND s.context_ref = source_context AND s.reason = 'case_transition_committed'
+              AND s.delivery_effect_xid = pg_current_xact_id()
+        ) THEN
+            RAISE EXCEPTION 'canonical case creation evidence mismatch' USING ERRCODE = '23514';
+        END IF;
     END IF;
 
     INSERT INTO evaluation_alerts (
@@ -143,12 +164,28 @@ BEGIN
     INSERT INTO security_audit_events (
         occurred_at, action, result, actor_ref, tenant_ref, reason,
         attempt_ref, event_ref, context_ref
-    ) VALUES (at_time, 'alert.generate', 'allowed', authority.actor_ref, tenant_ref,
+    ) VALUES (at_time, 'alert.generate', 'allowed', authority.actor_ref, audit_tenant_ref,
         'alert_committed', alert_attempt_ref, alert_event_ref, source_context);
     INSERT INTO shadow_delivery_receipts (
         tenant_id, event_id, binding_id, actor_ref, event_ref, attempt_ref
     ) VALUES (bound_tenant, p_event_id, bound_id, authority.actor_ref,
         alert_event_ref, alert_attempt_ref);
+
+    IF 1 <> (
+        SELECT count(*) FROM security_audit_events s
+        JOIN shadow_delivery_receipts r ON r.tenant_id = bound_tenant
+            AND r.event_id = p_event_id AND r.binding_id = bound_id
+            AND r.actor_ref = s.actor_ref AND r.event_ref = s.event_ref
+            AND r.attempt_ref = s.attempt_ref
+        WHERE s.action = 'alert.generate' AND s.result = 'allowed'
+          AND s.actor_ref = authority.actor_ref AND s.tenant_ref = audit_tenant_ref
+          AND s.event_ref = alert_event_ref AND s.attempt_ref = alert_attempt_ref
+          AND s.reason = 'alert_committed' AND s.context_ref = source_context
+          AND s.delivery_effect_xid = pg_current_xact_id()
+          AND r.effect_xid = pg_current_xact_id()
+    ) THEN
+        RAISE EXCEPTION 'canonical delivery audit/receipt mismatch' USING ERRCODE = '23514';
+    END IF;
 
     -- Recheck the live lease and installed authority after all effect SQL.
     -- A failure here rolls back the case, alert, audit and receipt together.
