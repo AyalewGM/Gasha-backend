@@ -90,3 +90,78 @@ REVOKE ALL ON FUNCTION shadow_claim_alert(text,text,text,integer) FROM PUBLIC;
 -- No terminal transition, case effect, or audit write is available here.
 -- Do not grant in a runtime installation until the complete state machine,
 -- policy activation, external credential and effect/audit gates are reviewed.
+
+-- Nonterminal failure only. A final attempt must remain fenced until a
+-- separately authorized terminal operation can atomically persist its audit.
+-- No raw table write grants or runtime EXECUTE grants are introduced.
+CREATE FUNCTION shadow_retry_alert(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text
+) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    bound_tenant text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('role') <> 'none' THEN
+        RAISE EXCEPTION 'invalid retry session' USING ERRCODE = '42501';
+    END IF;
+    IF p_event_id IS NULL OR p_lease_token IS NULL
+       OR p_policy_id IS NULL OR length(btrim(p_policy_id)) = 0
+       OR p_policy_version IS NULL OR length(btrim(p_policy_version)) = 0
+       OR p_policy_digest IS NULL OR p_policy_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid retry parameters' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT b.tenant_id INTO bound_tenant
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'retry requires bound materializer login' USING ERRCODE = '42501';
+    END IF;
+
+    UPDATE shadow_alert_delivery d
+    SET lease_token = NULL, leased_until = NULL,
+        failure_category = 'materialization_failed',
+        available_at = greatest(d.available_at,
+            clock_timestamp() + power(2, d.attempts) * interval '1 second')
+    FROM shadow_alert_intents i
+    JOIN evaluation_alert_policy_provenance p
+      ON (p.tenant_id, p.event_id) = (i.tenant_id, i.event_id)
+    JOIN tenant_alert_policy_installations t
+      ON (t.tenant_id, t.policy_id, t.policy_version) =
+         (p.tenant_id, p.policy_id, p.policy_version)
+    WHERE (d.tenant_id, d.event_id) = (i.tenant_id, i.event_id)
+      AND d.tenant_id = bound_tenant AND d.event_id = p_event_id
+      AND d.lease_token = p_lease_token AND d.leased_until > clock_timestamp()
+      AND d.state = 'pending' AND d.attempts BETWEEN 1 AND 2 AND i.qualified
+      AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+      AND p.content_digest = p_policy_digest
+      AND (p.content_digest, p.digest_schema, p.installation_ref) =
+          (t.content_digest, t.digest_schema, t.installation_ref)
+      AND i.intent_json->>'policy_id' = p.policy_id
+      AND i.intent_json->>'policy_version' = p.policy_version
+      AND i.intent_json->>'policy_digest' = p.content_digest
+      AND NOT EXISTS (
+          SELECT 1 FROM evaluation_alerts a
+          WHERE (a.tenant_id, a.event_id) = (d.tenant_id, d.event_id)
+      );
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'retry fence or eligibility lost' USING ERRCODE = '55000';
+    END IF;
+END;
+$$;
+
+DO $$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_retry_alert(uuid,uuid,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$$;
+REVOKE ALL ON FUNCTION shadow_retry_alert(uuid,uuid,text,text,text) FROM PUBLIC;
