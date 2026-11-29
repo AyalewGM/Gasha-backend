@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from gasha.cases.evaluation_alerts import (
     PostgresEvaluationAlertWriter,
     alert_evidence,
+    alert_policy_digest,
 )
 from gasha.decision.audit import audit_record
 from gasha.domain.models import FraudDecision
@@ -74,14 +75,21 @@ class PostgresShadowAlertWorker:
         writer = self._writer()
         tenant = writer.tenant_id
         token = uuid4()
+        policy = writer.policy
         try:
             with self._connection.cursor() as cursor:
+                cursor.execute("SHOW transaction_isolation", ())
+                if cursor.fetchone() != {"transaction_isolation": "read committed"}:
+                    raise ValueError("alert worker requires read committed isolation")
                 cursor.execute(
                     """WITH candidate AS (
                          SELECT d.tenant_id, d.event_id
                          FROM shadow_alert_delivery d
                          JOIN shadow_alert_intents i USING (tenant_id, event_id)
                          WHERE d.tenant_id = %s AND i.qualified AND d.state = 'pending'
+                           AND i.intent_json->>'policy_id' = %s
+                           AND i.intent_json->>'policy_version' = %s
+                           AND i.intent_json->>'policy_digest' = %s
                            AND d.available_at <= clock_timestamp()
                            AND (d.leased_until IS NULL OR d.leased_until <= clock_timestamp())
                          ORDER BY d.available_at, d.event_id
@@ -94,10 +102,14 @@ class PostgresShadowAlertWorker:
                        FROM candidate c
                        WHERE d.tenant_id = c.tenant_id AND d.event_id = c.event_id
                        RETURNING d.event_id""",
-                    (tenant, str(token), self._lease_seconds),
+                    (tenant, policy.policy_id, policy.version, alert_policy_digest(policy),
+                     str(token), self._lease_seconds),
                 )
                 row = cursor.fetchone()
-            writer.require_current_principal()
+            # Reverify after SQL, immediately before commit. The external
+            # verifier and database are not a distributed atomic transaction.
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during claim")
             self._connection.commit()
         except Exception:
             self._connection.rollback()
@@ -120,6 +132,9 @@ class PostgresShadowAlertWorker:
         identity = (tenant, str(claim.event_id))
         try:
             with self._connection.cursor() as cursor:
+                cursor.execute("SHOW transaction_isolation", ())
+                if cursor.fetchone() != {"transaction_isolation": "read committed"}:
+                    raise ValueError("alert worker requires read committed isolation")
                 cursor.execute(
                     """SELECT state FROM shadow_alert_delivery
                        WHERE tenant_id = %s AND event_id = %s AND lease_token = %s
@@ -162,10 +177,6 @@ class PostgresShadowAlertWorker:
                 )
                 _persist_alert_intent(cursor, record, self._configuration, inserted=False)
             writer.append(self._connection, record)
-            # Reverify authority after any blocking case/group lock. A revoked
-            # credential or replaced identity cannot commit the old effect.
-            if self._writer().principal != writer.principal:
-                raise ValueError("worker credential changed during materialization")
             with self._connection.cursor() as cursor:
                 cursor.execute(
                     """UPDATE shadow_alert_delivery
@@ -177,7 +188,10 @@ class PostgresShadowAlertWorker:
                 )
                 if cursor.rowcount != 1:
                     raise AlertLeaseLost("delivery fence lost before commit")
-            writer.require_current_principal()
+            # Reverify after all SQL, including any blocking case/group lock.
+            # Roll back the effect and acknowledgement on verifier failure.
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during materialization")
             self._connection.commit()
         except Exception:
             self._connection.rollback()
