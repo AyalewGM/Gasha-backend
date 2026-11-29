@@ -1494,8 +1494,9 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
     grant_claim(schema_name, roles["work_a"][0])
     grant_claim(schema_name, roles["work_b"][0])
     with connect("work_a") as db, connect("work_b") as foreign:
-        first = db.execute(CLAIM_SQL, claim_args()).fetchone()
-        other = foreign.execute(CLAIM_SQL, claim_args()).fetchone()
+        long_lease = (*claim_args()[:3], 300)
+        first = db.execute(CLAIM_SQL, long_lease).fetchone()
+        other = foreign.execute(CLAIM_SQL, long_lease).fetchone()
         claim = AlertClaim("tenant-a", first["event_id"], first["lease_token"])
         args = (claim.event_id, claim.token, *claim_args()[:3], principal.audit_actor, digest)
         with pytest.raises(InsufficientPrivilege):
@@ -1568,11 +1569,59 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
         db.rollback()
         with intents.alerts.connect(schema_name) as admin:
             assert all(intents.count(admin, t) == 0 for t in effects)
+        # Revoke the injected external credential at the final check, after
+        # successful SQL effects and the immediate deferred constraint check.
+        calls = 0
+
+        def revoked_after_effects():
+            nonlocal calls
+            calls += 1
+            if calls == 8:
+                raise ValueError("synthetic verifier revoked after effects")
+            return principal
+
+        with pytest.raises(ValueError, match="revoked after effects"):
+            intents.worker(db, credential=revoked_after_effects).materialize_restricted(claim)
+        assert db.info.transaction_status.name == "IDLE"
+        with intents.alerts.connect(schema_name) as admin:
+            assert all(intents.count(admin, t) == 0 for t in effects)
+            admin.execute("""
+                CREATE FUNCTION synthetic_wrong_delivery_actor()
+                RETURNS trigger LANGUAGE plpgsql AS $actor$
+                BEGIN
+                    NEW.actor_ref := repeat('0', 64);
+                    RETURN NEW;
+                END;
+                $actor$;
+                CREATE TRIGGER synthetic_wrong_delivery_actor
+                BEFORE INSERT ON security_audit_events
+                FOR EACH ROW WHEN (NEW.action = 'alert.generate')
+                EXECUTE FUNCTION synthetic_wrong_delivery_actor();
+            """)
+        with pytest.raises(CheckViolation, match="audit/receipt mismatch"):
+            worker.materialize_restricted(claim)
+        with intents.alerts.connect(schema_name) as admin:
+            assert all(intents.count(admin, t) == 0 for t in effects)
+            admin.execute(
+                "DROP TRIGGER synthetic_wrong_delivery_actor ON security_audit_events"
+            )
+            admin.execute(
+                "UPDATE shadow_materializer_authority "
+                "SET expires_at = clock_timestamp() - interval '1 second'"
+            )
+        with pytest.raises(InsufficientPrivilege):
+            worker.materialize_restricted(claim)
+        with intents.alerts.connect(schema_name) as admin:
+            assert all(intents.count(admin, t) == 0 for t in effects)
+            admin.execute(
+                "UPDATE shadow_materializer_authority SET expires_at = %s",
+                (principal.expires_at,),
+            )
         case_id = worker.materialize_restricted(claim)
         with pytest.raises(ObjectNotInPrerequisiteState):
             worker.materialize_restricted(claim)
         db.autocommit = True
-        next_row = db.execute(CLAIM_SQL, claim_args()).fetchone()
+        next_row = db.execute(CLAIM_SQL, long_lease).fetchone()
         assert next_row["event_id"] == second.event_id
         next_claim = AlertClaim("tenant-a", next_row["event_id"], next_row["lease_token"])
         db.autocommit = False
