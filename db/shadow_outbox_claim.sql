@@ -2,7 +2,7 @@
 -- Apply atomically as the trusted schema owner AFTER shadow_outbox_roles.sql.
 -- No grant to any runtime login here. Restricted-login fixtures may grant
 -- EXECUTE explicitly. Claim is NOT delivery authority or external verifier
--- proof; retry, terminal/audit and delivery operations remain outstanding.
+-- proof; expiry recovery and delivery operations remain outstanding.
 CREATE FUNCTION shadow_claim_alert(
     p_policy_id text, p_policy_version text, p_policy_digest text,
     p_lease_seconds integer
@@ -170,3 +170,99 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION shadow_retry_alert(uuid,uuid,text,text,text) FROM PUBLIC;
+
+-- Final live-owner failure only. Expired final leases require a separate
+-- recovery operation. This records database-binding attribution, NOT a
+-- verified external actor; runtime execution remains disabled.
+CREATE FUNCTION shadow_fail_final_alert(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text
+) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    bound_tenant text;
+    bound_id uuid;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('role') <> 'none' THEN
+        RAISE EXCEPTION 'invalid terminal session' USING ERRCODE = '42501';
+    END IF;
+    IF p_event_id IS NULL OR p_lease_token IS NULL
+       OR p_policy_id IS NULL OR length(btrim(p_policy_id)) = 0
+       OR p_policy_version IS NULL OR length(btrim(p_policy_version)) = 0
+       OR p_policy_digest IS NULL OR p_policy_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid terminal parameters' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'terminal failure requires bound materializer login'
+            USING ERRCODE = '42501';
+    END IF;
+
+    UPDATE shadow_alert_delivery d
+    SET state = 'dead_letter', failure_category = 'materialization_failed',
+        lease_token = NULL, lease_owner_binding_id = NULL, leased_until = NULL
+    FROM shadow_alert_intents i
+    JOIN evaluation_alert_policy_provenance p
+      ON (p.tenant_id, p.event_id) = (i.tenant_id, i.event_id)
+    JOIN tenant_alert_policy_installations t
+      ON (t.tenant_id, t.policy_id, t.policy_version) =
+         (p.tenant_id, p.policy_id, p.policy_version)
+    WHERE (d.tenant_id, d.event_id) = (i.tenant_id, i.event_id)
+      AND d.tenant_id = bound_tenant AND d.event_id = p_event_id
+      AND d.lease_token = p_lease_token AND d.lease_owner_binding_id = bound_id
+      AND d.leased_until > clock_timestamp()
+      AND d.state = 'pending' AND d.attempts = 3 AND i.qualified
+      AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+      AND p.content_digest = p_policy_digest
+      AND (p.content_digest, p.digest_schema, p.installation_ref) =
+          (t.content_digest, t.digest_schema, t.installation_ref)
+      AND i.intent_json->>'policy_id' = p.policy_id
+      AND i.intent_json->>'policy_version' = p.policy_version
+      AND i.intent_json->>'policy_digest' = p.content_digest
+      AND NOT EXISTS (
+          SELECT 1 FROM evaluation_alerts a
+          WHERE (a.tenant_id, a.event_id) = (d.tenant_id, d.event_id)
+      );
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'terminal fence or eligibility lost' USING ERRCODE = '55000';
+    END IF;
+
+    -- No caller-supplied actor, tenant, event reference, reason or audit
+    -- result. Domain-separated DB binding/event references are intentionally
+    -- distinct from external-verifier actor/event references. Tenant hash
+    -- and policy context match the existing audit convention.
+    -- Failure to append aborts the entire statement and its state change.
+    INSERT INTO security_audit_events (
+        occurred_at, action, result, actor_ref, tenant_ref,
+        reason, attempt_ref, event_ref, context_ref
+    ) VALUES (
+        clock_timestamp(), 'alert.dead_letter', 'allowed',
+        encode(sha256(convert_to(
+            jsonb_build_array('gasha-db-binding-v1', bound_id)::text, 'UTF8')), 'hex'),
+        encode(sha256(convert_to(bound_tenant, 'UTF8')), 'hex'),
+        'materialization_failed', replace(gen_random_uuid()::text, '-', ''),
+        encode(sha256(convert_to(
+            jsonb_build_array('gasha-db-terminal-event-v1', bound_tenant, p_event_id)::text,
+            'UTF8')), 'hex'),
+        p_policy_digest
+    );
+END;
+$$;
+
+DO $$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_fail_final_alert(uuid,uuid,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$$;
+REVOKE ALL ON FUNCTION shadow_fail_final_alert(uuid,uuid,text,text,text) FROM PUBLIC;
