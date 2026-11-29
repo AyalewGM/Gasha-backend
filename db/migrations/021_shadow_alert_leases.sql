@@ -1,0 +1,23 @@
+-- #47 synthetic-only worker ledger, additive; no effect on legacy scoring.
+ALTER TABLE shadow_alert_delivery
+    ADD COLUMN IF NOT EXISTS lease_token UUID,
+    ADD COLUMN IF NOT EXISTS leased_until TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS failure_category TEXT;
+
+ALTER TABLE shadow_alert_delivery
+    ADD CONSTRAINT shadow_alert_delivery_lease_pair
+        CHECK ((lease_token IS NULL) = (leased_until IS NULL)),
+    ADD CONSTRAINT shadow_alert_delivery_terminal_unleased
+        CHECK (state = 'pending' OR lease_token IS NULL),
+    ADD CONSTRAINT shadow_alert_delivery_clock
+        CHECK ((state = 'delivered') = (delivered_at IS NOT NULL)),
+    ADD CONSTRAINT shadow_alert_delivery_failure_category
+        CHECK (failure_category IS NULL OR failure_category IN
+               ('materialization_failed', 'lease_expired'));
+
+CREATE INDEX IF NOT EXISTS shadow_alert_delivery_claim_idx
+    ON shadow_alert_delivery (tenant_id, available_at, event_id)
+    WHERE state = 'pending';
