@@ -904,3 +904,98 @@ def test_expired_final_recovery_requires_separate_authority_and_audit(claim_outb
                 ).fetchall() == old_rows
             assert intents.count(admin, "evaluation_alerts") == 0
             assert intents.count(admin, "analyst_case_events") == 0
+
+
+READ_CLAIM_SQL = "SELECT * FROM shadow_read_claimed_alert(%s, %s, %s, %s, %s)"
+
+
+def test_claimed_canonical_input_is_owner_fenced_and_read_only(claim_outbox):
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    grant_claim(schema_name, roles["work_b"][0])
+    tables = (
+        "shadow_alert_delivery", "shadow_evaluations", "fraud_decision_audit",
+        "evaluation_alert_policy_provenance", "shadow_alert_intents",
+    )
+    with connect("work_a") as owner, connect("work_b") as foreign:
+        first = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        other = foreign.execute(CLAIM_SQL, claim_args()).fetchone()
+        args = (first["event_id"], first["lease_token"], *claim_args()[:3])
+        other_args = (other["event_id"], other["lease_token"], *claim_args()[:3])
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute(READ_CLAIM_SQL, args)
+        with intents.alerts.connect(schema_name) as admin:
+            for role, _, _ in roles.values():
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION "
+                    "shadow_read_claimed_alert(uuid,uuid,text,text,text) TO {}"
+                ).format(sql.Identifier(role)))
+            expected = admin.execute(
+                """SELECT e.record_json, a.decision_json, a.signal_policy_versions_json,
+                          a.evidence_json, i.intent_json, t.content_json AS policy_content,
+                          p.digest_schema, p.installation_ref
+                   FROM shadow_evaluations e
+                   JOIN fraud_decision_audit a USING (tenant_id, event_id)
+                   JOIN shadow_alert_intents i USING (tenant_id, event_id)
+                   JOIN evaluation_alert_policy_provenance p USING (tenant_id, event_id)
+                   JOIN tenant_alert_policy_installations t
+                     ON (t.tenant_id, t.policy_id, t.policy_version) =
+                        (p.tenant_id, p.policy_id, p.policy_version)
+                   WHERE e.tenant_id = 'tenant-a' AND e.event_id = %s""",
+                (first["event_id"],),
+            ).fetchone()
+            before = {
+                table: admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall()
+                for table in tables
+            }
+            audit_before = intents.count(admin, "security_audit_events")
+        for table in ("shadow_evaluations", "fraud_decision_audit"):
+            with pytest.raises(InsufficientPrivilege):
+                owner.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
+        assert owner.execute(READ_CLAIM_SQL, args).fetchall() == [expected]
+        assert foreign.execute(READ_CLAIM_SQL, other_args).fetchone()["intent_json"][
+            "tenant_id"
+        ] == "tenant-b"
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(READ_CLAIM_SQL, other_args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            foreign.execute(READ_CLAIM_SQL, args)
+        with connect("peer_a") as peer, pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(READ_CLAIM_SQL, args)
+        with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+            scorer.execute(READ_CLAIM_SQL, args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(READ_CLAIM_SQL, (args[0], uuid4(), *args[2:]))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(READ_CLAIM_SQL, (*args[:-1], "0" * 64))
+        with intents.alerts.connect(schema_name) as admin:
+            for table, rows in before.items():
+                assert admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall() == rows
+            assert intents.count(admin, "security_audit_events") == audit_before
+            assert intents.count(admin, "evaluation_alerts") == 0
+            assert intents.count(admin, "analyst_case_events") == 0
+            admin.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE tenant_id = 'tenant-a'"
+            )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(READ_CLAIM_SQL, args)
+        reclaimed = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        new_args = (reclaimed["event_id"], reclaimed["lease_token"], *claim_args()[:3])
+        assert owner.execute(READ_CLAIM_SQL, new_args).fetchall() == [expected]
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(READ_CLAIM_SQL, args)
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["work_a"][0],),
+            )
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute(READ_CLAIM_SQL, new_args)
