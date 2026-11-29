@@ -1051,3 +1051,47 @@ def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
             "SELECT count(*) AS n FROM security_audit_events "
             "WHERE action = 'alert.generate'"
         ).fetchone()["n"] == 1
+
+
+def test_delivery_guard_rejects_wrong_tenant_alert_audit(outbox):
+    """Tampered audit tenant cannot acknowledge delivery or create a case."""
+    from psycopg.errors import CheckViolation
+
+    sample = intents.alerts.event()
+    intents.score(outbox, sample)
+    with intents.alerts.connect(outbox) as admin:
+        admin.execute(
+            (intents.alerts.MIGRATIONS.parent / "shadow_outbox_delivery_guard.sql").read_text()
+        )
+        admin.execute("""
+            CREATE FUNCTION corrupt_synthetic_alert_audit_tenant()
+            RETURNS trigger LANGUAGE plpgsql AS $body$
+            BEGIN
+                NEW.tenant_ref := repeat('0', 64);
+                RETURN NEW;
+            END;
+            $body$;
+            CREATE TRIGGER synthetic_wrong_tenant_audit
+            BEFORE INSERT ON security_audit_events
+            FOR EACH ROW WHEN (NEW.action = 'alert.generate')
+            EXECUTE FUNCTION corrupt_synthetic_alert_audit_tenant();
+        """)
+    with intents.alerts.connect(outbox) as db:
+        worker = intents.worker(db)
+        claim = worker.claim()
+        assert claim is not None and claim.event_id == sample.event_id
+        with pytest.raises(CheckViolation):
+            worker.materialize(claim)
+    with intents.alerts.connect(outbox) as db:
+        assert db.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+            (sample.event_id,),
+        ).fetchone()["state"] == "pending"
+        assert intents.count(db, "shadow_evaluations") == 1
+        assert intents.count(db, "shadow_alert_intents") == 1
+        assert intents.count(db, "evaluation_alerts") == 0
+        assert intents.count(db, "analyst_case_events") == 0
+        assert db.execute(
+            "SELECT count(*) AS n FROM security_audit_events "
+            "WHERE action = 'alert.generate'"
+        ).fetchone()["n"] == 0
