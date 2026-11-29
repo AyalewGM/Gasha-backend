@@ -1233,3 +1233,99 @@ def test_delivery_guard_rejects_case_or_audit_effect_mismatch(outbox, fault):
             (sample.event_id,),
         ).fetchone()["state"] == "pending"
         assert {table: intents.count(db, table) for table in tables} == before
+
+
+def test_restricted_case_selection_locks_canonical_group_and_case(claim_outbox):
+    from json import dumps
+
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    grant_claim(schema_name, roles["work_b"][0])
+    select_case = "SELECT shadow_lock_claimed_case(%s,%s,%s,%s,%s) AS case_id"
+    with connect("work_a") as owner, connect("work_b") as foreign:
+        claim = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        other = foreign.execute(CLAIM_SQL, claim_args()).fetchone()
+        args = (claim["event_id"], claim["lease_token"], *claim_args()[:3])
+        foreign_args = (other["event_id"], other["lease_token"], *claim_args()[:3])
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute(select_case, args)
+        with intents.alerts.connect(schema_name) as admin:
+            for role, _, _ in roles.values():
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION "
+                    "shadow_lock_claimed_case(uuid,uuid,text,text,text) TO {}"
+                ).format(sql.Identifier(role)))
+            group = admin.execute(
+                "SELECT intent_json->>'group_ref' AS group_ref FROM shadow_alert_intents "
+                "WHERE tenant_id = 'tenant-a'"
+            ).fetchone()["group_ref"]
+
+        # No case exists yet; the group lock still serializes competing creates.
+        with owner.transaction():
+            assert owner.execute(select_case, args).fetchone()["case_id"] is None
+            with intents.alerts.connect(schema_name) as admin:
+                assert admin.execute(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked",
+                    (group,),
+                ).fetchone()["locked"] is False
+
+        # Seed a legitimate existing case via the canonical legacy writer,
+        # only in this disposable schema. The restricted path cannot write it.
+        intents.alerts.evaluate(schema_name, intents.alerts.event())
+        with intents.alerts.connect(schema_name) as admin:
+            root = admin.execute(
+                "SELECT case_id, group_ref FROM evaluation_alerts WHERE tenant_id = 'tenant-a'"
+            ).fetchone()
+            assert root["group_ref"] == group
+            tables = (
+                "shadow_evaluations", "fraud_decision_audit",
+                "evaluation_alert_policy_provenance", "shadow_alert_intents",
+                "shadow_alert_delivery", "evaluation_alerts", "analyst_case_events",
+                "security_audit_events",
+            )
+            before = {
+                table: admin.execute(
+                    sql.SQL("SELECT * FROM {}").format(sql.Identifier(table))
+                ).fetchall()
+                for table in tables
+            }
+        with owner.transaction():
+            assert owner.execute(select_case, args).fetchone()["case_id"] == root["case_id"]
+            case_key = dumps(
+                ["gasha-case-v1", "tenant-a", str(root["case_id"])],
+                separators=(",", ":"),
+            )
+            with intents.alerts.connect(schema_name) as admin:
+                for key in (group, case_key):
+                    assert admin.execute(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS locked",
+                        (key,),
+                    ).fetchone()["locked"] is False
+        for table in ("evaluation_alerts", "analyst_case_events", "security_audit_events"):
+            with pytest.raises(InsufficientPrivilege):
+                owner.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
+        assert foreign.execute(select_case, foreign_args).fetchone()["case_id"] is None
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(select_case, foreign_args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            foreign.execute(select_case, args)
+        with connect("peer_a") as peer, pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(select_case, args)
+        with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+            scorer.execute(select_case, args)
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(select_case, (args[0], uuid4(), *args[2:]))
+        with intents.alerts.connect(schema_name) as admin:
+            for table, rows in before.items():
+                assert admin.execute(
+                    sql.SQL("SELECT * FROM {}").format(sql.Identifier(table))
+                ).fetchall() == rows
+            admin.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE tenant_id = 'tenant-a'"
+            )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(select_case, args)
