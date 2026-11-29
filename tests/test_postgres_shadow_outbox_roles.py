@@ -692,10 +692,86 @@ def test_final_live_owner_failure_atomic_audit_and_immutable_evidence(claim_outb
             assert audit["tenant_ref"] == sha256(b"tenant-a").hexdigest()
             assert audit["context_ref"] == claim_args()[2]
             assert audit["reason"] == "materialization_failed"
-            assert len(audit["actor_ref"]) == len(audit["event_ref"]) == 64
+            binding_id = before[0]["lease_owner_binding_id"]
+            actor_ref = sha256(
+                f'["gasha-db-binding-v1", "{binding_id}"]'.encode()
+            ).hexdigest()
+            assert audit["actor_ref"] == actor_ref
+            assert len(audit["event_ref"]) == 64
+            issued = admin.execute(
+                "SELECT * FROM shadow_outbox_binding_history WHERE binding_id = %s",
+                (binding_id,),
+            ).fetchone()
+            assert issued["lifecycle"] == "issued"
+            assert issued["service_login"] == roles["work_a"][0]
+            assert issued["tenant_id"] == "tenant-a"
+            assert issued["lane"] == "materializer"
+            assert issued["actor_ref"] == actor_ref
             for table, old_rows in evidence.items():
                 assert admin.execute(
                     f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
                 ).fetchall() == old_rows
             assert intents.count(admin, "evaluation_alerts") == 0
             assert intents.count(admin, "analyst_case_events") == 0
+
+        # Audit attribution survives revoke/rebind; the successor must not
+        # inherit the old actor reference or be able to relabel the history.
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute("SELECT * FROM shadow_outbox_binding_history")
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute("DELETE FROM shadow_outbox_binding_history")
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s",
+                (binding_id,),
+            )
+            admin.execute(
+                "INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)"
+                " VALUES (%s::regrole::oid, 'tenant-a', 'materializer')",
+                (roles["work_a"][0],),
+            )
+            history = admin.execute(
+                "SELECT * FROM shadow_outbox_binding_history WHERE role_oid = %s"
+                " ORDER BY recorded_at, lifecycle",
+                (issued["role_oid"],),
+            ).fetchall()
+            assert len(history) == 3
+            assert history[0] == issued
+            assert history[1] == {
+                **issued, "lifecycle": "retired", "recorded_at": history[1]["recorded_at"],
+            }
+            assert history[1]["recorded_at"] >= issued["recorded_at"]
+            assert history[2]["lifecycle"] == "issued"
+            assert history[2]["binding_id"] != binding_id
+            assert history[2]["actor_ref"] != actor_ref
+            assert admin.execute(
+                "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
+            ).fetchone() == audit
+        for statement in (
+            "UPDATE shadow_outbox_binding_history SET service_login = 'forged'",
+            "DELETE FROM shadow_outbox_binding_history",
+            "TRUNCATE shadow_outbox_binding_history",
+            "TRUNCATE shadow_outbox_role_bindings",
+        ):
+            with (
+                intents.alerts.connect(schema_name) as admin,
+                pytest.raises(InsufficientPrivilege),
+            ):
+                admin.execute(statement)
+        # A rollback of revocation must also roll back its history event.
+        with intents.alerts.connect(schema_name) as admin:
+            with admin.transaction():
+                admin.execute(
+                    "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s",
+                    (history[2]["binding_id"],),
+                )
+                raise Rollback
+            assert admin.execute(
+                "SELECT * FROM shadow_outbox_binding_history WHERE role_oid = %s"
+                " ORDER BY recorded_at, lifecycle",
+                (issued["role_oid"],),
+            ).fetchall() == history
+            assert admin.execute(
+                "SELECT binding_id FROM shadow_outbox_role_bindings WHERE role_oid = %s",
+                (issued["role_oid"],),
+            ).fetchone()["binding_id"] == history[2]["binding_id"]
