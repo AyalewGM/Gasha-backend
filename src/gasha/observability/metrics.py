@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from math import ceil
-from statistics import fmean, median
+from statistics import median
+from threading import Lock
 from typing import Protocol
 
 # Only low-cardinality, tenant-safe dimensions may ever become labels.
@@ -51,18 +54,46 @@ class MetricsRegistry(Protocol):
     ) -> None: ...
 
 
+LATENCY_SAMPLE_LIMIT = 4096
+
+
+@dataclass(slots=True)
+class _LatencySeries:
+    # Retain the latest bounded sample window for percentiles; lifetime
+    # count, mean and maximum are independent of the retained window.
+    samples: deque[float] = field(
+        default_factory=lambda: deque(maxlen=LATENCY_SAMPLE_LIMIT)
+    )
+    count: int = 0
+    mean: float = 0.0
+    maximum: float = float("-inf")
+
+    def add(self, value: float) -> None:
+        self.count += 1
+        self.mean += (value - self.mean) / self.count
+        self.maximum = max(self.maximum, value)
+        self.samples.append(value)
+
+
 class InMemoryMetricsRegistry:
-    """Deterministic in-memory registry for tests and local runs."""
+    """Thread-safe local registry; bounded latency storage per metric/label series.
+
+    Percentiles and median describe the latest LATENCY_SAMPLE_LIMIT observations,
+    not the lifetime distribution. Export to a real metrics backend for long-run
+    workload percentiles. Count, mean and maximum cover the full series.
+    """
 
     def __init__(self) -> None:
         self._counters: dict[tuple[str, LabelSet], int] = {}
-        self._observations: dict[tuple[str, LabelSet], list[float]] = {}
+        self._observations: dict[tuple[str, LabelSet], _LatencySeries] = {}
+        self._lock = Lock()
 
     def increment(
         self, name: str, *, labels: Mapping[str, str] | None = None
     ) -> None:
         key = (name, _labels(labels))
-        self._counters[key] = self._counters.get(key, 0) + 1
+        with self._lock:
+            self._counters[key] = self._counters.get(key, 0) + 1
 
     def observe(
         self,
@@ -72,24 +103,35 @@ class InMemoryMetricsRegistry:
         labels: Mapping[str, str] | None = None,
     ) -> None:
         key = (name, _labels(labels))
-        self._observations.setdefault(key, []).append(value)
+        with self._lock:
+            series = self._observations.get(key)
+            if series is None:
+                series = self._observations[key] = _LatencySeries()
+            series.add(value)
 
     def counter(
         self, name: str, *, labels: Mapping[str, str] | None = None
     ) -> int:
-        return self._counters.get((name, _labels(labels)), 0)
+        key = (name, _labels(labels))
+        with self._lock:
+            return self._counters.get(key, 0)
 
     def latency_summary(
         self, name: str, *, labels: Mapping[str, str] | None = None
     ) -> dict[str, float] | None:
-        samples = self._observations.get((name, _labels(labels)))
-        if not samples:
-            return None
+        key = (name, _labels(labels))
+        with self._lock:
+            series = self._observations.get(key)
+            if series is None:
+                return None
+            samples = list(series.samples)
+            count, mean, maximum = series.count, series.mean, series.maximum
         return {
-            "count": float(len(samples)),
-            "mean": fmean(samples),
+            "count": float(count),
+            "mean": mean,
             "median": median(samples),
             "p95": percentile(samples, 95),
             "p99": percentile(samples, 99),
-            "max": max(samples),
+            "max": maximum,
+            "percentile_sample_count": float(len(samples)),
         }
