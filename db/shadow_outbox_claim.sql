@@ -12,6 +12,7 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     bound_tenant text;
+    bound_id uuid;
     new_token uuid := pg_catalog.gen_random_uuid();
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed'
@@ -26,9 +27,10 @@ BEGIN
     END IF;
 
     -- Lock the binding until transaction end; removal cannot overtake a
-    -- claim already admitted. This is bounded DB revocation, not atomic IdP
-    -- revocation. No tenant or token supplied by the caller.
-    SELECT b.tenant_id INTO bound_tenant
+    -- claim already admitted. Transaction lifetime and trusted termination
+    -- remain separate activation gates; this is not instantaneous revocation.
+    -- No tenant or token supplied by the caller.
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
     WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
     FOR SHARE;
@@ -66,7 +68,8 @@ BEGIN
         LIMIT 1 FOR UPDATE OF d SKIP LOCKED
     )
     UPDATE shadow_alert_delivery d
-    SET lease_token = new_token, leased_until =
+    SET lease_token = new_token, lease_owner_binding_id = bound_id,
+        leased_until =
         clock_timestamp() + p_lease_seconds * interval '1 second',
         attempts = d.attempts + 1
     FROM candidate c
@@ -103,6 +106,7 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     bound_tenant text;
+    bound_id uuid;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed'
        OR current_setting('role') <> 'none' THEN
@@ -115,7 +119,7 @@ BEGIN
         RAISE EXCEPTION 'invalid retry parameters' USING ERRCODE = '22023';
     END IF;
 
-    SELECT b.tenant_id INTO bound_tenant
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
     WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
     FOR SHARE;
@@ -124,7 +128,7 @@ BEGIN
     END IF;
 
     UPDATE shadow_alert_delivery d
-    SET lease_token = NULL, leased_until = NULL,
+    SET lease_token = NULL, lease_owner_binding_id = NULL, leased_until = NULL,
         failure_category = 'materialization_failed',
         available_at = greatest(d.available_at,
             clock_timestamp() + power(2, d.attempts) * interval '1 second')
@@ -136,7 +140,8 @@ BEGIN
          (p.tenant_id, p.policy_id, p.policy_version)
     WHERE (d.tenant_id, d.event_id) = (i.tenant_id, i.event_id)
       AND d.tenant_id = bound_tenant AND d.event_id = p_event_id
-      AND d.lease_token = p_lease_token AND d.leased_until > clock_timestamp()
+      AND d.lease_token = p_lease_token AND d.lease_owner_binding_id = bound_id
+      AND d.leased_until > clock_timestamp()
       AND d.state = 'pending' AND d.attempts BETWEEN 1 AND 2 AND i.qualified
       AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
       AND p.content_digest = p_policy_digest

@@ -24,6 +24,7 @@ def restricted_outbox(outbox):
         "score_a": (f"gasha_score_a_{suffix}", "tenant-a", "scorer"),
         "work_a": (f"gasha_work_a_{suffix}", "tenant-a", "materializer"),
         "work_b": (f"gasha_work_b_{suffix}", "tenant-b", "materializer"),
+        "peer_a": (f"gasha_peer_a_{suffix}", "tenant-a", "materializer"),
     }
     password = uuid4().hex
     created = []
@@ -66,7 +67,12 @@ def restricted_outbox(outbox):
                 ))
                 admin.execute(sql.SQL(
                     "GRANT SELECT ON shadow_outbox_role_bindings, "
-                    "shadow_alert_intents, shadow_alert_delivery TO {}"
+                    "shadow_alert_intents TO {}"
+                ).format(ident))
+                admin.execute(sql.SQL(
+                    "GRANT SELECT (tenant_id, event_id, state, attempts, available_at, "
+                    "leased_until, delivered_at, failure_category) "
+                    "ON shadow_alert_delivery TO {}"
                 ).format(ident))
                 if lane == "scorer":
                     admin.execute(sql.SQL(
@@ -177,9 +183,9 @@ def test_outbox_binding_and_grant_revocation_on_reused_login(restricted_outbox):
         with pytest.raises(InsufficientPrivilege):
             worker.execute("UPDATE shadow_alert_delivery SET attempts = 1")
         with intents.alerts.connect(schema_name) as admin:
-            admin.execute(sql.SQL("REVOKE SELECT ON shadow_alert_delivery FROM {}").format(
-                sql.Identifier(roles["work_a"][0]),
-            ))
+            admin.execute(sql.SQL(
+                "REVOKE SELECT (tenant_id) ON shadow_alert_delivery FROM {}"
+            ).format(sql.Identifier(roles["work_a"][0])))
         with pytest.raises(InsufficientPrivilege):
             worker.execute("SELECT tenant_id FROM shadow_alert_delivery")
 
@@ -484,5 +490,90 @@ def test_retry_fence_backoff_and_final_attempt_denied(claim_outbox):
                     f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
                 ).fetchall() == rows
             assert intents.count(admin, "security_audit_events") == audit_before
+            assert intents.count(admin, "evaluation_alerts") == 0
+            assert intents.count(admin, "analyst_case_events") == 0
+
+
+def test_retry_requires_current_claim_owner_even_with_disclosed_token(claim_outbox):
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    schema_name, connect, roles = claim_outbox
+    for key in ("work_a", "peer_a"):
+        grant_claim(schema_name, roles[key][0])
+        grant_retry(schema_name, roles[key][0])
+    with connect("work_a") as owner, connect("peer_a") as peer:
+        first = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+        assert first is not None
+        for connection in (owner, peer):
+            for column in ("lease_token", "lease_owner_binding_id"):
+                with pytest.raises(InsufficientPrivilege):
+                    connection.execute(f"SELECT {column} FROM shadow_alert_delivery")
+        tables = (
+            "shadow_evaluations", "fraud_decision_audit",
+            "evaluation_alert_policy_provenance", "shadow_alert_intents",
+        )
+        with intents.alerts.connect(schema_name) as admin:
+            before = admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall()
+            evidence = {
+                table: admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall()
+                for table in tables
+            }
+            audit = intents.count(admin, "security_audit_events")
+        # Simulate a leaked fence: a same-tenant peer still has no authority.
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            peer.execute(RETRY_SQL, retry_args(first))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["work_a"][0],),
+            )
+        with pytest.raises(InsufficientPrivilege):
+            owner.execute(RETRY_SQL, retry_args(first))
+        # Rebinding the same login must not resurrect its revoked claim.
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)"
+                " VALUES (%s::regrole::oid, 'tenant-a', 'materializer')",
+                (roles["work_a"][0],),
+            )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(RETRY_SQL, retry_args(first))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+            ).fetchall() == before
+            admin.execute(
+                "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                " WHERE tenant_id = 'tenant-a'"
+            )
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(RETRY_SQL, retry_args(first))
+        # Expiry recovery is a new claim, not permission to reuse the old fence.
+        second = peer.execute(CLAIM_SQL, claim_args()).fetchone()
+        assert second["event_id"] == first["event_id"]
+        assert second["lease_token"] != first["lease_token"]
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            owner.execute(RETRY_SQL, retry_args(second))
+        peer.execute(RETRY_SQL, retry_args(second))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT attempts, lease_token, lease_owner_binding_id, state "
+                "FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+            ).fetchone() == {
+                "attempts": 2, "lease_token": None, "lease_owner_binding_id": None,
+                "state": "pending",
+            }
+            for table, rows in evidence.items():
+                assert admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall() == rows
+            assert intents.count(admin, "security_audit_events") == audit
             assert intents.count(admin, "evaluation_alerts") == 0
             assert intents.count(admin, "analyst_case_events") == 0

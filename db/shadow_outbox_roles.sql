@@ -10,9 +10,22 @@
 
 CREATE TABLE shadow_outbox_role_bindings (
     role_oid OID PRIMARY KEY,
+    binding_id UUID NOT NULL UNIQUE DEFAULT pg_catalog.gen_random_uuid(),
     tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0),
     lane TEXT NOT NULL CHECK (lane IN ('scorer', 'materializer'))
 );
+-- Bindings are immutable; revoke by DELETE and provision a fresh binding ID.
+-- Runtime roles never have mutation rights on this table.
+CREATE FUNCTION reject_outbox_binding_update() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    RAISE EXCEPTION 'replace binding by revoke and rebind' USING ERRCODE = '42501';
+END;
+$$;
+CREATE TRIGGER shadow_outbox_binding_immutable BEFORE UPDATE
+    ON shadow_outbox_role_bindings FOR EACH ROW
+    EXECUTE FUNCTION reject_outbox_binding_update();
+REVOKE ALL ON FUNCTION reject_outbox_binding_update() FROM PUBLIC;
 REVOKE ALL ON shadow_outbox_role_bindings FROM PUBLIC;
 ALTER TABLE shadow_outbox_role_bindings ENABLE ROW LEVEL SECURITY;
 CREATE POLICY outbox_binding_self ON shadow_outbox_role_bindings
@@ -20,6 +33,14 @@ CREATE POLICY outbox_binding_self ON shadow_outbox_role_bindings
         current_user = session_user AND role_oid = session_user::regrole::oid
     );
 
+-- Optional installation must start without pre-existing active leases. The
+-- pairing constraint rejects mixed-mode installation rather than adopting an
+-- unowned legacy lease. No reference FK: revocation must not erase a fence.
+ALTER TABLE shadow_alert_delivery
+    ADD COLUMN lease_owner_binding_id UUID,
+    ADD CONSTRAINT shadow_alert_delivery_owner_pair CHECK (
+        (lease_token IS NULL) = (lease_owner_binding_id IS NULL)
+    );
 REVOKE ALL ON shadow_alert_intents, shadow_alert_delivery FROM PUBLIC;
 ALTER TABLE shadow_alert_intents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE shadow_alert_delivery ENABLE ROW LEVEL SECURITY;
@@ -60,6 +81,7 @@ CREATE POLICY outbox_delivery_append ON shadow_alert_delivery
         )
         AND attempts = 0
         AND lease_token IS NULL AND leased_until IS NULL
+        AND lease_owner_binding_id IS NULL
         AND delivered_at IS NULL AND failure_category IS NULL
         AND EXISTS (
             SELECT 1 FROM shadow_alert_intents i
@@ -77,7 +99,13 @@ CREATE POLICY outbox_delivery_append ON shadow_alert_delivery
 -- Owner intentionally retains maintenance access. Before activating any
 -- runtime, verify distinct non-owner identities and all inherited grants.
 -- Example grant shape (substitute an owner-provisioned role, not request data):
--- BOTH: schema USAGE; SELECT on bindings, intents and delivery.
+-- BOTH: schema USAGE; SELECT on bindings and intents; column-level SELECT
+-- (tenant_id, event_id, state, attempts, available_at, leased_until,
+-- delivered_at, failure_category) on delivery. Never grant table SELECT,
+-- lease_token or lease_owner_binding_id SELECT to runtime logins. Reconcile
+-- inherited/default/explicit grants before installation; the claim result
+-- conveys the fence only to the claiming login. A readable fence alone is
+-- never authorization; transitions also match the current binding epoch.
 -- SCORER: INSERT on intents; INSERT (tenant_id, event_id, state) on delivery;
 -- no UPDATE or DELETE. Ledger timing and attempts use database defaults.
 -- MATERIALIZER: SELECT only; no raw INSERT, UPDATE or DELETE on either table.
