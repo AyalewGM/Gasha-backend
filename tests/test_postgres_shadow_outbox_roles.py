@@ -1001,7 +1001,8 @@ def test_claimed_canonical_input_is_owner_fenced_and_read_only(claim_outbox):
             owner.execute(READ_CLAIM_SQL, new_args)
 
 
-def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
+@pytest.mark.parametrize("savepoint", [False, True])
+def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox, savepoint):
     """Optional DB guard rejects fabricated delivery and accepts canonical worker effects."""
     from psycopg.errors import CheckViolation
 
@@ -1040,6 +1041,9 @@ def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
         materializer = intents.worker(db)
         claim = materializer.claim()
         assert claim is not None
+        top_xid = db.execute("SELECT pg_current_xact_id()::text AS xid").fetchone()["xid"]
+        if savepoint:
+            db.execute("SAVEPOINT downstream_effects")
         materializer.materialize(claim)
     with intents.alerts.connect(schema_name) as db:
         assert db.execute(
@@ -1051,6 +1055,35 @@ def test_delivery_commit_requires_same_transaction_alert_case_and_audit(outbox):
             "SELECT count(*) AS n FROM security_audit_events "
             "WHERE action = 'alert.generate'"
         ).fetchone()["n"] == 1
+
+    with intents.alerts.connect(schema_name) as db:
+        for table in ("evaluation_alerts", "security_audit_events"):
+            where = " WHERE action = 'alert.generate'" if table == "security_audit_events" else ""
+            row = db.execute(
+                f"SELECT delivery_effect_xid::text AS xid FROM {table}{where}"
+            ).fetchone()
+            assert row["xid"] == top_xid
+
+    # Privileged test-only ledger reset simulates a pending row accompanied
+    # by complete effects from a *previous* transaction. No restamping.
+    with intents.alerts.connect(schema_name) as db:
+        db.execute(
+            "UPDATE shadow_alert_delivery SET state = 'pending', delivered_at = NULL "
+            "WHERE event_id = %s", (sample.event_id,),
+        )
+    with pytest.raises(CheckViolation), intents.alerts.connect(schema_name) as db:
+        db.execute(
+            "UPDATE shadow_alert_delivery "
+            "SET state = 'delivered', delivered_at = clock_timestamp() "
+            "WHERE event_id = %s", (sample.event_id,),
+        )
+    with intents.alerts.connect(schema_name) as db:
+        assert db.execute(
+            "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+            (sample.event_id,),
+        ).fetchone()["state"] == "pending"
+        assert intents.count(db, "evaluation_alerts") == 1
+        assert intents.count(db, "analyst_case_events") == 1
 
 
 def test_delivery_guard_rejects_wrong_tenant_alert_audit(outbox):
