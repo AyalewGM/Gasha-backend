@@ -397,3 +397,92 @@ def test_claim_recovery_cap_and_revocation(claim_outbox):
         ).fetchall() == before
         assert intents.count(admin, "evaluation_alerts") == 0
         assert intents.count(admin, "analyst_case_events") == 0
+
+
+RETRY_SQL = "SELECT shadow_retry_alert(%s, %s, %s, %s, %s)"
+
+
+def grant_retry(schema_name, role):
+    from psycopg import sql
+
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_retry_alert(uuid,uuid,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
+
+
+def retry_args(claim):
+    return (claim["event_id"], claim["lease_token"], *claim_args()[:3])
+
+
+def test_retry_fence_backoff_and_final_attempt_denied(claim_outbox):
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    schema_name, connect, roles = claim_outbox
+    for key in ("work_a", "work_b"):
+        grant_claim(schema_name, roles[key][0])
+    with connect("work_a") as worker:
+        first = worker.execute(CLAIM_SQL, claim_args()).fetchone()
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(RETRY_SQL, retry_args(first))
+    for key in ("work_a", "work_b", "score_a"):
+        grant_retry(schema_name, roles[key][0])
+    with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+        scorer.execute(RETRY_SQL, retry_args(first))
+    with connect("work_b") as foreign, pytest.raises(ObjectNotInPrerequisiteState):
+        foreign.execute(RETRY_SQL, retry_args(first))
+    with intents.alerts.connect(schema_name) as admin:
+        evidence = {
+            table: admin.execute(f"SELECT * FROM {table} ORDER BY tenant_id, event_id").fetchall()
+            for table in (
+                "shadow_evaluations", "fraud_decision_audit",
+                "evaluation_alert_policy_provenance", "shadow_alert_intents",
+            )
+        }
+        audit_before = intents.count(admin, "security_audit_events")
+    with connect("work_a") as worker:
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            worker.execute(RETRY_SQL, (first["event_id"], uuid4(), *claim_args()[:3]))
+        worker.execute(RETRY_SQL, retry_args(first))
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            worker.execute(RETRY_SQL, retry_args(first))
+        assert worker.execute(CLAIM_SQL, claim_args()).fetchall() == []
+        for expected_attempt in (1, 2):
+            with intents.alerts.connect(schema_name) as admin:
+                row = admin.execute(
+                    "SELECT state, attempts, lease_token, failure_category,"
+                    " available_at > clock_timestamp() AS delayed"
+                    " FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+                ).fetchone()
+                assert row == {
+                    "state": "pending", "attempts": expected_attempt, "lease_token": None,
+                    "failure_category": "materialization_failed", "delayed": True,
+                }
+                admin.execute(
+                    "UPDATE shadow_alert_delivery SET available_at = clock_timestamp()"
+                    " WHERE tenant_id = 'tenant-a'"
+                )
+            next_claim = worker.execute(CLAIM_SQL, claim_args()).fetchone()
+            assert next_claim["lease_token"] != first["lease_token"]
+            if expected_attempt == 1:
+                worker.execute(RETRY_SQL, retry_args(next_claim))
+            else:
+                with pytest.raises(ObjectNotInPrerequisiteState):
+                    worker.execute(RETRY_SQL, retry_args(next_claim))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT state, attempts, lease_token FROM shadow_alert_delivery"
+                " WHERE tenant_id = 'tenant-a'"
+            ).fetchone() == {
+                "state": "pending", "attempts": 3, "lease_token": next_claim["lease_token"],
+            }
+            assert admin.execute(
+                "SELECT attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
+            ).fetchone()["attempts"] == 0
+            for table, rows in evidence.items():
+                assert admin.execute(
+                    f"SELECT * FROM {table} ORDER BY tenant_id, event_id"
+                ).fetchall() == rows
+            assert intents.count(admin, "security_audit_events") == audit_before
+            assert intents.count(admin, "evaluation_alerts") == 0
+            assert intents.count(admin, "analyst_case_events") == 0
