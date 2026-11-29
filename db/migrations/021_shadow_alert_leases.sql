@@ -7,7 +7,13 @@ ALTER TABLE shadow_alert_delivery
     ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS failure_category TEXT;
 
+-- Test and installation bootstraps can apply the migration repeatedly.
+-- Replace the checks atomically under the migration owner's DDL lock.
 ALTER TABLE shadow_alert_delivery
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_lease_pair,
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_terminal_unleased,
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_clock,
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_failure_category,
     ADD CONSTRAINT shadow_alert_delivery_lease_pair
         CHECK ((lease_token IS NULL) = (leased_until IS NULL)),
     ADD CONSTRAINT shadow_alert_delivery_terminal_unleased
