@@ -487,3 +487,110 @@ def test_materializer_final_authority_loss_rolls_back_effect_and_ack(outbox, fai
         assert db.execute(
             "SELECT count(*) AS n FROM security_audit_events WHERE action = 'alert.generate'"
         ).fetchone()["n"] == 1
+
+
+@pytest.mark.parametrize("failure", ["revoked", "unavailable", "changed_identity"])
+@pytest.mark.parametrize("terminal_path", ["record_failure", "reap"])
+def test_terminal_authority_loss_preserves_fence_and_scoring(outbox, failure, terminal_path):
+    from gasha.security.access import CredentialRejected
+
+    sample = alerts.event()
+    score(outbox, sample)
+    identity = alerts.principal()
+    for attempt in range(1, 4):
+        with alerts.connect(outbox) as db:
+            claim = worker(db).claim()
+            assert claim is not None and claim.event_id == sample.event_id
+            if attempt < 3 or terminal_path == "reap":
+                db.execute(
+                    "UPDATE shadow_alert_delivery"
+                    " SET leased_until = clock_timestamp() - interval '1s'"
+                    " WHERE lease_token = %s", (claim.token,),
+                )
+    # Reap and next claim share a transaction. Both must roll back on
+    # final authority loss, not just the dead-letter effect.
+    second = alerts.event() if terminal_path == "reap" else None
+    if second is not None:
+        score(outbox, second)
+    with alerts.connect(outbox) as db:
+        query = (
+            "SELECT * FROM shadow_alert_delivery ORDER BY event_id"
+        )
+        before = db.execute(query).fetchall()
+        audit_before = count(db, "security_audit_events")
+        db.commit()
+        calls = 0
+
+        def credential():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return identity
+            terminal = db.execute(
+                "SELECT state, attempts, lease_token FROM shadow_alert_delivery"
+                " WHERE event_id = %s", (sample.event_id,),
+            ).fetchone()
+            assert terminal == {
+                "state": "dead_letter", "attempts": 3, "lease_token": None,
+            }
+            assert count(db, "security_audit_events") == audit_before + 1
+            if second is not None:
+                candidate = db.execute(
+                    "SELECT attempts, lease_token FROM shadow_alert_delivery"
+                    " WHERE event_id = %s", (second.event_id,),
+                ).fetchone()
+                assert candidate["attempts"] == 1
+                assert candidate["lease_token"] is not None
+            if failure == "revoked":
+                raise CredentialRejected("revoked synthetic credential")
+            if failure == "unavailable":
+                raise RuntimeError("synthetic verifier unavailable")
+            return replace(identity, subject="changed-synthetic-subject")
+
+        expected = {
+            "revoked": CredentialRejected,
+            "unavailable": RuntimeError,
+            "changed_identity": ValueError,
+        }[failure]
+        with pytest.raises(expected):
+            materializer = worker(db, credential=credential)
+            if terminal_path == "reap":
+                materializer.claim()
+            else:
+                materializer.record_failure(claim)
+        assert calls == 2
+        assert db.execute(query).fetchall() == before
+        assert count(db, "security_audit_events") == audit_before
+        expected_count = 2 if second is not None else 1
+        for table in (
+            "fraud_decision_audit", "shadow_evaluations",
+            "evaluation_alert_policy_provenance", "shadow_alert_intents",
+        ):
+            assert count(db, table) == expected_count
+        assert count(db, "evaluation_alerts") == count(db, "analyst_case_events") == 0
+        db.commit()
+
+        materializer = worker(db)
+        if second is not None:
+            next_claim = materializer.claim()
+            assert next_claim is not None and next_claim.event_id == second.event_id
+            materializer.materialize(next_claim)
+        else:
+            materializer.record_failure(claim)
+        assert materializer.claim() is None
+        with pytest.raises(AlertLeaseLost):
+            materializer.record_failure(claim)
+        assert db.execute(
+            "SELECT state, failure_category FROM shadow_alert_delivery WHERE event_id = %s",
+            (sample.event_id,),
+        ).fetchone() == {
+            "state": "dead_letter",
+            "failure_category": (
+                "lease_expired" if second is not None else "materialization_failed"
+            ),
+        }
+        assert db.execute(
+            "SELECT count(*) AS n FROM security_audit_events WHERE action = 'alert.dead_letter'"
+        ).fetchone()["n"] == 1
+        assert count(db, "evaluation_alerts") == (1 if second is not None else 0)
+    assert score(outbox, sample).effective_action is DecisionAction.NO_ACTION_SHADOW
