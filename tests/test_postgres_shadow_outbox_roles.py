@@ -273,8 +273,6 @@ def test_initial_delivery_policy_matches_immutable_qualification(restricted_outb
 
 @pytest.fixture
 def claim_outbox(restricted_outbox):
-    from psycopg import sql
-
     schema_name, connect, roles = restricted_outbox
     with intents.alerts.connect(schema_name) as admin:
         admin.execute(
@@ -309,13 +307,11 @@ def test_claim_default_deny_and_misgranted_scorer(claim_outbox):
     schema_name, connect, roles = claim_outbox
     with intents.alerts.connect(schema_name) as admin:
         before = admin.execute("SELECT * FROM shadow_alert_delivery ORDER BY tenant_id").fetchall()
-    with connect("work_a") as worker:
-        with pytest.raises(InsufficientPrivilege):
-            worker.execute(CLAIM_SQL, claim_args())
+    with connect("work_a") as worker, pytest.raises(InsufficientPrivilege):
+        worker.execute(CLAIM_SQL, claim_args())
     grant_claim(schema_name, roles["score_a"][0])
-    with connect("score_a") as scorer:
-        with pytest.raises(InsufficientPrivilege):
-            scorer.execute(CLAIM_SQL, claim_args())
+    with connect("score_a") as scorer, pytest.raises(InsufficientPrivilege):
+        scorer.execute(CLAIM_SQL, claim_args())
     with intents.alerts.connect(schema_name) as admin:
         assert admin.execute(
             "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
