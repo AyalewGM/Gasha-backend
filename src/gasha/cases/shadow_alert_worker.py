@@ -21,9 +21,9 @@ from gasha.orchestration import ShadowEvaluationRecord
 from gasha.postgres import Connection, Cursor
 from gasha.postgres_evaluations import (
     AlertIntentPolicy,
-    canonical_alert_intent,
     _persist_alert_intent,
     _verify_alert_policy_provenance,
+    canonical_alert_intent,
 )
 from gasha.security.access import TrustedPrincipal, tenant_audit_ref
 
@@ -129,11 +129,11 @@ class PostgresShadowAlertWorker:
         Holds the fenced row lock in the caller-owned transaction. No commit,
         effect writes or runtime activation; on error roll back the connection.
         """
-        writer = self._writer()
-        if type(claim) is not AlertClaim or claim.tenant_id != writer.tenant_id:
-            raise ValueError("alert claim outside worker tenant")
-        policy = writer.policy
         try:
+            writer = self._writer()
+            if type(claim) is not AlertClaim or claim.tenant_id != writer.tenant_id:
+                raise ValueError("alert claim outside worker tenant")
+            policy = writer.policy
             with self._connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT * FROM shadow_read_claimed_alert(%s,%s,%s,%s,%s)",
