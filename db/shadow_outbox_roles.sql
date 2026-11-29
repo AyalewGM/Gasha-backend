@@ -55,7 +55,7 @@ ALTER TABLE shadow_outbox_binding_history ENABLE ROW LEVEL SECURITY;
 -- Snapshot the actual service login at issuance; never resolve a retired
 -- OID through a possibly reused or renamed catalog identity.
 CREATE FUNCTION record_outbox_binding_lifecycle() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $outbox$
 BEGIN
     IF TG_OP = 'INSERT' THEN
         INSERT INTO shadow_outbox_binding_history (
@@ -86,8 +86,8 @@ BEGIN
     END IF;
     RETURN OLD;
 END;
-$;
-DO $
+$outbox$;
+DO $outbox$
 BEGIN
     EXECUTE format(
         'ALTER FUNCTION %I.record_outbox_binding_lifecycle() '
@@ -95,18 +95,18 @@ BEGIN
         current_schema(), current_schema()
     );
 END;
-$;
+$outbox$;
 REVOKE ALL ON FUNCTION record_outbox_binding_lifecycle() FROM PUBLIC;
 CREATE TRIGGER shadow_outbox_binding_lifecycle AFTER INSERT OR DELETE
     ON shadow_outbox_role_bindings FOR EACH ROW
     EXECUTE FUNCTION record_outbox_binding_lifecycle();
 
 CREATE FUNCTION reject_outbox_history_mutation() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $outbox$
 BEGIN
     RAISE EXCEPTION 'binding history is append only' USING ERRCODE = '42501';
 END;
-$;
+$outbox$;
 REVOKE ALL ON FUNCTION reject_outbox_history_mutation() FROM PUBLIC;
 CREATE TRIGGER shadow_outbox_history_immutable BEFORE UPDATE OR DELETE
     ON shadow_outbox_binding_history FOR EACH ROW
