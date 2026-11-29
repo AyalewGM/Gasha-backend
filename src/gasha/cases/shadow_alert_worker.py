@@ -222,15 +222,16 @@ class PostgresShadowAlertWorker:
             # bounded lock, statement and idle-in-transaction limits before
             # entering the restricted case/alert effect path. These ceilings
             # do not make an external verifier and DB commit atomic.
-            if getattr(self._connection, "autocommit", None) is not False:
-                raise ValueError("restricted delivery requires a transaction")
+            # Verify the external principal BEFORE opening a transaction;
+            # callbacks that change a pooled connection's mode must fail
+            # before any SQL effects or transaction-local settings.
+            writer = self._writer()
             with self._connection.cursor() as cursor:
                 cursor.execute("SET LOCAL statement_timeout = '15000ms'")
                 cursor.execute("SET LOCAL lock_timeout = '5000ms'")
                 cursor.execute(
                     "SET LOCAL idle_in_transaction_session_timeout = '20000ms'"
                 )
-            writer = self._writer()
             record, history = self.read_claimed_delivery(claim)
             if self._writer().principal != writer.principal:
                 raise ValueError("worker credential changed before delivery")
