@@ -15,12 +15,12 @@ from gasha.domain.models import (
     OperatingMode,
 )
 from gasha.ingestion.contracts import AdapterMetadata, FraudEventEnvelope
+from gasha.observability.metrics import InMemoryMetricsRegistry
 from gasha.orchestration import (
     InMemoryShadowEvaluationRepository,
     ShadowOrchestrator,
 )
 from gasha.poc.historical import MissingTenantPolicyError
-from gasha.observability.metrics import InMemoryMetricsRegistry
 
 T0 = datetime(2026, 2, 12, 9, 0, 0, tzinfo=UTC)
 
