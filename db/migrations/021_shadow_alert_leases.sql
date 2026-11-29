@@ -14,12 +14,19 @@ ALTER TABLE shadow_alert_delivery
     DROP CONSTRAINT IF EXISTS shadow_alert_delivery_terminal_unleased,
     DROP CONSTRAINT IF EXISTS shadow_alert_delivery_clock,
     DROP CONSTRAINT IF EXISTS shadow_alert_delivery_failure_category,
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_attempt_limit,
+    DROP CONSTRAINT IF EXISTS shadow_alert_delivery_final_attempt,
     ADD CONSTRAINT shadow_alert_delivery_lease_pair
         CHECK ((lease_token IS NULL) = (leased_until IS NULL)),
     ADD CONSTRAINT shadow_alert_delivery_terminal_unleased
         CHECK (state = 'pending' OR lease_token IS NULL),
     ADD CONSTRAINT shadow_alert_delivery_clock
         CHECK ((state = 'delivered') = (delivered_at IS NOT NULL)),
+    ADD CONSTRAINT shadow_alert_delivery_attempt_limit CHECK (attempts <= 3),
+    ADD CONSTRAINT shadow_alert_delivery_final_attempt CHECK (
+        (state <> 'dead_letter' OR (attempts = 3 AND failure_category IS NOT NULL))
+        AND (state <> 'pending' OR attempts < 3 OR lease_token IS NOT NULL)
+    ),
     ADD CONSTRAINT shadow_alert_delivery_failure_category
         CHECK (failure_category IS NULL OR failure_category IN
                ('materialization_failed', 'lease_expired'));
