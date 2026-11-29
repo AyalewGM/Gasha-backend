@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Protocol, Self
 from uuid import UUID
 
@@ -207,6 +208,7 @@ class ShadowOrchestrator:
             )
             evidence.extend(assessment.reason_codes)
 
+        durable_started = monotonic() if self._persistence is not None else None
         try:
             evaluation = ModeAwareDecisionService(
                 resolved,
@@ -246,7 +248,17 @@ class ShadowOrchestrator:
         )
         try:
             if self._persistence is not None:
-                return self._persistence.save(record, audit).evaluation
+                committed = self._persistence.save(record, audit)
+                # Successful durable-save return is the acknowledgement boundary,
+                # unlike the earlier decision-compute counter/latency above.
+                self._count("gasha_durable_evaluations_committed", event.tenant_id)
+                if self._metrics is not None and durable_started is not None:
+                    self._metrics.observe(
+                        "gasha_durable_evaluation_latency_ms",
+                        (monotonic() - durable_started) * 1000,
+                        labels={"tenant_id": event.tenant_id},
+                    )
+                return committed.evaluation
             else:
                 self._audit.save(audit)
                 self._evaluations.save(record)

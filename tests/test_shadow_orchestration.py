@@ -15,6 +15,7 @@ from gasha.domain.models import (
     OperatingMode,
 )
 from gasha.ingestion.contracts import AdapterMetadata, FraudEventEnvelope
+from gasha.observability.metrics import InMemoryMetricsRegistry
 from gasha.orchestration import (
     InMemoryShadowEvaluationRepository,
     ShadowOrchestrator,
@@ -145,3 +146,39 @@ def test_latency_uses_injected_clock() -> None:
     ).evaluate(envelope())
 
     assert result.evaluation_latency_ms == 3.0
+
+
+def test_durable_acknowledgement_metrics_only_after_successful_save() -> None:
+    """Compute-only success must not masquerade as committed evidence."""
+    metrics = InMemoryMetricsRegistry()
+    labels = {"tenant_id": "tenant-a"}
+
+    class PersistSuccessfully:
+        def save(self, record, audit):
+            assert record.evaluation.decision == audit.decision
+            assert metrics.counter("gasha_durable_evaluations_committed", labels=labels) == 0
+            return record
+
+    ev = envelope()
+    result = orchestrator(metrics=metrics, persistence=PersistSuccessfully()).evaluate(ev)
+    assert result.effective_action is DecisionAction.NO_ACTION_SHADOW
+    assert metrics.counter("gasha_durable_evaluations_committed", labels=labels) == 1
+    duration = metrics.latency_summary("gasha_durable_evaluation_latency_ms", labels=labels)
+    assert duration is not None
+    assert duration["count"] == 1.0
+    assert duration["mean"] >= 0
+
+
+def test_failed_persistence_never_reports_durable_acknowledgement() -> None:
+    metrics = InMemoryMetricsRegistry()
+    labels = {"tenant_id": "tenant-a"}
+
+    class PersistWithFailure:
+        def save(self, record, audit):
+            raise RuntimeError("synthetic scoring transaction rolled back")
+
+    with pytest.raises(RuntimeError, match="rolled back"):
+        orchestrator(metrics=metrics, persistence=PersistWithFailure()).evaluate(envelope())
+    assert metrics.counter("gasha_durable_evaluations_committed", labels=labels) == 0
+    assert metrics.latency_summary("gasha_durable_evaluation_latency_ms", labels=labels) is None
+    assert metrics.counter("gasha_persistence_failures", labels=labels) == 1

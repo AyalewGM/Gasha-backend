@@ -25,7 +25,7 @@ from gasha.ingestion.contracts import (
 from gasha.ingestion.reference import ReferenceJsonAdapter
 from gasha.ingestion.service import IngestionService
 from gasha.observability.logging import build_log_record, log_operation
-from gasha.observability.metrics import InMemoryMetricsRegistry
+from gasha.observability.metrics import LATENCY_SAMPLE_LIMIT, InMemoryMetricsRegistry
 from gasha.orchestration import ShadowOrchestrator
 
 T0 = datetime(2026, 2, 12, 9, 0, 0, tzinfo=UTC)
@@ -255,3 +255,66 @@ def test_readiness_fails_when_dependency_missing() -> None:
         assert response.json()["checks"]["outcome_ingestion"] is False
     finally:
         app.state.outcome_ingestion = original
+
+
+def test_million_acknowledgement_observations_keep_bounded_storage() -> None:
+    """Exercise both hot-path series; this is not one million database commits."""
+    from sys import getsizeof
+
+    metrics = InMemoryMetricsRegistry()
+    labels = {"tenant_id": "tenant-a"}
+    counter = "gasha_durable_evaluations_committed"
+    names = ("gasha_evaluation_latency_ms", "gasha_durable_evaluation_latency_ms")
+
+    def acknowledge(value: float) -> None:
+        metrics.increment(counter, labels=labels)
+        for name in names:
+            metrics.observe(name, value, labels=labels)
+
+    for _ in range(LATENCY_SAMPLE_LIMIT * 2):
+        acknowledge(100.0)
+    sizes = {
+        key: getsizeof(series.samples)
+        for key, series in metrics._observations.items()
+    }
+    for _ in range(1_000_000):
+        acknowledge(2.0)
+
+    expected = 1_000_000 + LATENCY_SAMPLE_LIMIT * 2
+    assert metrics.counter(counter, labels=labels) == expected
+    assert len(metrics._observations) == 2
+    for key, series in metrics._observations.items():
+        assert len(series.samples) == LATENCY_SAMPLE_LIMIT
+        # A deque may retain one additional allocation block as it rotates.
+        assert getsizeof(series.samples) <= sizes[key] + 1024
+    for name in names:
+        summary = metrics.latency_summary(name, labels=labels)
+        assert summary is not None
+        assert summary["count"] == expected
+        assert summary["percentile_sample_count"] == LATENCY_SAMPLE_LIMIT
+        assert summary["mean"] == pytest.approx(
+            (100.0 * LATENCY_SAMPLE_LIMIT * 2 + 2.0 * 1_000_000) / expected
+        )
+        assert summary["max"] == 100.0
+        assert summary["median"] == summary["p95"] == summary["p99"] == 2.0
+
+
+def test_concurrent_acknowledgement_metrics_preserve_counts() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    metrics = InMemoryMetricsRegistry()
+    labels = {"tenant_id": "tenant-a"}
+
+    def acknowledge(_: int) -> None:
+        for _ in range(2000):
+            metrics.increment("committed", labels=labels)
+            metrics.observe("latency", 3.0, labels=labels)
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        list(workers.map(acknowledge, range(8)))
+    assert metrics.counter("committed", labels=labels) == 16000
+    summary = metrics.latency_summary("latency", labels=labels)
+    assert summary is not None
+    assert summary["count"] == 16000
+    assert summary["mean"] == 3.0
+    assert summary["percentile_sample_count"] == LATENCY_SAMPLE_LIMIT
