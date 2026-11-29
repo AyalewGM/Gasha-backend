@@ -1329,3 +1329,72 @@ def test_restricted_case_selection_locks_canonical_group_and_case(claim_outbox):
             )
         with pytest.raises(ObjectNotInPrerequisiteState):
             owner.execute(select_case, args)
+
+
+def test_restricted_worker_validates_canonical_input_without_raw_table_access(claim_outbox):
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege
+
+    from gasha.cases.shadow_alert_worker import AlertClaim, validate_claimed_evidence
+    from gasha.domain.models import DecisionAction
+    from gasha.postgres_evaluations import AlertIntentPolicy
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION "
+            "shadow_read_claimed_alert(uuid,uuid,text,text,text) TO {}"
+        ).format(sql.Identifier(roles["work_a"][0])))
+        tables = (
+            "shadow_evaluations", "fraud_decision_audit", "shadow_alert_intents",
+            "evaluation_alerts", "analyst_case_events", "security_audit_events",
+        )
+        before = {table: intents.count(admin, table) for table in tables}
+    with connect("work_a") as db:
+        claimed = db.execute(CLAIM_SQL, claim_args()).fetchone()
+        assert claimed is not None
+        claim = AlertClaim("tenant-a", claimed["event_id"], claimed["lease_token"])
+        db.autocommit = False
+        materializer = intents.worker(db)
+        record = materializer.read_claimed_evidence(claim)
+        assert record.event.tenant_id == claim.tenant_id
+        assert record.event.event_id == claim.event_id
+        assert record.evaluation.effective_action is DecisionAction.NO_ACTION_SHADOW
+        row = db.execute(
+            "SELECT * FROM shadow_read_claimed_alert(%s,%s,%s,%s,%s)",
+            (claim.event_id, claim.token, *claim_args()[:3]),
+        ).fetchone()
+        configuration = AlertIntentPolicy("tenant-a", intents.alerts.ALERT_POLICY)
+        assert validate_claimed_evidence(row, claim, configuration) == record
+        for changed in (
+            {"intent_json": {**row["intent_json"], "risk_score": 0.1}},
+            {"intent_json": {**row["intent_json"], "group_ref": "0" * 64}},
+            {"policy_content": {**row["policy_content"], "minimum_score": 0.1}},
+            {"signal_policy_versions_json": '["fabricated-policy-version"]'},
+            {"digest_schema": "invalid"},
+            {"installation_ref": "invalid"},
+        ):
+            with pytest.raises(ValueError):
+                validate_claimed_evidence({**row, **changed}, claim, configuration)
+        db.rollback()
+        with pytest.raises(InsufficientPrivilege):
+            db.execute("SELECT * FROM shadow_evaluations")
+        db.rollback()
+        with pytest.raises(ValueError, match="outside worker tenant"):
+            materializer.read_claimed_evidence(
+                AlertClaim("tenant-b", claim.event_id, claim.token)
+            )
+        # An unsuccessful verifier must not leave a row lock or effects.
+        def revoked():
+            raise ValueError("synthetic credential revoked")
+
+        with pytest.raises(ValueError, match="synthetic credential revoked"):
+            intents.worker(db, credential=revoked).read_claimed_evidence(claim)
+        assert db.info.transaction_status.name == "IDLE"
+    with intents.alerts.connect(schema_name) as admin:
+        assert {table: intents.count(admin, table) for table in tables} == before
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
+            (claim.event_id,),
+        ).fetchone() == {"state": "pending", "attempts": 1}
