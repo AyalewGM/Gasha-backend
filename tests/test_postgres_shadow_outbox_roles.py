@@ -1398,3 +1398,78 @@ def test_restricted_worker_validates_canonical_input_without_raw_table_access(cl
             "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
             (claim.event_id,),
         ).fetchone() == {"state": "pending", "attempts": 1}
+
+
+def test_restricted_worker_reads_only_verified_locked_case_history(claim_outbox):
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege, ObjectNotInPrerequisiteState
+
+    from gasha.cases.shadow_alert_worker import AlertClaim
+    from gasha.cases.timeline import CaseOperation
+
+    schema_name, connect, roles = claim_outbox
+    grant_claim(schema_name, roles["work_a"][0])
+    grant_claim(schema_name, roles["work_b"][0])
+    read_history = "SELECT * FROM shadow_read_claimed_case_history(%s,%s,%s,%s,%s)"
+    with connect("work_a") as db, connect("work_b") as foreign:
+        claimed = db.execute(CLAIM_SQL, claim_args()).fetchone()
+        other = foreign.execute(CLAIM_SQL, claim_args()).fetchone()
+        args = (claimed["event_id"], claimed["lease_token"], *claim_args()[:3])
+        claim = AlertClaim("tenant-a", claimed["event_id"], claimed["lease_token"])
+        with pytest.raises(InsufficientPrivilege):
+            db.execute(read_history, args)
+        with intents.alerts.connect(schema_name) as admin:
+            for role in ("work_a", "work_b"):
+                for function in ("shadow_read_claimed_alert", "shadow_read_claimed_case_history"):
+                    admin.execute(sql.SQL(
+                        "GRANT EXECUTE ON FUNCTION {}(uuid,uuid,text,text,text) TO {}"
+                    ).format(sql.Identifier(function), sql.Identifier(roles[role][0])))
+        db.autocommit = False
+        worker = intents.worker(db)
+        record, history = worker.read_claimed_delivery(claim)
+        assert record.event.event_id == claim.event_id and history == ()
+        db.rollback()
+
+        intents.alerts.evaluate(schema_name, intents.alerts.event())
+        with intents.alerts.connect(schema_name) as admin:
+            root = admin.execute(
+                "SELECT case_id FROM evaluation_alerts WHERE tenant_id = 'tenant-a'"
+            ).fetchone()["case_id"]
+            tables = (
+                "shadow_evaluations", "fraud_decision_audit", "shadow_alert_intents",
+                "shadow_alert_delivery", "evaluation_alerts", "analyst_case_events",
+                "security_audit_events",
+            )
+            before = {table: intents.count(admin, table) for table in tables}
+        record, history = worker.read_claimed_delivery(claim)
+        assert record.event.event_id == claim.event_id
+        assert len(history) == 1 and history[0].case_id == root
+        assert history[0].operation is CaseOperation.CREATE
+        db.rollback()
+        with pytest.raises(InsufficientPrivilege):
+            db.execute("SELECT * FROM analyst_case_events")
+        db.rollback()
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            foreign.execute(read_history, args)
+        assert foreign.execute(
+            read_history, (other["event_id"], other["lease_token"], *claim_args()[:3]),
+        ).fetchall() == []
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            db.execute(read_history, (args[0], uuid4(), *args[2:]))
+        db.rollback()
+        # Simulate external revocation after the locked history read starts.
+        original = intents.alerts.principal()
+        calls = 0
+
+        def credential():
+            nonlocal calls
+            calls += 1
+            if calls >= 5:
+                raise ValueError("synthetic credential revoked during history")
+            return original
+
+        with pytest.raises(ValueError, match="revoked during history"):
+            intents.worker(db, credential=credential).read_claimed_delivery(claim)
+        assert db.info.transaction_status.name == "IDLE"
+        with intents.alerts.connect(schema_name) as admin:
+            assert {table: intents.count(admin, table) for table in tables} == before
