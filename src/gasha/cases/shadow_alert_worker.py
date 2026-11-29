@@ -15,6 +15,8 @@ from gasha.cases.evaluation_alerts import (
     alert_policy_content,
     alert_policy_digest,
 )
+from gasha.cases.postgres_timeline import _verified_history
+from gasha.cases.timeline import CaseEvent, CaseOperation
 from gasha.decision.audit import audit_record
 from gasha.domain.models import FraudDecision
 from gasha.orchestration import ShadowEvaluationRecord
@@ -147,6 +149,45 @@ class PostgresShadowAlertWorker:
             if self._writer().principal != writer.principal:
                 raise ValueError("worker credential changed during evidence read")
             return record
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def read_claimed_delivery(
+        self, claim: AlertClaim,
+    ) -> tuple[ShadowEvaluationRecord, tuple[CaseEvent, ...]]:
+        """Read canonical inputs and verified selected history on one transaction.
+
+        The group, case, and delivery locks remain held. This is not permission
+        to acknowledge delivery, and the result must never be reused after
+        ending this transaction.
+        """
+        try:
+            writer = self._writer()
+            record = self.read_claimed_evidence(claim)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed before case selection")
+            policy = writer.policy
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_read_claimed_case_history(%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy)),
+                )
+                rows = cursor.fetchall()
+            history: tuple[CaseEvent, ...] = ()
+            if rows:
+                case_id = UUID(str(rows[0]["case_id"]))
+                history = _verified_history(
+                    rows, tenant_id=writer.tenant_id, case_id=case_id,
+                )
+                if history[-1].operation not in {
+                    CaseOperation.CREATE, CaseOperation.TRIAGE, CaseOperation.ASSIGN,
+                }:
+                    raise ValueError("selected case is not open")
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during case selection")
+            return record, history
         except Exception:
             self._connection.rollback()
             raise
