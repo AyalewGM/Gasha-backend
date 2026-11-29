@@ -46,7 +46,7 @@ AS $complete$
 DECLARE
     bound_tenant text;
     bound_id uuid;
-    authority shadow_materializer_authority%ROWTYPE;
+    authority record;
     intent jsonb;
     selected uuid;
     root_payload jsonb;
