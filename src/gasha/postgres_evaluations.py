@@ -218,19 +218,21 @@ def _verify_canonical_replay(
 
     The INSERT .. ON CONFLICT wait and subsequent FOR UPDATE reads occur in
     one READ COMMITTED transaction; the loser sees the committed winner.
+    NO KEY UPDATE is compatible with the downstream foreign-key KEY SHARE
+    locks, while still serializing incompatible mutations/replays.
     No alert/case/audit success is written on an incompatible retry.
     """
     tenant, event_id = record.event.tenant_id, record.event.event_id
     cursor.execute(
         """SELECT decision_json, signal_policy_versions_json, evidence_json
            FROM fraud_decision_audit
-           WHERE tenant_id = %s AND event_id = %s FOR UPDATE""",
+           WHERE tenant_id = %s AND event_id = %s FOR NO KEY UPDATE""",
         (tenant, str(event_id)),
     )
     saved_audit = cursor.fetchone()
     cursor.execute(
         """SELECT record_json FROM shadow_evaluations
-           WHERE tenant_id = %s AND event_id = %s FOR UPDATE""",
+           WHERE tenant_id = %s AND event_id = %s FOR NO KEY UPDATE""",
         (tenant, str(event_id)),
     )
     saved_evaluation = cursor.fetchone()
