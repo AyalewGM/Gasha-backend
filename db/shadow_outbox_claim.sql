@@ -365,3 +365,92 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION shadow_reap_final_alert(uuid,text,text,text) FROM PUBLIC;
+
+-- Fenced canonical input for the eventual controlled delivery boundary.
+-- This is a read only operation: no case, alert, audit or acknowledgement.
+-- Return only the claimed event, never a caller-selected tenant or a scan.
+-- The consumer must still verify canonical typed evidence and installed
+-- policy content; returning bytes does not attest to their semantic validity.
+CREATE FUNCTION shadow_read_claimed_alert(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text
+) RETURNS TABLE (
+    record_json text, decision_json text, signal_policy_versions_json text,
+    evidence_json text, intent_json jsonb, policy_content jsonb,
+    digest_schema text, installation_ref text
+)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $claimed$
+DECLARE
+    bound_tenant text;
+    bound_id uuid;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('role') <> 'none' THEN
+        RAISE EXCEPTION 'invalid delivery input session' USING ERRCODE = '42501';
+    END IF;
+    IF p_event_id IS NULL OR p_lease_token IS NULL
+       OR p_policy_id IS NULL OR length(btrim(p_policy_id)) = 0
+       OR p_policy_version IS NULL OR length(btrim(p_policy_version)) = 0
+       OR p_policy_digest IS NULL OR p_policy_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid delivery input parameters' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'delivery input requires bound materializer login'
+            USING ERRCODE = '42501';
+    END IF;
+
+    -- Lock only the delivery row, never canonical scoring rows. A future
+    -- delivery operation must independently validate the live fence again.
+    RETURN QUERY
+    SELECT e.record_json, a.decision_json, a.signal_policy_versions_json,
+           a.evidence_json, i.intent_json, t.content_json,
+           p.digest_schema, p.installation_ref
+    FROM shadow_alert_delivery d
+    JOIN shadow_alert_intents i USING (tenant_id, event_id)
+    JOIN shadow_evaluations e USING (tenant_id, event_id)
+    JOIN fraud_decision_audit a USING (tenant_id, event_id)
+    JOIN evaluation_alert_policy_provenance p USING (tenant_id, event_id)
+    JOIN tenant_alert_policy_installations t
+      ON (t.tenant_id, t.policy_id, t.policy_version) =
+         (p.tenant_id, p.policy_id, p.policy_version)
+    WHERE d.tenant_id = bound_tenant AND d.event_id = p_event_id
+      AND d.lease_token = p_lease_token AND d.lease_owner_binding_id = bound_id
+      AND d.leased_until > clock_timestamp()
+      AND d.state = 'pending' AND d.attempts BETWEEN 1 AND 3 AND i.qualified
+      AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+      AND p.content_digest = p_policy_digest
+      AND (p.content_digest, p.digest_schema, p.installation_ref) =
+          (t.content_digest, t.digest_schema, t.installation_ref)
+      AND i.intent_json->>'policy_id' = p.policy_id
+      AND i.intent_json->>'policy_version' = p.policy_version
+      AND i.intent_json->>'policy_digest' = p.content_digest
+      AND NOT EXISTS (
+          SELECT 1 FROM evaluation_alerts existing
+          WHERE (existing.tenant_id, existing.event_id) = (d.tenant_id, d.event_id)
+      )
+    FOR UPDATE OF d;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'delivery input fence or eligibility lost' USING ERRCODE = '55000';
+    END IF;
+END;
+$claimed$;
+
+DO $claimed$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_read_claimed_alert(uuid,uuid,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$claimed$;
+REVOKE ALL ON FUNCTION shadow_read_claimed_alert(uuid,uuid,text,text,text) FROM PUBLIC;
+-- No runtime grant. The eventual effect operation must not accept caller
+-- assertions that these bytes were validated or that a case/audit exists.
