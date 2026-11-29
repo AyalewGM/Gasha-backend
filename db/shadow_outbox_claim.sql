@@ -567,3 +567,52 @@ $case_selection$;
 REVOKE ALL ON FUNCTION shadow_lock_claimed_case(uuid,uuid,text,text,text) FROM PUBLIC;
 -- No runtime grant or effect mutation. Full typed history validation and
 -- restricted atomic create/alert/audit/ack remain required before activation.
+
+
+-- Return only the history of the case selected under the live claim, with
+-- the canonical group/case locks retained until the caller ends its transaction.
+-- No caller-supplied case ID, tenant, or arbitrary timeline scan.
+CREATE FUNCTION shadow_read_claimed_case_history(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text
+) RETURNS SETOF analyst_case_events
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $case_history$
+DECLARE
+    selected uuid;
+    bound_tenant text;
+BEGIN
+    selected := shadow_lock_claimed_case(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+    IF selected IS NOT NULL THEN
+        SELECT b.tenant_id INTO STRICT bound_tenant
+        FROM shadow_outbox_role_bindings b
+        WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer';
+        RETURN QUERY
+        SELECT c.* FROM analyst_case_events c
+        WHERE c.tenant_id = bound_tenant AND c.case_id = selected
+        ORDER BY c.revision;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'selected case history missing' USING ERRCODE = '55000';
+        END IF;
+    END IF;
+    -- Recheck the claim even after history collection. Empty results mean
+    -- no open case was selected, not an arbitrary missing case reference.
+    PERFORM 1 FROM shadow_read_claimed_alert(
+        p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+END;
+$case_history$;
+
+DO $case_history$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_read_claimed_case_history(uuid,uuid,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$case_history$;
+REVOKE ALL ON FUNCTION shadow_read_claimed_case_history(uuid,uuid,text,text,text) FROM PUBLIC;
+-- Typed history validation and the final restricted effect operation are
+-- separate from this read. No runtime grant, writes or acknowledgement here.
