@@ -11,12 +11,21 @@ from uuid import UUID, uuid4
 from gasha.cases.evaluation_alerts import (
     ALERT_POLICY_DIGEST_SCHEMA,
     PostgresEvaluationAlertWriter,
+    _EvaluationSource,
     alert_evidence,
     alert_policy_content,
     alert_policy_digest,
+    evaluation_context_ref,
 )
-from gasha.cases.postgres_timeline import _verified_history
-from gasha.cases.timeline import CaseEvent, CaseOperation
+from gasha.cases.postgres_timeline import _deserialize, _verified_history
+from gasha.cases.timeline import (
+    CaseCommand,
+    CaseEvent,
+    CaseOperation,
+    CaseReason,
+    VerifiedEvaluation,
+    advance_case,
+)
 from gasha.decision.audit import audit_record
 from gasha.domain.models import FraudDecision
 from gasha.orchestration import ShadowEvaluationRecord
@@ -188,6 +197,65 @@ class PostgresShadowAlertWorker:
             if self._writer().principal != writer.principal:
                 raise ValueError("worker credential changed during case selection")
             return record, history
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def materialize_restricted(self, claim: AlertClaim) -> UUID:
+        """Atomic restricted effect adapter; no runtime wiring or grants.
+
+        The installed SQL operation derives the case and effects from the
+        live fence and protected actor binding. Typed validation and external
+        credential rechecks run on this same dedicated connection. The
+        verifier and database are not a distributed atomic transaction.
+        """
+        try:
+            writer = self._writer()
+            record, history = self.read_claimed_delivery(claim)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed before delivery")
+            policy = writer.policy
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_complete_claimed_alert(%s,%s,%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy),
+                     writer.principal.audit_actor,
+                     sha256(writer.principal.credential_ref.encode()).hexdigest()),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise AlertLeaseLost("missing restricted delivery result")
+                case_id = UUID(str(row["selected_case_id"]))
+                if history:
+                    if case_id != history[0].case_id or row["created_case"] is not None:
+                        raise ValueError("restricted case selection changed")
+                else:
+                    root = _deserialize(row["created_case"])
+                    _, expected = advance_case(
+                        (),
+                        CaseCommand(
+                            tenant_id=writer.tenant_id, case_id=case_id,
+                            source_event_id=claim.event_id,
+                            operation=CaseOperation.CREATE, expected_revision=0,
+                            idempotency_key=claim.event_id.hex,
+                            reason_code=CaseReason.SOURCE_EVALUATION,
+                        ),
+                        principal=writer.principal,
+                        source=_EvaluationSource(VerifiedEvaluation(
+                            writer.tenant_id, claim.event_id, evaluation_context_ref(record),
+                        )),
+                        at=root.recorded_at,
+                    )
+                    if root != expected:
+                        raise ValueError("restricted case creation differs from canonical kernel")
+                # Force the deferred effect check before the final external
+                # verifier check; absent guard installation also fails closed.
+                cursor.execute("SET CONSTRAINTS shadow_delivery_commit_evidence IMMEDIATE", ())
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during restricted delivery")
+            self._connection.commit()
+            return case_id
         except Exception:
             self._connection.rollback()
             raise
