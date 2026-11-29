@@ -58,32 +58,32 @@ CREATE POLICY outbox_delivery_append ON shadow_alert_delivery
               AND current_user = session_user AND b.tenant_id = shadow_alert_delivery.tenant_id
               AND b.lane = 'scorer'
         )
-    );
-CREATE POLICY outbox_delivery_materialize ON shadow_alert_delivery
-    FOR UPDATE USING (
-        EXISTS (
-            SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
-              AND current_user = session_user AND b.tenant_id = shadow_alert_delivery.tenant_id
-              AND b.lane = 'materializer'
-        )
-    ) WITH CHECK (
-        EXISTS (
-            SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
-              AND current_user = session_user AND b.tenant_id = shadow_alert_delivery.tenant_id
-              AND b.lane = 'materializer'
+        AND attempts = 0
+        AND lease_token IS NULL AND leased_until IS NULL
+        AND delivered_at IS NULL AND failure_category IS NULL
+        AND EXISTS (
+            SELECT 1 FROM shadow_alert_intents i
+            WHERE i.tenant_id = shadow_alert_delivery.tenant_id
+              AND i.event_id = shadow_alert_delivery.event_id
+              AND shadow_alert_delivery.state =
+                  CASE WHEN i.qualified THEN 'pending' ELSE 'no_alert' END
         )
     );
+
+-- Deliberately no UPDATE policy. A tenant-bound login must not forge delivery
+-- or reset a lease. The optional foundation is read-only for materializers
+-- until separately reviewed, fenced transition operations are implemented.
 
 -- Owner intentionally retains maintenance access. Before activating any
 -- runtime, verify distinct non-owner identities and all inherited grants.
 -- Example grant shape (substitute an owner-provisioned role, not request data):
 -- BOTH: schema USAGE; SELECT on bindings, intents and delivery.
--- SCORER: INSERT on intents and delivery; no UPDATE or DELETE.
--- MATERIALIZER: UPDATE (state, lease_token, leased_until, attempts,
--- available_at, delivered_at, failure_category) on delivery; no INSERT,
--- DELETE or intent mutation. Do not grant table-wide UPDATE.
+-- SCORER: INSERT on intents; INSERT (tenant_id, event_id, state) on delivery;
+-- no UPDATE or DELETE. Ledger timing and attempts use database defaults.
+-- MATERIALIZER: SELECT only; no raw INSERT, UPDATE or DELETE on either table.
+-- Do not activate worker until fenced operations and atomic effect/audit
+-- checks are installed and independently verified. Revoke any prior example
+-- column-level UPDATE grants if replacing an experimental installation.
 -- Other scoring, provenance, case and audit relations need their own reviewed
 -- privileges/RLS before a real worker can run. Do not apply to a shared legacy
 -- installation or enable runtime using this foundation alone.

@@ -70,16 +70,17 @@ def restricted_outbox(outbox):
                 ).format(ident))
                 if lane == "scorer":
                     admin.execute(sql.SQL(
-                        "GRANT INSERT ON shadow_alert_intents, shadow_alert_delivery TO {}"
+                        "GRANT INSERT ON shadow_alert_intents TO {}"
                     ).format(ident))
-                else:
                     admin.execute(sql.SQL(
-                        "GRANT UPDATE (state, lease_token, leased_until, attempts, available_at, "
-                        "delivered_at, failure_category) ON shadow_alert_delivery TO {}"
+                        "GRANT INSERT (tenant_id, event_id, state) "
+                        "ON shadow_alert_delivery TO {}"
                     ).format(ident))
             admin.commit()
         yield outbox, connect, roles
     finally:
+        with intents.alerts.connect(outbox) as admin:
+            admin.execute("DELETE FROM shadow_outbox_role_bindings")
         with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
             for role in created:
                 ident = sql.Identifier(role)
@@ -128,13 +129,15 @@ def test_outbox_lane_privileges_and_cross_tenant_mutation(restricted_outbox):
         with pytest.raises(InsufficientPrivilege):
             scorer.execute("DELETE FROM shadow_alert_intents")
     with connect("work_a") as worker:
-        assert worker.execute(
-            "UPDATE shadow_alert_delivery SET available_at = available_at "
-            "WHERE tenant_id = 'tenant-a'"
-        ).rowcount == 1
-        assert worker.execute(
-            "UPDATE shadow_alert_delivery SET attempts = 1 WHERE tenant_id = 'tenant-b'"
-        ).rowcount == 0
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(
+                "UPDATE shadow_alert_delivery SET available_at = available_at "
+                "WHERE tenant_id = 'tenant-a'"
+            )
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute(
+                "UPDATE shadow_alert_delivery SET attempts = 1 WHERE tenant_id = 'tenant-b'"
+            )
         with pytest.raises(InsufficientPrivilege):
             worker.execute("UPDATE shadow_alert_delivery SET tenant_id = 'tenant-b'")
         with pytest.raises(InsufficientPrivilege):
@@ -171,10 +174,99 @@ def test_outbox_binding_and_grant_revocation_on_reused_login(restricted_outbox):
                 (roles["work_a"][0],),
             )
         assert worker.execute("SELECT tenant_id FROM shadow_alert_delivery").fetchall() == []
-        assert worker.execute("UPDATE shadow_alert_delivery SET attempts = 1").rowcount == 0
+        with pytest.raises(InsufficientPrivilege):
+            worker.execute("UPDATE shadow_alert_delivery SET attempts = 1")
         with intents.alerts.connect(schema_name) as admin:
             admin.execute(sql.SQL("REVOKE SELECT ON shadow_alert_delivery FROM {}").format(
                 sql.Identifier(roles["work_a"][0]),
             ))
         with pytest.raises(InsufficientPrivilege):
             worker.execute("SELECT tenant_id FROM shadow_alert_delivery")
+
+
+def test_no_raw_delivery_transition_even_if_column_grant_regresses(restricted_outbox):
+    from psycopg import sql
+
+    schema_name, connect, roles = restricted_outbox
+    with intents.alerts.connect(schema_name) as admin:
+        # Deliberately restore the former experimental grant: RLS must still
+        # deny the transition, independently of the corrected grant recipe.
+        admin.execute(sql.SQL(
+            "GRANT UPDATE (state, delivered_at, attempts, lease_token, leased_until) "
+            "ON shadow_alert_delivery TO {}"
+        ).format(sql.Identifier(roles["work_a"][0])))
+        before = admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall()
+    with connect("work_a") as worker:
+        assert worker.execute(
+            "UPDATE shadow_alert_delivery SET state = 'delivered', "
+            "delivered_at = clock_timestamp(), lease_token = NULL, leased_until = NULL"
+        ).rowcount == 0
+        assert worker.execute(
+            "UPDATE shadow_alert_delivery SET attempts = 1"
+        ).rowcount == 0
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall() == before
+        assert intents.count(admin, "evaluation_alerts") == 0
+        assert intents.count(admin, "analyst_case_events") == 0
+
+
+def test_initial_delivery_policy_matches_immutable_qualification(restricted_outbox):
+    from psycopg.errors import InsufficientPrivilege
+
+    schema_name, connect, _ = restricted_outbox
+    unqualified = intents.alerts.event(score=0.1)
+    intents.score(schema_name, unqualified)
+    with intents.alerts.connect(schema_name) as admin:
+        # Isolate RLS from the independent same-transaction creation trigger.
+        # Only the disposable schema owner disables it; runtime logins cannot.
+        # Existing parent evidence remains intact and the trigger is restored.
+        admin.execute(
+            "ALTER TABLE shadow_alert_delivery DISABLE TRIGGER "
+            "shadow_alert_delivery_initial_only"
+        )
+        admin.execute("DELETE FROM shadow_alert_delivery")
+        parents = admin.execute(
+            "SELECT tenant_id, event_id, qualified FROM shadow_alert_intents "
+            "ORDER BY tenant_id, qualified"
+        ).fetchall()
+        before = admin.execute(
+            "SELECT * FROM shadow_evaluations ORDER BY tenant_id, event_id"
+        ).fetchall()
+    qualified_a = next(
+        p["event_id"] for p in parents if p["tenant_id"] == "tenant-a" and p["qualified"]
+    )
+    qualified_b = next(p["event_id"] for p in parents if p["tenant_id"] == "tenant-b")
+    insert = (
+        "INSERT INTO shadow_alert_delivery (tenant_id, event_id, state) VALUES (%s, %s, %s)"
+    )
+    try:
+        with connect("score_a") as scorer:
+            for state in ("delivered", "dead_letter", "no_alert"):
+                with pytest.raises(InsufficientPrivilege):
+                    scorer.execute(insert, ("tenant-a", qualified_a, state))
+            with pytest.raises(InsufficientPrivilege):
+                scorer.execute(insert, ("tenant-a", unqualified.event_id, "pending"))
+            with pytest.raises(InsufficientPrivilege):
+                scorer.execute(insert, ("tenant-b", qualified_b, "pending"))
+            scorer.execute(insert, ("tenant-a", qualified_a, "pending"))
+            scorer.execute(insert, ("tenant-a", unqualified.event_id, "no_alert"))
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT state, attempts FROM shadow_alert_delivery ORDER BY state"
+            ).fetchall() == [
+                {"state": "no_alert", "attempts": 0},
+                {"state": "pending", "attempts": 0},
+            ]
+            assert admin.execute(
+                "SELECT * FROM shadow_evaluations ORDER BY tenant_id, event_id"
+            ).fetchall() == before
+    finally:
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "ALTER TABLE shadow_alert_delivery ENABLE TRIGGER "
+                "shadow_alert_delivery_initial_only"
+            )
