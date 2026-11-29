@@ -1,0 +1,92 @@
+-- #47: optional claim primitive, not installed by runtime or migrations.
+-- Apply atomically as the trusted schema owner AFTER shadow_outbox_roles.sql.
+-- No grant to any runtime login here. Restricted-login fixtures may grant
+-- EXECUTE explicitly. Claim is NOT delivery authority or external verifier
+-- proof; retry, terminal/audit and delivery operations remain outstanding.
+CREATE FUNCTION shadow_claim_alert(
+    p_policy_id text, p_policy_version text, p_policy_digest text,
+    p_lease_seconds integer
+) RETURNS TABLE (event_id uuid, lease_token uuid)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    bound_tenant text;
+    new_token uuid := pg_catalog.gen_random_uuid();
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('role') <> 'none' THEN
+        RAISE EXCEPTION 'invalid claim session' USING ERRCODE = '42501';
+    END IF;
+    IF p_lease_seconds IS NULL OR p_lease_seconds NOT BETWEEN 1 AND 300
+       OR p_policy_id IS NULL OR length(btrim(p_policy_id)) = 0
+       OR p_policy_version IS NULL OR length(btrim(p_policy_version)) = 0
+       OR p_policy_digest IS NULL OR p_policy_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid claim parameters' USING ERRCODE = '22023';
+    END IF;
+
+    -- Lock the binding until transaction end; removal cannot overtake a
+    -- claim already admitted. This is bounded DB revocation, not atomic IdP
+    -- revocation. No tenant or token supplied by the caller.
+    SELECT b.tenant_id INTO bound_tenant
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'claim requires bound materializer login' USING ERRCODE = '42501';
+    END IF;
+
+    RETURN QUERY
+    WITH candidate AS (
+        SELECT d.tenant_id, d.event_id
+        FROM shadow_alert_delivery d
+        JOIN shadow_alert_intents i
+          ON (i.tenant_id, i.event_id) = (d.tenant_id, d.event_id)
+        JOIN evaluation_alert_policy_provenance p
+          ON (p.tenant_id, p.event_id) = (d.tenant_id, d.event_id)
+        JOIN tenant_alert_policy_installations t
+          ON (t.tenant_id, t.policy_id, t.policy_version) =
+             (p.tenant_id, p.policy_id, p.policy_version)
+        WHERE d.tenant_id = bound_tenant AND d.state = 'pending'
+          AND i.qualified AND d.attempts < 3
+          AND d.available_at <= clock_timestamp()
+          AND (d.leased_until IS NULL OR d.leased_until <= clock_timestamp())
+          AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+          AND p.content_digest = p_policy_digest
+          AND (p.content_digest, p.digest_schema, p.installation_ref) =
+              (t.content_digest, t.digest_schema, t.installation_ref)
+          AND i.intent_json->>'policy_id' = p.policy_id
+          AND i.intent_json->>'policy_version' = p.policy_version
+          AND i.intent_json->>'policy_digest' = p.content_digest
+          AND NOT EXISTS (
+              SELECT 1 FROM evaluation_alerts a
+              WHERE (a.tenant_id, a.event_id) = (d.tenant_id, d.event_id)
+          )
+        ORDER BY d.available_at, d.event_id
+        LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+    )
+    UPDATE shadow_alert_delivery d
+    SET lease_token = new_token, leased_until =
+        clock_timestamp() + p_lease_seconds * interval '1 second',
+        attempts = d.attempts + 1
+    FROM candidate c
+    WHERE (d.tenant_id, d.event_id) = (c.tenant_id, c.event_id)
+    RETURNING d.event_id, d.lease_token;
+END;
+$$;
+
+-- Capture only the trusted installation schema, not the caller's path.
+-- Explicit pg_temp LAST prevents temporary relations shadowing real tables.
+DO $$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_claim_alert(text,text,text,integer) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema()
+    );
+END;
+$$;
+REVOKE ALL ON FUNCTION shadow_claim_alert(text,text,text,integer) FROM PUBLIC;
+-- No terminal transition, case effect, or audit write is available here.
+-- Do not grant in a runtime installation until the complete state machine,
+-- policy activation, external credential and effect/audit gates are reviewed.
