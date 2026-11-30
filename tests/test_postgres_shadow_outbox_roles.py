@@ -2224,9 +2224,12 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
 ):
     import os
     import shutil
+    from contextlib import contextmanager
     from dataclasses import replace
     from hashlib import sha256
     from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from time import monotonic, sleep
 
     from psycopg import OperationalError, sql
     from psycopg.errors import CheckViolation, InsufficientPrivilege
@@ -2360,6 +2363,67 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
         env.setattr(psycopg, "connect", inspect_runtime_connect)
         assert clean.reap_once() is False
         assert observed == [None]
+
+    # Fail the snapshot context's exit after a real authenticated restricted
+    # connection has been created, before checkout owns or registers it.
+    from gasha.cases import shadow_delivery_runtime
+
+    snapshot_failure = OSError("injected CA snapshot cleanup failure")
+    acquired = []
+    snapshot_paths = []
+
+    @contextmanager
+    def fail_snapshot_exit(*args, **kwargs):
+        with TemporaryDirectory(*args, **kwargs) as directory:
+            snapshot_paths.append(Path(directory))
+            yield directory
+        raise snapshot_failure
+
+    def record_connection(*args, **kwargs):
+        connection = actual_connect(*args, **kwargs)
+        acquired.append(connection)
+        return connection
+
+    def evidence():
+        with intents.alerts.connect(schema_name) as admin:
+            return (
+                admin.execute(
+                    "SELECT tenant_id, event_id, state, attempts, leased_until "
+                    "FROM shadow_alert_delivery ORDER BY tenant_id, event_id"
+                ).fetchall(),
+                tuple(intents.count(admin, table) for table in (
+                    "shadow_evaluations", "evaluation_alerts", "analyst_case_events",
+                    "shadow_delivery_receipts",
+                )),
+            )
+
+    before_cleanup_failure = evidence()
+    with monkeypatch.context() as injected:
+        injected.setattr(shadow_delivery_runtime, "TemporaryDirectory", fail_snapshot_exit)
+        injected.setattr(psycopg, "connect", record_connection)
+        with pytest.raises(OSError, match="injected CA snapshot cleanup failure") as caught:
+            clean.poll_once()
+        assert caught.value is snapshot_failure
+        assert len(acquired) == 1 and acquired[0].closed
+        assert len(snapshot_paths) == 1 and not snapshot_paths[0].exists()
+
+    # Server-side session disappearance can lag client close. Bound the wait
+    # and refresh the activity snapshot rather than relying on garbage collection.
+    deadline = monotonic() + 5
+    with intents.alerts.connect(schema_name) as admin:
+        while True:
+            admin.execute("SELECT pg_stat_clear_snapshot()")
+            remaining = admin.execute(
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s", (role,),
+            ).fetchone()["n"]
+            if remaining == 0:
+                break
+            assert monotonic() < deadline, "restricted materializer session retained"
+            sleep(0.02)
+
+    assert evidence() == before_cleanup_failure
+    assert clean.reap_once() is False  # slot released; normal authenticated cleanup
+    assert evidence() == before_cleanup_failure
 
     # Prove the server really accepts an unapproved authentication mode,
     # then require the runtime to reject it before any registration or effect.
