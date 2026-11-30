@@ -243,10 +243,11 @@ BEGIN
     WHERE b.binding_id = p_binding_id AND b.lane = 'materializer'
       AND s.datname = current_database() AND s.backend_type = 'client backend'
       AND s.pid <> pg_backend_pid()
-      AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+      AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
           OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
       AND (
-          a.expires_at <= clock_timestamp()
+          NOT r.rolcanlogin
+          OR a.expires_at <= clock_timestamp()
           OR s.xact_start <= clock_timestamp() - make_interval(secs => p_max_age_seconds)
       );
 END;
@@ -262,3 +263,61 @@ $watchdog$;
 REVOKE ALL ON FUNCTION shadow_terminate_overdue_materializer(uuid,integer) FROM PUBLIC;
 -- The operator must also fence new checkouts/logins and retire authority.
 -- Signalling is not a commit barrier and can race a commit already underway.
+
+
+-- Require the independently controlled operator to fence new logins,
+-- drain every old session and confirm rollback before retiring an epoch.
+-- A materializer role must never be reused: each new epoch gets a fresh
+-- login identity. This deliberately rejects reuse across tenant/lane too.
+-- No runtime or operator mutation privilege is conferred by this trigger.
+CREATE FUNCTION shadow_guard_materializer_lifecycle() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $lifecycle$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF EXISTS (
+            SELECT 1 FROM shadow_outbox_binding_history h
+            WHERE h.lifecycle = 'issued' AND h.lane = 'materializer'
+              AND (h.role_oid = NEW.role_oid OR h.service_login = (
+                  SELECT r.rolname::text FROM pg_roles r WHERE r.oid = NEW.role_oid
+              ))
+        ) THEN
+            RAISE EXCEPTION 'materializer epoch requires a fresh login identity'
+                USING ERRCODE = '55000';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.lane = 'materializer' THEN
+        IF EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid = OLD.role_oid AND r.rolcanlogin) THEN
+            RAISE EXCEPTION 'fence materializer login before retirement' USING ERRCODE = '55000';
+        END IF;
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (
+            SELECT 1 FROM pg_stat_activity s
+            WHERE s.usesysid = OLD.role_oid AND s.backend_type = 'client backend'
+        ) THEN
+            RAISE EXCEPTION 'drain materializer sessions before retirement' USING ERRCODE = '55000';
+        END IF;
+    END IF;
+    RETURN OLD;
+END;
+$lifecycle$;
+DO $lifecycle$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_guard_materializer_lifecycle() '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$lifecycle$;
+REVOKE ALL ON FUNCTION shadow_guard_materializer_lifecycle() FROM PUBLIC;
+CREATE TRIGGER shadow_materializer_lifecycle_guard
+    BEFORE INSERT OR DELETE ON shadow_outbox_role_bindings
+    FOR EACH ROW EXECUTE FUNCTION shadow_guard_materializer_lifecycle();
+
+-- Operational order: stop pool checkout; commit ALTER ROLE NOLOGIN; invoke
+-- watchdog for the still-current binding until all sessions have exited;
+-- verify rollback, then retire the binding and provision a fresh login.
+-- A signal can still race COMMIT, and an in-flight authentication can race
+-- NOLOGIN. This guard is not a complete session registry or commit barrier.
