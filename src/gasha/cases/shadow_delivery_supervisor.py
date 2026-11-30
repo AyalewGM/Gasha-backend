@@ -45,10 +45,28 @@ class ShadowDeliverySupervisor:
         self._status_lock = Lock()
         self._poll = LaneProgress()
         self._reap = LaneProgress()
+        self._fatal_poll = False
+        self._fatal_reap = False
 
     def progress(self) -> tuple[LaneProgress, LaneProgress]:
         with self._status_lock:
             return self._poll, self._reap
+
+    def fatal_lanes(self) -> tuple[str, ...]:
+        """Sticky, redacted health; never retain an exception or credential."""
+        with self._status_lock:
+            return tuple(
+                lane for lane, failed in (
+                    ("poll", self._fatal_poll), ("reap", self._fatal_reap),
+                ) if failed
+            )
+
+    def _mark_fatal(self, *, reap: bool) -> None:
+        with self._status_lock:
+            if reap:
+                self._fatal_reap = True
+            else:
+                self._fatal_poll = True
 
     def _record(self, *, reap: bool, failed: bool, effect: bool) -> int:
         with self._status_lock:
@@ -67,45 +85,63 @@ class ShadowDeliverySupervisor:
             return streak
 
     def _loop(self, stop: Event, *, reap: bool) -> None:
+        while not stop.is_set():
+            try:
+                effect = (
+                    self._checkout.reap_once() if reap
+                    else self._checkout.poll_once() is not None
+                )
+            except Exception:  # noqa: BLE001 - supervisor boundary; record redacted failure
+                streak = self._record(reap=reap, failed=True, effect=False)
+                # Fixed ceiling and interruptible wait, even under persistent failure.
+                delay = min(5.0, 0.1 * 2 ** min(streak - 1, 6))
+            else:
+                self._record(reap=reap, failed=False, effect=effect)
+                delay = 0.1 if effect else 0.25
+            stop.wait(delay)
+
+    def _run_lane(self, stop: Event, *, reap: bool) -> None:
+        # Contain abnormal termination at the thread boundary; even a
+        # BaseException must not escape through threading.excepthook with
+        # potentially sensitive exception text.
         try:
-            while not stop.is_set():
-                try:
-                    effect = (
-                        self._checkout.reap_once() if reap
-                        else self._checkout.poll_once() is not None
-                    )
-                except Exception:  # noqa: BLE001 - supervisor boundary; record redacted failure
-                    streak = self._record(reap=reap, failed=True, effect=False)
-                    # Fixed ceiling and interruptible wait, even under persistent failure.
-                    delay = min(5.0, 0.1 * 2 ** min(streak - 1, 6))
-                else:
-                    self._record(reap=reap, failed=False, effect=effect)
-                    delay = 0.1 if effect else 0.25
-                stop.wait(delay)
-        finally:
-            # An unexpected lane exit requests shutdown of the peer.
+            self._loop(stop, reap=reap)
+        except BaseException:  # noqa: BLE001 - fatal boundary, no exception payload
+            self._mark_fatal(reap=reap)
             stop.set()
+        else:
+            if not stop.is_set():
+                self._mark_fatal(reap=reap)
+                stop.set()
 
     def run(self, stop: Event) -> None:
-        """Run both lanes until stopped, then join without abandoning sessions."""
+        """Join both lanes, raising a redacted error after fatal termination."""
         if not _PROCESS_SUPERVISOR.acquire(blocking=False):
             raise RuntimeError("shadow delivery supervisor already active")
-        reap = Thread(
-            target=self._loop, kwargs={"stop": stop, "reap": True},
-            name="shadow-reap", daemon=False,
-        )
-        started = False
         try:
-            reap.start()
-            started = True
-            self._loop(stop, reap=False)
-        finally:
-            stop.set()
+            if self.fatal_lanes():
+                raise RuntimeError("shadow delivery supervisor fatal lane")
+            reap = Thread(
+                target=self._run_lane, kwargs={"stop": stop, "reap": True},
+                name="shadow-reap", daemon=False,
+            )
+            started = False
             try:
+                try:
+                    reap.start()
+                except Exception:  # noqa: BLE001 - redact thread startup failure
+                    self._mark_fatal(reap=True)
+                    raise RuntimeError("shadow delivery supervisor fatal lane") from None
+                started = True
+                self._run_lane(stop, reap=False)
+            finally:
+                stop.set()
                 if started:
                     reap.join()
-            finally:
-                _PROCESS_SUPERVISOR.release()
+            if self.fatal_lanes():
+                raise RuntimeError("shadow delivery supervisor fatal lane")
+        finally:
+            _PROCESS_SUPERVISOR.release()
 
 
 def build_shadow_delivery_supervisor(
