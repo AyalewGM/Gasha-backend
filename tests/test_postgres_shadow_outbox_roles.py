@@ -2431,21 +2431,25 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
             # Restore ordinary alert auditing but leave terminal audit persistently
             # unavailable. Recovery must fail closed while an unrelated intent
             # can be scored and delivered on its own registered connection.
-            another = intents.alerts.event()
-            assert intents.score(schema_name, another).effective_action is DecisionAction.NO_ACTION_SHADOW
+            from threading import Event, Thread
+            from time import monotonic, sleep
+
+            from gasha.cases.shadow_delivery_supervisor import build_shadow_delivery_supervisor
+
+            def supervisor(enabled=False):
+                return build_shadow_delivery_supervisor(
+                    configuration, lambda: principal, endpoint=endpoint, login=role,
+                    schema=schema_name, binding_id=binding, enabled=enabled,
+                )
+
+            assert supervisor() is None
+            service = supervisor(enabled=True)
+            assert service is not None
             with intents.alerts.connect(schema_name) as admin:
                 failed_before = admin.execute(
                     "SELECT * FROM shadow_alert_delivery WHERE event_id = %s",
                     (event_id,),
                 ).fetchone()
-                queued = admin.execute(
-                    "SELECT event_id FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
-                    "AND state = 'pending' AND attempts = 0"
-                ).fetchone()["event_id"]
-                evaluations_before = admin.execute(
-                    "SELECT row_to_json(e)::text AS evidence FROM shadow_evaluations e "
-                    "ORDER BY row_to_json(e)::text"
-                ).fetchall()
                 terminal_before = admin.execute(
                     "SELECT count(*) AS n FROM security_audit_events "
                     "WHERE action = 'alert.dead_letter'"
@@ -2453,39 +2457,104 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
             for _ in range(2):
                 with pytest.raises(CheckViolation):
                     running.reap_once()
+            # Block only the terminal audit insert using a session advisory lock.
+            # A real restricted reaper is now waiting inside PostgreSQL while
+            # new scoring and alert materialization continue on distinct sessions.
+            with intents.alerts.connect(schema_name) as admin:
+                admin.execute("""
+                    CREATE FUNCTION runtime_pause_terminal() RETURNS trigger
+                    LANGUAGE plpgsql AS $pause$
+                    BEGIN
+                        IF NEW.action = 'alert.dead_letter' THEN
+                            PERFORM pg_catalog.pg_advisory_xact_lock(714739);
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $pause$;
+                    CREATE TRIGGER runtime_pause_terminal
+                    BEFORE INSERT ON security_audit_events FOR EACH ROW
+                    EXECUTE FUNCTION runtime_pause_terminal();
+                """)
+            stop = Event()
+            thread = Thread(target=service.run, args=(stop,), name="shadow-poll")
+            def wait_for(predicate, timeout=15):
+                deadline = monotonic() + timeout
+                while monotonic() < deadline:
+                    if predicate():
+                        return
+                    sleep(0.02)
+                pytest.fail("supervised delivery progress deadline exceeded")
+
+            def waiting_in_database():
                 with intents.alerts.connect(schema_name) as admin:
-                    assert admin.execute(
-                        "SELECT * FROM shadow_alert_delivery WHERE event_id = %s",
-                        (event_id,),
-                    ).fetchone() == failed_before
-            assert running.poll_once() == first_case
-            assert running.poll_once() is None
-            with pytest.raises(CheckViolation):
-                running.reap_once()
+                    return admin.execute(
+                        "SELECT count(*) AS n FROM pg_stat_activity "
+                        "WHERE usename = %s AND wait_event = 'advisory'", (role,),
+                    ).fetchone()["n"] == 1
+
+            with intents.alerts.connect(schema_name) as blocker:
+                blocker.execute("SELECT pg_advisory_lock(714739)")
+                thread.start()
+                try:
+                    wait_for(waiting_in_database, timeout=5)
+                    # A second supervisor cannot compete for process slots.
+                    duplicate = supervisor(enabled=True)
+                    with pytest.raises(RuntimeError, match="already active"):
+                        duplicate.run(Event())
+                    another = intents.alerts.event()
+                    assert intents.score(
+                        schema_name, another,
+                    ).effective_action is DecisionAction.NO_ACTION_SHADOW
+                    wait_for(lambda: service.progress()[0].effects == 1, timeout=5)
+                    assert waiting_in_database()
+                    with intents.alerts.connect(schema_name) as admin:
+                        assert admin.execute(
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s",
+                            (role,),
+                        ).fetchone()["n"] <= 2
+                        evaluations_before = admin.execute(
+                            "SELECT row_to_json(e)::text AS evidence FROM shadow_evaluations e "
+                            "ORDER BY row_to_json(e)::text"
+                        ).fetchall()
+                    blocker.execute("SELECT pg_advisory_unlock(714739)")
+                    wait_for(lambda: service.progress()[1].failures >= 2)
+                    poll, reap = service.progress()
+                    assert poll.effects == 1 and reap.effects == 0
+                    assert reap.consecutive_failures >= 2
+                    with intents.alerts.connect(schema_name) as admin:
+                        assert admin.execute(
+                            "SELECT * FROM shadow_alert_delivery WHERE event_id = %s",
+                            (event_id,),
+                        ).fetchone() == failed_before
+                        assert intents.count(admin, "evaluation_alerts") == 3
+                        assert intents.count(admin, "shadow_delivery_receipts") == 3
+                        assert intents.count(admin, "analyst_case_events") == 1
+                        assert admin.execute(
+                            "SELECT count(*) AS n FROM security_audit_events "
+                            "WHERE action = 'alert.dead_letter'"
+                        ).fetchone()["n"] == terminal_before
+                        assert admin.execute(
+                            "SELECT row_to_json(e)::text AS evidence FROM shadow_evaluations e "
+                            "ORDER BY row_to_json(e)::text"
+                        ).fetchall() == evaluations_before
+                        admin.execute(
+                            "ALTER TABLE security_audit_events "
+                            "DROP CONSTRAINT runtime_terminal_outage"
+                        )
+                    wait_for(lambda: service.progress()[1].effects == 1)
+                finally:
+                    stop.set()
+                    # The lock might already have been released; closing the
+                    # session also releases it if an assertion failed earlier.
+                    blocker.execute("SELECT pg_advisory_unlock_all()")
+                    thread.join(timeout=45)
+                assert not thread.is_alive()
             with intents.alerts.connect(schema_name) as admin:
                 assert admin.execute(
-                    "SELECT * FROM shadow_alert_delivery WHERE event_id = %s",
-                    (event_id,),
-                ).fetchone() == failed_before
-                assert admin.execute(
-                    "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
-                    (queued,),
-                ).fetchone() == {"state": "delivered", "attempts": 1}
-                assert intents.count(admin, "evaluation_alerts") == 3
-                assert intents.count(admin, "shadow_delivery_receipts") == 3
-                assert intents.count(admin, "analyst_case_events") == 1
-                assert admin.execute(
-                    "SELECT count(*) AS n FROM security_audit_events "
-                    "WHERE action = 'alert.dead_letter'"
-                ).fetchone()["n"] == terminal_before
-                assert admin.execute(
-                    "SELECT row_to_json(e)::text AS evidence FROM shadow_evaluations e "
-                    "ORDER BY row_to_json(e)::text"
-                ).fetchall() == evaluations_before
-                admin.execute(
-                    "ALTER TABLE security_audit_events DROP CONSTRAINT runtime_terminal_outage"
-                )
-            assert running.reap_once() is True
+                    "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s", (role,),
+                ).fetchone()["n"] == 0
+                admin.execute("DROP TRIGGER runtime_pause_terminal ON security_audit_events")
+                admin.execute("DROP FUNCTION runtime_pause_terminal()")
             assert running.reap_once() is False
             with intents.alerts.connect(schema_name) as admin:
                 assert admin.execute(
