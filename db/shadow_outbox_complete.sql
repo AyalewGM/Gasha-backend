@@ -394,6 +394,19 @@ CREATE TRIGGER shadow_materializer_sessions_no_truncate
     BEFORE TRUNCATE ON shadow_materializer_sessions
     FOR EACH STATEMENT EXECUTE FUNCTION reject_outbox_history_mutation();
 
+-- Single protected admission budget for all materializer logins/processes
+-- in this installation (one dedicated schema per deployment database).
+-- Provision the limit as owner before startup; change only after full drain.
+-- This bounds admitted effect sessions, not pre-registration TLS handshakes
+-- or arbitrary raw logins. Reserve physical server capacity separately.
+CREATE TABLE shadow_materializer_capacity (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    max_sessions integer NOT NULL CHECK (max_sessions BETWEEN 1 AND 32)
+);
+INSERT INTO shadow_materializer_capacity (max_sessions) VALUES (2);
+ALTER TABLE shadow_materializer_capacity ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON shadow_materializer_capacity FROM PUBLIC;
+
 CREATE FUNCTION shadow_register_materializer_session(p_binding_id uuid)
 RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
@@ -402,7 +415,17 @@ DECLARE
     login_oid oid := session_user::regrole::oid;
     live_started_at timestamptz;
     actual_binding uuid;
+    capacity_limit integer;
+    occupied bigint;
 BEGIN
+    -- Fresh statement snapshots are required after serializing admission.
+    -- The controlled definer needs complete visibility of backend identities;
+    -- absence of catalog visibility must not be mistaken for free capacity.
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR NOT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') THEN
+        RAISE EXCEPTION 'checkout capacity visibility or isolation denied'
+            USING ERRCODE = '42501';
+    END IF;
     SELECT b.binding_id INTO actual_binding
     FROM shadow_outbox_role_bindings b
     JOIN shadow_materializer_authority a USING (binding_id)
@@ -425,6 +448,37 @@ BEGIN
     IF NOT FOUND OR live_started_at IS NULL THEN
         RAISE EXCEPTION 'checkout backend identity unavailable' USING ERRCODE = '55000';
     END IF;
+    -- Serialize competing registrations on a protected singleton, not a
+    -- caller-controlled lease or a process-local semaphore. A busy admission
+    -- transaction fails closed instead of queuing behind an unbounded peer.
+    SELECT max_sessions INTO capacity_limit
+    FROM shadow_materializer_capacity WHERE singleton FOR UPDATE NOWAIT;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'checkout capacity not provisioned' USING ERRCODE = '55000';
+    END IF;
+
+    -- A registration is immutable and tied to the actual backend lifetime.
+    -- Re-registration of the same live epoch does not consume a second slot.
+    IF NOT EXISTS (
+        SELECT 1 FROM shadow_materializer_sessions m
+        WHERE m.session_pid = pg_backend_pid() AND m.backend_started_at = live_started_at
+          AND m.role_oid = login_oid AND m.binding_id = actual_binding
+    ) THEN
+        PERFORM pg_stat_clear_snapshot();
+        SELECT count(*) INTO occupied
+        FROM shadow_materializer_sessions m
+        JOIN pg_stat_activity s ON s.pid = m.session_pid
+            AND s.usesysid = m.role_oid
+            AND s.backend_start = m.backend_started_at
+        WHERE s.datname = current_database() AND s.backend_type = 'client backend';
+        -- Count even retired/expired epochs until their physical backend
+        -- disappears. Neither a timer nor a local close report frees a slot.
+        IF occupied >= capacity_limit THEN
+            RAISE EXCEPTION 'materializer admission capacity exhausted'
+                USING ERRCODE = '53300';
+        END IF;
+    END IF;
+
     INSERT INTO shadow_materializer_sessions (
         session_pid, backend_started_at, role_oid, binding_id
     ) VALUES (pg_backend_pid(), live_started_at, login_oid, actual_binding)
