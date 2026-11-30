@@ -138,26 +138,41 @@ def build_shadow_delivery_runtime(
         # mutate global HOME or accept ambient client certificates, even if the
         # server requests one. Authentication must complete SCRAM over TLS.
         content = endpoint.read_pinned_ca()
-        with TemporaryDirectory(prefix="gasha-materializer-ca-", dir="/tmp") as directory:
-            snapshot = Path(directory) / "root.crt"
-            snapshot.write_bytes(content)
-            snapshot.chmod(0o600)
-            return cast(
-                DedicatedConnection,
-                psycopg.connect(
-                    host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
-                    user=endpoint.login, password=endpoint.password,
-                    sslmode="verify-full", sslrootcert=str(snapshot),
-                    sslcertmode="disable", require_auth="scram-sha-256",
-                    channel_binding="require", gssencmode="disable",
-                    target_session_attrs="read-write",
-                    autocommit=False, row_factory=dict_row, connect_timeout=5,
-                    options=(
-                        f"-csearch_path={schema} -cstatement_timeout=15000 "
-                        "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
+        connection: DedicatedConnection | None = None
+        try:
+            with TemporaryDirectory(prefix="gasha-materializer-ca-", dir="/tmp") as directory:
+                snapshot = Path(directory) / "root.crt"
+                snapshot.write_bytes(content)
+                snapshot.chmod(0o600)
+                connection = cast(
+                    DedicatedConnection,
+                    psycopg.connect(
+                        host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
+                        user=endpoint.login, password=endpoint.password,
+                        sslmode="verify-full", sslrootcert=str(snapshot),
+                        sslcertmode="disable", require_auth="scram-sha-256",
+                        channel_binding="require", gssencmode="disable",
+                        target_session_attrs="read-write",
+                        autocommit=False, row_factory=dict_row, connect_timeout=5,
+                        options=(
+                            f"-csearch_path={schema} -cstatement_timeout=15000 "
+                            "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
+                        ),
                     ),
-                ),
-            )
+                )
+        except BaseException as failure:
+            # The caller owns the connection only after snapshot cleanup
+            # succeeds. Until then, close it here on any exceptional exit.
+            if connection is not None:
+                try:
+                    connection.close()
+                except BaseException:
+                    # Preserve the original error without attaching potentially
+                    # sensitive driver diagnostics from the secondary failure.
+                    failure.add_note("materializer connection close failed")
+            raise
+        assert connection is not None
+        return connection
 
     return DedicatedMaterializerCheckout(
         connect, configuration, credential, login=login, schema=schema,
