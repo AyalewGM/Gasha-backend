@@ -12,7 +12,7 @@ from threading import BoundedSemaphore
 from typing import Protocol
 from uuid import UUID
 
-from gasha.cases.evaluation_alerts import PostgresEvaluationAlertWriter
+from gasha.cases.evaluation_alerts import PostgresEvaluationAlertWriter, alert_policy_digest
 from gasha.cases.shadow_alert_worker import AlertClaim, PostgresShadowAlertWorker
 from gasha.postgres import Connection
 from gasha.postgres_evaluations import AlertIntentPolicy
@@ -83,6 +83,22 @@ class DedicatedMaterializerCheckout:
     def materialize(self, claim: AlertClaim) -> UUID:
         if type(claim) is not AlertClaim or claim.tenant_id != self._configuration.tenant_id:
             raise ValueError("alert claim outside dedicated materializer tenant")
+        case_id = self._run(claim, lease_seconds=30)
+        if case_id is None:
+            raise RuntimeError("claimed materialization returned no case")
+        return case_id
+
+    def poll_once(self, *, lease_seconds: int = 30) -> UUID | None:
+        """Claim and commit before delivery, on an isolated registered session.
+
+        Failed delivery leaves the durable lease for recovery. Final-attempt
+        reaping and retry scheduling are not wired by this bounded poller.
+        """
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
+            raise ValueError("invalid materializer lease")
+        return self._run(None, lease_seconds=lease_seconds)
+
+    def _run(self, claim: AlertClaim | None, *, lease_seconds: int) -> UUID | None:
         if not self._slots.acquire(blocking=False):
             raise MaterializerCheckoutBusy("dedicated materializer capacity exhausted")
         try:
@@ -122,6 +138,29 @@ class DedicatedMaterializerCheckout:
                 pinned_credential()
                 connection.commit()
                 self._require_idle(connection)
+                if claim is None:
+                    policy = self._configuration.policy
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL statement_timeout = '15000ms'", ())
+                        cursor.execute("SET LOCAL lock_timeout = '5000ms'", ())
+                        cursor.execute(
+                            "SET LOCAL idle_in_transaction_session_timeout = '20000ms'", (),
+                        )
+                        cursor.execute(
+                            "SELECT * FROM shadow_claim_alert(%s,%s,%s,%s)",
+                            (policy.policy_id, policy.version, alert_policy_digest(policy),
+                             lease_seconds),
+                        )
+                        row = cursor.fetchone()
+                    pinned_credential()
+                    connection.commit()
+                    self._require_idle(connection)
+                    if row is None:
+                        return None
+                    claim = AlertClaim(
+                        self._configuration.tenant_id,
+                        UUID(str(row["event_id"])), UUID(str(row["lease_token"])),
+                    )
                 return PostgresShadowAlertWorker(
                     connection, self._configuration, pinned_credential,
                 ).materialize_restricted(claim)
