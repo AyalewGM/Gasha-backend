@@ -349,3 +349,132 @@ CREATE TRIGGER shadow_materializer_lifecycle_guard
 -- verify rollback, then retire the binding and provision a fresh login.
 -- A signal can still race COMMIT, and an in-flight authentication can race
 -- NOLOGIN. This guard is not a complete session registry or commit barrier.
+
+-- Optional checkout evidence, separate from effect transactions. A pool
+-- must commit registration on its dedicated idle connection before use.
+-- The server derives PID, backend start and login; the caller can only
+-- assert the expected epoch. No registry mutation or read grants to logins.
+CREATE TABLE shadow_materializer_sessions (
+    session_pid integer NOT NULL,
+    backend_started_at timestamptz NOT NULL,
+    role_oid oid NOT NULL,
+    binding_id uuid NOT NULL,
+    registered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (session_pid, backend_started_at)
+);
+ALTER TABLE shadow_materializer_sessions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON shadow_materializer_sessions FROM PUBLIC;
+CREATE TRIGGER shadow_materializer_sessions_immutable
+    BEFORE UPDATE OR DELETE ON shadow_materializer_sessions
+    FOR EACH ROW EXECUTE FUNCTION reject_outbox_history_mutation();
+CREATE TRIGGER shadow_materializer_sessions_no_truncate
+    BEFORE TRUNCATE ON shadow_materializer_sessions
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_outbox_history_mutation();
+
+CREATE FUNCTION shadow_register_materializer_session(p_binding_id uuid)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $checkout$
+DECLARE
+    login_oid oid := session_user::regrole::oid;
+    live_started_at timestamptz;
+    actual_binding uuid;
+BEGIN
+    SELECT b.binding_id INTO actual_binding
+    FROM shadow_outbox_role_bindings b
+    JOIN shadow_materializer_authority a USING (binding_id)
+    JOIN pg_roles r ON r.oid = b.role_oid
+    WHERE b.role_oid = login_oid AND b.lane = 'materializer'
+      AND r.rolcanlogin
+      AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+          OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+      AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = login_oid)
+      AND a.expires_at > clock_timestamp()
+    FOR SHARE OF b, a;
+    IF NOT FOUND OR actual_binding IS DISTINCT FROM p_binding_id THEN
+        RAISE EXCEPTION 'checkout identity or epoch denied' USING ERRCODE = '42501';
+    END IF;
+    PERFORM pg_stat_clear_snapshot();
+    SELECT s.backend_start INTO live_started_at
+    FROM pg_stat_activity s
+    WHERE s.pid = pg_backend_pid() AND s.usesysid = login_oid
+      AND s.datname = current_database() AND s.backend_type = 'client backend';
+    IF NOT FOUND OR live_started_at IS NULL THEN
+        RAISE EXCEPTION 'checkout backend identity unavailable' USING ERRCODE = '55000';
+    END IF;
+    INSERT INTO shadow_materializer_sessions (
+        session_pid, backend_started_at, role_oid, binding_id
+    ) VALUES (pg_backend_pid(), live_started_at, login_oid, actual_binding)
+    ON CONFLICT (session_pid, backend_started_at) DO NOTHING;
+    IF NOT EXISTS (
+        SELECT 1 FROM shadow_materializer_sessions s
+        WHERE s.session_pid = pg_backend_pid() AND s.backend_started_at = live_started_at
+          AND s.role_oid = login_oid AND s.binding_id = actual_binding
+    ) THEN
+        RAISE EXCEPTION 'checkout session already pinned to another epoch' USING ERRCODE = '42501';
+    END IF;
+    RETURN actual_binding;
+END;
+$checkout$;
+DO $checkout$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_register_materializer_session(uuid) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$checkout$;
+REVOKE ALL ON FUNCTION shadow_register_materializer_session(uuid) FROM PUBLIC;
+
+-- The operator receives only a narrow, binding-scoped entry point. Do not
+-- give the login pg_signal_backend, direct table access, ownership, or
+-- EXECUTE on the underlying invoker primitive. A separately controlled
+-- definer must hold the required catalog visibility and signal permission.
+-- Unregistered sessions still need draining (including in-flight auth);
+-- checkout records are evidence, not yet an enforced runtime prerequisite.
+CREATE TABLE shadow_watchdog_operator_scope (
+    operator_oid oid NOT NULL,
+    binding_id uuid NOT NULL,
+    PRIMARY KEY (operator_oid, binding_id)
+);
+ALTER TABLE shadow_watchdog_operator_scope ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON shadow_watchdog_operator_scope FROM PUBLIC;
+
+CREATE FUNCTION shadow_run_scoped_watchdog(p_binding_id uuid, p_max_age_seconds integer)
+RETURNS TABLE (terminated_pid integer, terminated boolean)
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $scope$
+DECLARE
+    login_oid oid := session_user::regrole::oid;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM shadow_watchdog_operator_scope o
+        JOIN pg_roles r ON r.oid = o.operator_oid
+        JOIN shadow_outbox_role_bindings b ON b.binding_id = o.binding_id
+        WHERE o.operator_oid = login_oid AND o.binding_id = p_binding_id
+          AND b.lane = 'materializer' AND r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+              OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+          AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = login_oid)
+          AND NOT EXISTS (
+              SELECT 1 FROM shadow_outbox_role_bindings w WHERE w.role_oid = login_oid
+          )
+    ) THEN
+        RAISE EXCEPTION 'watchdog operator scope denied' USING ERRCODE = '42501';
+    END IF;
+    RETURN QUERY SELECT w.terminated_pid, w.terminated
+    FROM shadow_terminate_overdue_materializer(p_binding_id, p_max_age_seconds) w;
+END;
+$scope$;
+DO $scope$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_run_scoped_watchdog(uuid,integer) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$scope$;
+REVOKE ALL ON FUNCTION shadow_run_scoped_watchdog(uuid,integer) FROM PUBLIC;
+-- Default denied; no login or definer-role provisioning, runtime wiring,
+-- automatic scheduling, or signal-versus-commit guarantee in this script.
