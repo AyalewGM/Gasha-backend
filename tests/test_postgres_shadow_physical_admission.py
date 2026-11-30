@@ -6,6 +6,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 import test_postgres_shadow_alert_intents as intents
@@ -66,6 +67,15 @@ p.update(host="localhost", hostaddr="127.0.0.1", port=os.environ["TEST_GATE_PORT
          sslmode="verify-full", sslrootcert=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
          connect_timeout=3, autocommit=True)
 with psycopg.connect(**p) as db:
+    from psycopg.errors import InsufficientPrivilege
+    from psycopg import sql
+    try:
+        db.execute(sql.SQL("SELECT * FROM {}.shadow_alert_delivery").format(
+            sql.Identifier(os.environ["TEST_GATE_SCHEMA"])))
+    except InsufficientPrivilege:
+        pass
+    else:
+        raise AssertionError("unbound login could read delivery ledger")
     print(db.info.backend_pid, flush=True)
     sys.stdin.readline()
 """
@@ -89,13 +99,13 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
     ca = os.environ.get("GASHA_TEST_POSTGRES_TLS_CA")
     assert ca, "disposable PostgreSQL TLS must be configured"
     params = conninfo_to_dict(intents.alerts.DSN)
-    from uuid import uuid4
-
     login = "gasha_physical_" + uuid4().hex[:12]
     password = uuid4().hex
     event = intents.alerts.event()
     intents.score(outbox, event)
-    tables = ("shadow_alert_intents", "shadow_alert_delivery")
+    tables = ("fraud_decision_audit", "shadow_evaluations",
+              "evaluation_alert_policy_provenance", "shadow_alert_intents",
+              "shadow_alert_delivery")
     with intents.alerts.connect(outbox) as admin:
         before = [admin.execute(sql.SQL("SELECT * FROM {}").format(
             sql.Identifier(table),
@@ -114,7 +124,7 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
             with _process(args) as gate:
                 port = int(_line(gate))
                 env = dict(os.environ, TEST_GATE_PORT=str(port), TEST_GATE_LOGIN=login,
-                           TEST_GATE_PASSWORD=password)
+                           TEST_GATE_PASSWORD=password, TEST_GATE_SCHEMA=outbox)
                 with _process([sys.executable, "-u", "-c", _RAW], env) as raw, _process(
                     [sys.executable, "-u", "-c", _TLS], env,
                 ) as tls:
@@ -129,6 +139,9 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
                         assert check.execute(
                             "SELECT count(*) AS n FROM shadow_alert_delivery"
                         ).fetchone()["n"] == 2
+                        for table in ("evaluation_alerts", "analyst_case_events",
+                                      "security_audit_events"):
+                            assert intents.count(check, table) == 0
                         for table, rows in zip(tables, before, strict=True):
                             assert check.execute(sql.SQL(
                                 "SELECT * FROM {} WHERE tenant_id = 'tenant-a'"
