@@ -228,28 +228,56 @@ CREATE FUNCTION shadow_terminate_overdue_materializer(
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
 AS $watchdog$
+DECLARE
+    candidate record;
 BEGIN
     IF p_binding_id IS NULL OR p_max_age_seconds IS NULL
        OR p_max_age_seconds NOT BETWEEN 1 AND 30 THEN
         RAISE EXCEPTION 'invalid materializer deadline' USING ERRCODE = '22023';
     END IF;
     PERFORM pg_stat_clear_snapshot();
-    RETURN QUERY
-    SELECT s.pid, pg_terminate_backend(s.pid, 1000)
-    FROM pg_stat_activity s
-    JOIN shadow_outbox_role_bindings b ON b.role_oid = s.usesysid
-    LEFT JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
-    JOIN pg_roles r ON r.oid = b.role_oid
-    WHERE b.binding_id = p_binding_id AND b.lane = 'materializer'
-      AND s.datname = current_database() AND s.backend_type = 'client backend'
-      AND s.pid <> pg_backend_pid()
-      AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
-          OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
-      AND (
-          NOT r.rolcanlogin
-          OR a.expires_at <= clock_timestamp()
-          OR s.xact_start <= clock_timestamp() - make_interval(secs => p_max_age_seconds)
-      );
+    FOR candidate IN
+        SELECT s.pid, s.backend_start, s.usesysid
+        FROM pg_stat_activity s
+        JOIN shadow_outbox_role_bindings b ON b.role_oid = s.usesysid
+        LEFT JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
+        JOIN pg_roles r ON r.oid = b.role_oid
+        WHERE b.binding_id = p_binding_id AND b.lane = 'materializer'
+          AND s.datname = current_database() AND s.backend_type = 'client backend'
+          AND s.pid <> pg_backend_pid() AND s.backend_start IS NOT NULL
+          AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+              OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+          AND (
+              NOT r.rolcanlogin
+              OR a.expires_at <= clock_timestamp()
+              OR s.xact_start <= clock_timestamp() - make_interval(secs => p_max_age_seconds)
+          )
+    LOOP
+        -- Re-read the live backend identity and deadline immediately before
+        -- signalling. The OS signal is still not atomic with this check.
+        PERFORM pg_stat_clear_snapshot();
+        IF EXISTS (
+            SELECT 1 FROM pg_stat_activity s
+            JOIN shadow_outbox_role_bindings b ON b.role_oid = s.usesysid
+            LEFT JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
+            JOIN pg_roles r ON r.oid = b.role_oid
+            WHERE s.pid = candidate.pid AND s.backend_start = candidate.backend_start
+              AND s.usesysid = candidate.usesysid AND s.datname = current_database()
+              AND s.backend_type = 'client backend'
+              AND b.binding_id = p_binding_id AND b.lane = 'materializer'
+              AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+                  OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+              AND (
+                  NOT r.rolcanlogin
+                  OR a.expires_at <= clock_timestamp()
+                  OR s.xact_start <= clock_timestamp() - make_interval(secs => p_max_age_seconds)
+              )
+        ) THEN
+            terminated_pid := candidate.pid;
+            terminated := pg_terminate_backend(candidate.pid, 1000);
+            RETURN NEXT;
+        END IF;
+    END LOOP;
 END;
 $watchdog$;
 DO $watchdog$
