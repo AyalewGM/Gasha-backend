@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+from hashlib import sha256
+from tempfile import TemporaryDirectory
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +40,7 @@ class MaterializerEndpoint:
     database: str
     login: str
     ca_file: str
+    ca_sha256: str
     password: str = field(repr=False)
 
     def __post_init__(self) -> None:
@@ -49,11 +53,39 @@ class MaterializerEndpoint:
             or type(self.login) is not str
             or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", self.login) is None
             or type(self.ca_file) is not str or not Path(self.ca_file).is_absolute()
-            or not Path(self.ca_file).is_file()
+            or type(self.ca_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", self.ca_sha256) is None
             or type(self.password) is not str or not self.password
             or "\x00" in self.password
         ):
             raise ValueError("invalid protected materializer endpoint")
+
+
+        self.read_pinned_ca()
+
+    def read_pinned_ca(self) -> bytes:
+        """Read a bounded regular file from an owner-controlled trust anchor.
+
+        Pin the digest in protected configuration. Use the verified bytes, not
+        the original pathname, when opening TLS to avoid a replacement race.
+        """
+        try:
+            fd = os.open(self.ca_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as ca:
+                metadata = os.fstat(ca.fileno())
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid not in {0, os.geteuid()}
+                    or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                    or not 0 < metadata.st_size <= 1024 * 1024
+                ):
+                    raise ValueError("unsafe materializer trust anchor ownership or mode")
+                content = ca.read(1024 * 1024 + 1)
+        except OSError:
+            raise ValueError("unavailable protected materializer trust anchor") from None
+        if len(content) > 1024 * 1024 or sha256(content).hexdigest() != self.ca_sha256:
+            raise ValueError("materializer trust anchor digest mismatch")
+        return content
 
 
 def _reject_libpq_environment() -> None:
@@ -94,28 +126,42 @@ def build_shadow_delivery_runtime(
     if type(schema) is not str or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema) is None:
         raise ValueError("invalid materializer schema")
     _reject_libpq_environment()
+    endpoint.read_pinned_ca()
 
     def connect() -> DedicatedConnection:
         import psycopg
         from psycopg.rows import dict_row
 
         _reject_libpq_environment()
-        return cast(
-            DedicatedConnection,
-            psycopg.connect(
-                host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
-                user=endpoint.login, password=endpoint.password,
-                sslmode="verify-full", sslrootcert=endpoint.ca_file,
-                gssencmode="disable", target_session_attrs="read-write",
-                autocommit=False, row_factory=dict_row, connect_timeout=5,
-                options=(
-                    f"-csearch_path={schema} -cstatement_timeout=15000 "
-                    "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
+        if psycopg.pq.version() < 160000:
+            raise ValueError("materializer requires libpq 16 or later")
+        # The verified snapshot is private to this connection attempt. Never
+        # mutate global HOME or accept ambient client certificates, even if the
+        # server requests one. Authentication must complete SCRAM over TLS.
+        content = endpoint.read_pinned_ca()
+        with TemporaryDirectory(prefix="gasha-materializer-ca-", dir="/tmp") as directory:
+            snapshot = Path(directory) / "root.crt"
+            snapshot.write_bytes(content)
+            snapshot.chmod(0o600)
+            return cast(
+                DedicatedConnection,
+                psycopg.connect(
+                    host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
+                    user=endpoint.login, password=endpoint.password,
+                    sslmode="verify-full", sslrootcert=str(snapshot),
+                    sslcertmode="disable", require_auth="scram-sha-256",
+                    channel_binding="require", gssencmode="disable",
+                    target_session_attrs="read-write",
+                    autocommit=False, row_factory=dict_row, connect_timeout=5,
+                    options=(
+                        f"-csearch_path={schema} -cstatement_timeout=15000 "
+                        "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
+                    ),
                 ),
-            ),
-        )
+            )
 
     return DedicatedMaterializerCheckout(
         connect, configuration, credential, login=login, schema=schema,
         binding_id=binding_id, capacity=capacity,
     )
+
