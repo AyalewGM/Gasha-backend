@@ -2881,18 +2881,23 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
         def credential():
             calls.count = getattr(calls, "count", 0) + 1
             is_reap = current_thread().name == "shadow-reap"
-            if is_reap == fatal_reap and calls.count == 2:
+            # Inject after the registration commit, not while holding the
+            # database-wide admission row lock. The healthy peer can then
+            # independently acquire its own slot.
+            if is_reap == fatal_reap and calls.count == 3:
                 peer_completed.wait(timeout=8)
                 raise SystemExit("synthetic-sensitive-fatal-payload")
             return principal
 
         def observe_poll(checkout, **kwargs):
+            calls.count = 0
             result = original_poll(checkout, **kwargs)
             if fatal_reap:
                 peer_completed.set()
             return result
 
         def observe_reap(checkout):
+            calls.count = 0
             result = original_reap(checkout)
             if not fatal_reap:
                 peer_completed.set()
