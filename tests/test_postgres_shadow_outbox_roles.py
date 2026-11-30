@@ -1495,9 +1495,15 @@ def _grant_session_registration(schema_name, role):
 
 def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbox):
     from hashlib import sha256
+    from time import monotonic, sleep
 
     from psycopg import sql
-    from psycopg.errors import CheckViolation, InsufficientPrivilege, ObjectNotInPrerequisiteState
+    from psycopg.errors import (
+        CheckViolation,
+        InsufficientPrivilege,
+        ObjectNotInPrerequisiteState,
+        TooManyConnections,
+    )
 
     from gasha.cases.shadow_alert_worker import AlertClaim
     from gasha.domain.models import DecisionAction
@@ -1773,8 +1779,64 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
         dedicated = checkout(fresh, credential=check_busy)
         with pytest.raises(ValueError, match="outside dedicated materializer tenant"):
             dedicated.materialize(AlertClaim("tenant-b", next_claim.event_id, next_claim.token))
+        def live_registrations():
+            with intents.alerts.connect(schema_name) as admin:
+                return admin.execute(
+                    """SELECT m.binding_id, m.session_pid, m.backend_started_at, m.role_oid
+                       FROM shadow_materializer_sessions m
+                       JOIN pg_stat_activity s ON s.pid = m.session_pid
+                         AND s.backend_start = m.backend_started_at
+                         AND s.usesysid = m.role_oid
+                       WHERE s.datname = current_database()
+                         AND s.backend_type = 'client backend'
+                       ORDER BY m.session_pid"""
+                ).fetchall()
+
+        def delivery_evidence():
+            with intents.alerts.connect(schema_name) as admin:
+                return {
+                    t: admin.execute(sql.SQL(
+                        "SELECT to_jsonb(t) AS row FROM {} t ORDER BY to_jsonb(t)"
+                    ).format(sql.Identifier(t))).fetchall()
+                    for t in (*canonical, *effects, "shadow_alert_delivery")
+                }
+
+        live = live_registrations()
+        assert len(live) == 2
+        assert {(row["binding_id"], row["session_pid"]) for row in live} == {
+            (binding_a, db.info.backend_pid), (binding_b, foreign.info.backend_pid),
+        }
+        before_capacity_denial = delivery_evidence()
+        with pytest.raises(TooManyConnections, match="admission capacity exhausted"):
+            dedicated.materialize(next_claim)
+        assert opened[-1].closed
+        assert live_registrations() == live
+        assert delivery_evidence() == before_capacity_denial
+
+        # Both raw sessions were intentionally retained by this test. Retire
+        # the local one, not the foreign tenant, before requesting a new slot.
+        surviving = [row for row in live if row["binding_id"] == binding_b]
+
+        def await_retirement():
+            deadline = monotonic() + 5
+            while live_registrations() != surviving:
+                assert monotonic() < deadline, "materializer backend did not retire"
+                sleep(0.05)
+
+        db.close()
+        await_retirement()
         assert dedicated.materialize(next_claim) == case_id
         assert opened[-1].closed
+        await_retirement()
+        after_reuse = delivery_evidence()
+        assert all(after_reuse[t] == before_capacity_denial[t] for t in canonical)
+        assert [
+            row for row in after_reuse["shadow_alert_delivery"]
+            if row["row"]["tenant_id"] == "tenant-b"
+        ] == [
+            row for row in before_capacity_denial["shadow_alert_delivery"]
+            if row["row"]["tenant_id"] == "tenant-b"
+        ]
         with pytest.raises(ObjectNotInPrerequisiteState):
             dedicated.materialize(next_claim)
         assert opened[-1].closed
@@ -2287,9 +2349,11 @@ def test_database_wide_materializer_admission_capacity(claim_outbox):
                 foreign.execute(register, (a,))
             with peer.transaction(force_rollback=True):
                 peer.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                with pytest.raises(InsufficientPrivilege, match="visibility or isolation denied"):
-                    with peer.transaction():
-                        peer.execute(register, (a,))
+                with (
+                    pytest.raises(InsufficientPrivilege, match="visibility or isolation denied"),
+                    peer.transaction(),
+                ):
+                    peer.execute(register, (a,))
             assert evidence() == before
 
             # A live backend retains capacity, even while idle. Release only
