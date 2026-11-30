@@ -2219,6 +2219,103 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(operator_role)))
 
 
+def test_database_wide_materializer_admission_capacity(claim_outbox):
+    """Independent restricted sessions share one committed owner budget."""
+    from hashlib import sha256
+    from time import monotonic, sleep
+
+    from psycopg.errors import InsufficientPrivilege, LockNotAvailable, TooManyConnections
+
+    schema_name, connect, roles = claim_outbox
+    principal = intents.alerts.principal()
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    register = "SELECT shadow_register_materializer_session(%s) AS epoch"
+    with intents.alerts.connect(schema_name) as admin:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        admin.execute("UPDATE shadow_materializer_capacity SET max_sessions = 1")
+        for key in ("work_a", "work_b"):
+            admin.execute(
+                """INSERT INTO shadow_materializer_authority
+                   (binding_id, actor_ref, credential_digest, expires_at)
+                   SELECT binding_id, %s, %s, %s FROM shadow_outbox_role_bindings
+                   WHERE role_oid = %s::regrole::oid""",
+                (principal.audit_actor, digest, principal.expires_at, roles[key][0]),
+            )
+    a = _grant_session_registration(schema_name, roles["work_a"][0])
+    b = _grant_session_registration(schema_name, roles["work_b"][0])
+
+    def evidence():
+        with intents.alerts.connect(schema_name) as admin:
+            return (
+                admin.execute(
+                    "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id, event_id"
+                ).fetchall(),
+                admin.execute(
+                    "SELECT * FROM shadow_evaluations ORDER BY tenant_id, event_id"
+                ).fetchall(),
+                tuple(intents.count(admin, table) for table in (
+                    "evaluation_alerts", "analyst_case_events", "security_audit_events",
+                    "shadow_delivery_receipts",
+                )),
+            )
+
+    before = evidence()
+    first = connect("work_a")
+    try:
+        with connect("work_a") as peer, connect("work_b") as foreign:
+            with pytest.raises(InsufficientPrivilege):
+                peer.execute("SELECT * FROM shadow_materializer_capacity")
+            with pytest.raises(InsufficientPrivilege):
+                peer.execute("UPDATE shadow_materializer_capacity SET max_sessions = 32")
+            with first.transaction(force_rollback=True):
+                assert first.execute(register, (a,)).fetchone()["epoch"] == a
+                # Two physical connections overlap while the first admission
+                # transaction is unresolved. No process semaphore is involved.
+                with pytest.raises(LockNotAvailable):
+                    peer.execute(register, (a,))
+                with pytest.raises(LockNotAvailable):
+                    foreign.execute(register, (b,))
+            # A rolled-back reservation never consumes capacity.
+            assert first.execute(register, (a,)).fetchone()["epoch"] == a
+            assert first.execute(register, (a,)).fetchone()["epoch"] == a
+            with pytest.raises(TooManyConnections, match="admission capacity exhausted"):
+                peer.execute(register, (a,))
+            with pytest.raises(TooManyConnections, match="admission capacity exhausted"):
+                foreign.execute(register, (b,))
+            with pytest.raises(InsufficientPrivilege):
+                foreign.execute(register, (a,))
+            with peer.transaction(force_rollback=True):
+                peer.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                with pytest.raises(InsufficientPrivilege, match="visibility or isolation denied"):
+                    with peer.transaction():
+                        peer.execute(register, (a,))
+            assert evidence() == before
+
+            # A live backend retains capacity, even while idle. Release only
+            # after the database sees that exact backend retire.
+            pid = first.info.backend_pid
+            first.close()
+            deadline = monotonic() + 5
+            while True:
+                with intents.alerts.connect(schema_name) as admin:
+                    live = admin.execute(
+                        "SELECT 1 FROM pg_stat_activity WHERE pid = %s", (pid,),
+                    ).fetchone()
+                if live is None:
+                    break
+                assert monotonic() < deadline
+                sleep(0.05)
+            assert foreign.execute(register, (b,)).fetchone()["epoch"] == b
+            with pytest.raises(TooManyConnections, match="admission capacity exhausted"):
+                peer.execute(register, (a,))
+            assert evidence() == before
+            with intents.alerts.connect(schema_name) as admin:
+                assert intents.count(admin, "shadow_materializer_sessions") == 2
+    finally:
+        first.close()
+
+
 def test_default_off_direct_delivery_runtime_recovers_committed_claim(
     claim_outbox, monkeypatch, tmp_path,
 ):
