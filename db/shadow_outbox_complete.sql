@@ -238,7 +238,7 @@ BEGIN
     SELECT s.pid, pg_terminate_backend(s.pid, 1000)
     FROM pg_stat_activity s
     JOIN shadow_outbox_role_bindings b ON b.role_oid = s.usesysid
-    JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
+    LEFT JOIN shadow_materializer_authority a ON a.binding_id = b.binding_id
     JOIN pg_roles r ON r.oid = b.role_oid
     WHERE b.binding_id = p_binding_id AND b.lane = 'materializer'
       AND s.datname = current_database() AND s.backend_type = 'client backend'
