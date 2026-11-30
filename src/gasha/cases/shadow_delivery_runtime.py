@@ -10,11 +10,11 @@ from __future__ import annotations
 import os
 import re
 import stat
-from hashlib import sha256
-from tempfile import TemporaryDirectory
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from uuid import UUID
 
@@ -59,7 +59,6 @@ class MaterializerEndpoint:
             or "\x00" in self.password
         ):
             raise ValueError("invalid protected materializer endpoint")
-
 
         self.read_pinned_ca()
 
