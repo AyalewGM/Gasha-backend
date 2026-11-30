@@ -2219,7 +2219,7 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(operator_role)))
 
 
-def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outbox):
+def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outbox, monkeypatch):
     import os
     from dataclasses import replace
     from hashlib import sha256
@@ -2309,6 +2309,16 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
             configuration, revoked_after_claim, endpoint=replace(endpoint, login="wrong_role"),
             login=role, schema=schema_name, binding_id=binding, enabled=True,
         )
+    with monkeypatch.context() as env:
+        env.setenv("PGHOSTADDR", "127.0.0.1")
+        with pytest.raises(ValueError, match="ambient PostgreSQL"):
+            build(revoked_after_claim, enabled=True)
+    clean = build(lambda: principal, enabled=True)
+    assert clean is not None
+    with monkeypatch.context() as env:
+        env.setenv("PGSERVICE", "untrusted")
+        with pytest.raises(ValueError, match="ambient PostgreSQL"):
+            clean.poll_once()
     # The CI certificate has only DNS:localhost, not an IP SAN. Connecting
     # to the same server by IP must fail before any ledger mutation.
     wrong_name = build_shadow_delivery_runtime(
