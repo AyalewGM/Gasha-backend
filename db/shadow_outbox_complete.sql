@@ -77,6 +77,28 @@ BEGIN
         RAISE EXCEPTION 'delivery actor or credential binding denied' USING ERRCODE = '42501';
     END IF;
 
+    -- A restricted delivery must originate on a server-identified session
+    -- registered and committed before this effect transaction. A registration
+    -- made inside this same transaction is not a completed checkout.
+    PERFORM pg_stat_clear_snapshot();
+    IF NOT EXISTS (
+        SELECT 1 FROM shadow_materializer_sessions m
+        JOIN pg_stat_activity s ON s.pid = m.session_pid
+            AND s.backend_start = m.backend_started_at AND s.usesysid = m.role_oid
+        JOIN pg_roles r ON r.oid = m.role_oid
+        WHERE s.pid = pg_backend_pid() AND s.datname = current_database()
+          AND s.backend_type = 'client backend'
+          AND m.binding_id = bound_id AND m.role_oid = session_user::regrole::oid
+          AND m.registered_xid <> pg_current_xact_id()
+          AND r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+              OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+          AND NOT EXISTS (SELECT 1 FROM pg_auth_members n WHERE n.member = m.role_oid)
+    ) THEN
+        RAISE EXCEPTION 'delivery requires previously registered session epoch'
+            USING ERRCODE = '42501';
+    END IF;
+
     -- Re-derive both the claim and case selection in this transaction.
     -- No caller-supplied case, risk score, policy result, or success assertion.
     selected := shadow_lock_claimed_case(
@@ -360,6 +382,7 @@ CREATE TABLE shadow_materializer_sessions (
     role_oid oid NOT NULL,
     binding_id uuid NOT NULL,
     registered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    registered_xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
     PRIMARY KEY (session_pid, backend_started_at)
 );
 ALTER TABLE shadow_materializer_sessions ENABLE ROW LEVEL SECURITY;
@@ -431,7 +454,7 @@ REVOKE ALL ON FUNCTION shadow_register_materializer_session(uuid) FROM PUBLIC;
 -- EXECUTE on the underlying invoker primitive. A separately controlled
 -- definer must hold the required catalog visibility and signal permission.
 -- Unregistered sessions still need draining (including in-flight auth);
--- checkout records are evidence, not yet an enforced runtime prerequisite.
+-- checkout records are mandatory for restricted delivery; pool wiring is separate.
 CREATE TABLE shadow_watchdog_operator_scope (
     operator_oid oid NOT NULL,
     binding_id uuid NOT NULL,
