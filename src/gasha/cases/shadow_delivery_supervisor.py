@@ -1,0 +1,126 @@
+"""Default-off supervisor for the dedicated shadow delivery process.
+
+One supervised runtime per process, one poll lane and one reap lane, each
+with at most one in-flight operation. The owned adapter has two connection
+slots; no other adapter may be installed in this dedicated process. This
+does not enforce a deployment-wide budget across multiple OS processes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from threading import Event, Lock, Thread
+from uuid import UUID
+
+from gasha.cases.shadow_delivery_runtime import (
+    MaterializerEndpoint,
+    build_shadow_delivery_runtime,
+)
+from gasha.cases.shadow_materializer_checkout import DedicatedMaterializerCheckout
+from gasha.postgres_evaluations import AlertIntentPolicy
+from gasha.security.access import TrustedPrincipal
+
+_PROCESS_SUPERVISOR = Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class LaneProgress:
+    successes: int = 0
+    failures: int = 0
+    consecutive_failures: int = 0
+    effects: int = 0
+
+
+class ShadowDeliverySupervisor:
+    """Independent supervised loops with bounded, redacted status counters.
+
+    The trusted verifier must be thread-safe and bounded. Shutdown waits for
+    in-flight calls to return; it does not cancel a database commit or assert
+    a hard revocation deadline. No exception payload or credential is retained.
+    """
+
+    def __init__(self, checkout: DedicatedMaterializerCheckout) -> None:
+        self._checkout = checkout
+        self._status_lock = Lock()
+        self._poll = LaneProgress()
+        self._reap = LaneProgress()
+
+    def progress(self) -> tuple[LaneProgress, LaneProgress]:
+        with self._status_lock:
+            return self._poll, self._reap
+
+    def _record(self, *, reap: bool, failed: bool, effect: bool) -> int:
+        with self._status_lock:
+            old = self._reap if reap else self._poll
+            streak = old.consecutive_failures + 1 if failed else 0
+            new = LaneProgress(
+                successes=old.successes + int(not failed),
+                failures=old.failures + int(failed),
+                consecutive_failures=streak,
+                effects=old.effects + int(effect),
+            )
+            if reap:
+                self._reap = new
+            else:
+                self._poll = new
+            return streak
+
+    def _loop(self, stop: Event, *, reap: bool) -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    effect = (
+                        self._checkout.reap_once() if reap
+                        else self._checkout.poll_once() is not None
+                    )
+                except Exception:
+                    streak = self._record(reap=reap, failed=True, effect=False)
+                    # Fixed ceiling and interruptible wait, even under persistent failure.
+                    delay = min(5.0, 0.1 * 2 ** min(streak - 1, 6))
+                else:
+                    self._record(reap=reap, failed=False, effect=effect)
+                    delay = 0.1 if effect else 0.25
+                stop.wait(delay)
+        finally:
+            # An unexpected lane exit requests shutdown of the peer.
+            stop.set()
+
+    def run(self, stop: Event) -> None:
+        """Run both lanes until stopped, then join without abandoning sessions."""
+        if not _PROCESS_SUPERVISOR.acquire(blocking=False):
+            raise RuntimeError("shadow delivery supervisor already active")
+        reap = Thread(
+            target=self._loop, kwargs={"stop": stop, "reap": True},
+            name="shadow-reap", daemon=False,
+        )
+        started = False
+        try:
+            reap.start()
+            started = True
+            self._loop(stop, reap=False)
+        finally:
+            stop.set()
+            try:
+                if started:
+                    reap.join()
+            finally:
+                _PROCESS_SUPERVISOR.release()
+
+
+def build_shadow_delivery_supervisor(
+    configuration: AlertIntentPolicy,
+    credential: Callable[[], TrustedPrincipal],
+    *,
+    endpoint: MaterializerEndpoint | None = None,
+    login: str,
+    schema: str,
+    binding_id: UUID,
+    enabled: bool = False,
+) -> ShadowDeliverySupervisor | None:
+    """Create the exclusive two-slot runtime, never enable from ambient settings."""
+    checkout = build_shadow_delivery_runtime(
+        configuration, credential, endpoint=endpoint, login=login, schema=schema,
+        binding_id=binding_id, enabled=enabled, capacity=2,
+    )
+    return None if checkout is None else ShadowDeliverySupervisor(checkout)
