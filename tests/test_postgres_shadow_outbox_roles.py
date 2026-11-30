@@ -85,6 +85,11 @@ def restricted_outbox(outbox):
             admin.commit()
         yield outbox, connect, roles
     finally:
+        # Optional materializer lifecycle guard requires committed login
+        # fencing before binding retirement. All test sessions are closed.
+        with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
+            for role in created:
+                admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
         with intents.alerts.connect(outbox) as admin:
             admin.execute("DELETE FROM shadow_outbox_role_bindings")
         with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
@@ -1909,13 +1914,43 @@ def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_o
                 (later.event_id,),
             ).fetchone()["state"] == "pending"
 
-            # Retiring the binding invalidates its old epoch. This does not
-            # itself disable new logins: the owner must also fence the login.
+            # Retirement must not erase a live epoch from watchdog selection.
+            from psycopg.errors import ObjectNotInPrerequisiteState
+
+            with pytest.raises(ObjectNotInPrerequisiteState, match="fence materializer"):
+                operator.execute(
+                    "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
+                )
+            with connect("work_a") as stale, connect("peer_a") as survivor:
+                stale_pid = stale.info.backend_pid
+                operator.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+                with pytest.raises(OperationalError):
+                    connect("work_a")
+                with pytest.raises(ObjectNotInPrerequisiteState, match="drain materializer"):
+                    operator.execute(
+                        "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
+                    )
+                assert operator.execute(watchdog, (binding, 30)).fetchall() == [
+                    {"terminated_pid": stale_pid, "terminated": True},
+                ]
+                with pytest.raises(OperationalError):
+                    stale.execute("SELECT 1")
+                assert survivor.execute("SELECT 1 AS n").fetchone()["n"] == 1
             operator.execute(
                 "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
             )
             assert operator.execute(watchdog, (binding, 1)).fetchall() == []
-            operator.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+            # Even a privileged attempt to recycle the old login under a
+            # new binding ID or tenant is rejected by the lifecycle guard.
+            operator.execute(sql.SQL("ALTER ROLE {} LOGIN").format(sql.Identifier(role)))
+            try:
+                with pytest.raises(ObjectNotInPrerequisiteState, match="fresh login identity"):
+                    operator.execute(
+                        """INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)
+                           VALUES (%s::regrole::oid, 'tenant-b', 'materializer')""", (role,),
+                    )
+            finally:
+                operator.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
         with pytest.raises(OperationalError):
             connect("work_a")
     finally:
