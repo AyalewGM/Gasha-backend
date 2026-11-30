@@ -166,7 +166,7 @@ def build_shadow_delivery_runtime(
             if connection is not None:
                 try:
                     connection.close()
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - preserve primary failure on any close exit
                     # Preserve the original error without attaching potentially
                     # sensitive driver diagnostics from the secondary failure.
                     failure.add_note("materializer connection close failed")
