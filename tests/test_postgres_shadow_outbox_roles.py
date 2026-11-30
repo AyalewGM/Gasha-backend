@@ -2407,6 +2407,34 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
         assert len(acquired) == 1 and acquired[0].closed
         assert len(snapshot_paths) == 1 and not snapshot_paths[0].exists()
 
+    # Inject a secondary close error after closing the real connection. The
+    # primary failure must survive unchanged, with only a redacted note.
+    snapshot_failure = OSError("second injected CA snapshot cleanup failure")
+    secondary_failure = RuntimeError("sensitive-secondary-driver-diagnostic")
+
+    class CloseThenFail:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def close(self):
+            self.connection.close()
+            raise secondary_failure
+
+    def record_failing_close(*args, **kwargs):
+        return CloseThenFail(record_connection(*args, **kwargs))
+
+    with monkeypatch.context() as injected:
+        injected.setattr(shadow_delivery_runtime, "TemporaryDirectory", fail_snapshot_exit)
+        injected.setattr(psycopg, "connect", record_failing_close)
+        with pytest.raises(OSError, match="second injected CA snapshot cleanup failure") as caught:
+            clean.poll_once()
+        assert caught.value is snapshot_failure
+        assert caught.value.__notes__ == ["materializer connection close failed"]
+        assert caught.value.__context__ is None
+        assert caught.value.__cause__ is None
+        assert len(acquired) == 2 and all(connection.closed for connection in acquired)
+        assert len(snapshot_paths) == 2 and not snapshot_paths[1].exists()
+
     # Server-side session disappearance can lag client close. Bound the wait
     # and refresh the activity snapshot rather than relying on garbage collection.
     deadline = monotonic() + 5
