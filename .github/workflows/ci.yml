@@ -156,6 +156,10 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
             -subj /CN=localhost -addext subjectAltName=DNS:localhost \
             -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=ambient-test-client \
+            -keyout "$tls_dir/client.key" -out "$tls_dir/client.csr"
+          openssl x509 -req -in "$tls_dir/client.csr" -CA "$tls_dir/server.crt" \
+            -CAkey "$tls_dir/server.key" -CAcreateserial -days 1 -out "$tls_dir/client.crt"
           docker cp "$tls_dir/server.key" "$POSTGRES_CONTAINER:/tmp/gasha-server.key"
           docker cp "$tls_dir/server.crt" "$POSTGRES_CONTAINER:/tmp/gasha-server.crt"
           docker exec -u root "$POSTGRES_CONTAINER" sh -c '
@@ -166,9 +170,19 @@ jobs:
           docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
             -c 'ALTER SYSTEM SET ssl = on'
           docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c "ALTER SYSTEM SET ssl_ca_file = 'server.crt'"
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'CREATE ROLE gasha_tls_unapproved LOGIN'
+          docker exec -u postgres "$POSTGRES_CONTAINER" sh -c '
+            printf "hostssl gasha_test gasha_tls_unapproved all trust\\n" > "$PGDATA/pg_hba.new"
+            cat "$PGDATA/pg_hba.conf" >> "$PGDATA/pg_hba.new"
+            mv "$PGDATA/pg_hba.new" "$PGDATA/pg_hba.conf"'
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
             -c 'SELECT pg_reload_conf()'
           export GASHA_TEST_POSTGRES_TLS_CA="$tls_dir/server.crt"
           echo "GASHA_TEST_POSTGRES_TLS_CA=$GASHA_TEST_POSTGRES_TLS_CA" >> "$GITHUB_ENV"
+          echo "GASHA_TEST_POSTGRES_TLS_CLIENT_CERT=$tls_dir/client.crt" >> "$GITHUB_ENV"
+          echo "GASHA_TEST_POSTGRES_TLS_CLIENT_KEY=$tls_dir/client.key" >> "$GITHUB_ENV"
           python - <<'PY'
           import os
           import time
