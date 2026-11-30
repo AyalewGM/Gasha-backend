@@ -2505,7 +2505,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
                     assert intents.score(
                         schema_name, another,
                     ).effective_action is DecisionAction.NO_ACTION_SHADOW
-                    wait_for(lambda: service.progress()[0].effects == 1, timeout=5)
+                    wait_for(lambda service=service: service.progress()[0].effects == 1, timeout=5)
                     assert waiting_in_database()
                     with intents.alerts.connect(schema_name) as admin:
                         assert admin.execute(
@@ -2517,7 +2517,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
                             "ORDER BY row_to_json(e)::text"
                         ).fetchall()
                     blocker.execute("SELECT pg_advisory_unlock(714739)")
-                    wait_for(lambda: service.progress()[1].failures >= 2)
+                    wait_for(lambda service=service: service.progress()[1].failures >= 2)
                     poll, reap = service.progress()
                     assert poll.effects == 1 and reap.effects == 0
                     assert reap.consecutive_failures >= 2
@@ -2541,7 +2541,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
                             "ALTER TABLE security_audit_events "
                             "DROP CONSTRAINT runtime_terminal_outage"
                         )
-                    wait_for(lambda: service.progress()[1].effects == 1)
+                    wait_for(lambda service=service: service.progress()[1].effects == 1)
                 finally:
                     stop.set()
                     # The lock might already have been released; closing the
