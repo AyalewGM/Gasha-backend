@@ -193,6 +193,11 @@ class DedicatedMaterializerCheckout:
                         self._require_idle(connection)
                         recovery_principal = pinned_credential()
                         with connection.cursor() as cursor:
+                            cursor.execute("SET LOCAL statement_timeout = '15000ms'", ())
+                            cursor.execute("SET LOCAL lock_timeout = '5000ms'", ())
+                            cursor.execute(
+                                "SET LOCAL idle_in_transaction_session_timeout = '20000ms'", (),
+                            )
                             if not self._recover(cursor, claim, recovery_principal):
                                 raise ValueError("live failure recovery did not transition")
                         pinned_credential()
