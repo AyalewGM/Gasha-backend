@@ -2048,7 +2048,7 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
                 operator.execute(sql.SQL("SET search_path TO {}").format(
                     sql.Identifier(schema_name),
                 ))
-                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                with pytest.raises(InsufficientPrivilege, match="operator scope or installed deadline denied"):
                     operator.execute(scoped, (binding, 1))
                 with pytest.raises(InsufficientPrivilege):
                     operator.execute("SELECT pg_terminate_backend(%s)", (pid,))
@@ -2062,13 +2062,21 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
                         operator.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
                 with intents.alerts.connect(schema_name) as admin:
                     admin.execute(
-                        """INSERT INTO shadow_watchdog_operator_scope (operator_oid, binding_id)
-                           VALUES (%s::regrole::oid, %s)""", (operator_role, binding),
+                        """INSERT INTO shadow_watchdog_operator_scope
+                           (operator_oid, binding_id, max_age_seconds)
+                           VALUES (%s::regrole::oid, %s, 30)""", (operator_role, binding),
                     )
-                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                with pytest.raises(InsufficientPrivilege, match="operator scope or installed deadline denied"):
                     operator.execute(scoped, (foreign_binding, 1))
                 with pytest.raises(InsufficientPrivilege):
                     operator.execute(register, (binding,))
+                # Even a correctly scoped operator cannot choose a different
+                # or missing deadline. The installed policy is owner-controlled.
+                for requested in (1, 29, 31, None):
+                    with pytest.raises(
+                        InsufficientPrivilege, match="operator scope or installed deadline denied",
+                    ):
+                        operator.execute(scoped, (binding, requested))
                 # A current scope cannot terminate a healthy idle session.
                 assert operator.execute(scoped, (binding, 30)).fetchall() == []
                 assert worker.execute("SELECT 1 AS n").fetchone()["n"] == 1
@@ -2089,7 +2097,7 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
                     admin.execute(
                         "DELETE FROM shadow_watchdog_operator_scope WHERE binding_id = %s", (binding,),
                     )
-                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                with pytest.raises(InsufficientPrivilege, match="operator scope or installed deadline denied"):
                     operator.execute(scoped, (binding, 30))
     finally:
         with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
