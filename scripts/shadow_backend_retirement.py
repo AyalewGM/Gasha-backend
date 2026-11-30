@@ -87,7 +87,7 @@ def observed_backend_absent(db, observation: BackendObservation) -> bool:
     retirement. The caller must not use this result to release a slot.
     """
     if not isinstance(observation, BackendObservation):
-        raise ValueError("invalid backend observation")
+        raise TypeError("invalid backend observation")
     if _authority(db) != (observation.system_id, observation.postmaster_started):
         raise ValueError("retirement observer server incarnation changed")
     return db.execute(
