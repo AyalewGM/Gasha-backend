@@ -1547,9 +1547,8 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
             db.execute(complete, args)
         with db.transaction(force_rollback=True):
             assert db.execute(register, (binding_a,)).fetchone()["epoch"] == binding_a
-            with pytest.raises(InsufficientPrivilege, match="previously registered session"):
-                with db.transaction():
-                    db.execute(complete, args)
+            with pytest.raises(InsufficientPrivilege, match="previously registered session"), db.transaction():
+                db.execute(complete, args)
         with pytest.raises(InsufficientPrivilege, match="previously registered session"):
             db.execute(complete, args)
         assert db.execute(register, (binding_a,)).fetchone()["epoch"] == binding_a
