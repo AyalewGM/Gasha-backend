@@ -177,7 +177,10 @@ def run(
                         upstream.bind((source_ip, 0))
                         port = upstream.getsockname()[1]
                         if port in ports:
-                            raise ValueError("physical admission source port repeated")
+                            # Reject just this attempt before connect; retain
+                            # the prior reservation and keep the listener alive.
+                            client.close()
+                            continue
                         record = f"{port}\n".encode("ascii")
                         # Persist the exact route before any upstream connect.
                         if journal.write(record) != len(record):
