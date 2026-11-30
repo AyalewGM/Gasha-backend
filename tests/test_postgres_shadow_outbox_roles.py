@@ -2219,10 +2219,14 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(operator_role)))
 
 
-def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outbox, monkeypatch):
+def test_default_off_direct_delivery_runtime_recovers_committed_claim(
+    claim_outbox, monkeypatch, tmp_path,
+):
     import os
+    import shutil
     from dataclasses import replace
     from hashlib import sha256
+    from pathlib import Path
 
     from psycopg import OperationalError, sql
     from psycopg.errors import CheckViolation, InsufficientPrivilege
@@ -2267,6 +2271,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
         endpoint = MaterializerEndpoint(
             host=probe.info.host, port=probe.info.port, database=probe.info.dbname,
             login=role, ca_file=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
+            ca_sha256=sha256(Path(os.environ["GASHA_TEST_POSTGRES_TLS_CA"]).read_bytes()).hexdigest(),
             password=probe.info.password,
         )
         # Granting the dispatcher alone does not authorize an unregistered
@@ -2319,6 +2324,99 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
         env.setenv("PGSERVICE", "untrusted")
         with pytest.raises(ValueError, match="ambient PostgreSQL"):
             clean.poll_once()
+    # An actual disposable server requests client certificates. Demonstrate
+    # that the ambient identity is usable by the ordinary libpq client, then
+    # observe the restricted runtime's own live connection without a cert.
+    import psycopg
+
+    home = tmp_path / "home"
+    client_dir = home / ".postgresql"
+    client_dir.mkdir(parents=True)
+    shutil.copyfile(os.environ["GASHA_TEST_POSTGRES_TLS_CLIENT_CERT"], client_dir / "postgresql.crt")
+    shutil.copyfile(os.environ["GASHA_TEST_POSTGRES_TLS_CLIENT_KEY"], client_dir / "postgresql.key")
+    (client_dir / "postgresql.key").chmod(0o600)
+    ssl_query = "SELECT client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+    actual_connect = psycopg.connect
+    observed = []
+
+    def inspect_runtime_connect(*args, **kwargs):
+        connection = actual_connect(*args, **kwargs)
+        try:
+            observed.append(connection.execute(ssl_query).fetchone()["client_dn"])
+            connection.rollback()
+        except Exception:
+            connection.close()
+            raise
+        return connection
+
+    with monkeypatch.context() as env:
+        env.setenv("HOME", str(home))
+        with actual_connect(
+            host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
+            user=endpoint.login, password=endpoint.password, sslmode="verify-full",
+            sslrootcert=endpoint.ca_file, sslcertmode="allow",
+        ) as ordinary:
+            assert "ambient-test-client" in ordinary.execute(ssl_query).fetchone()[0]
+        env.setattr(psycopg, "connect", inspect_runtime_connect)
+        assert clean.reap_once() is False
+        assert observed == [None]
+
+    # Prove the server really accepts an unapproved authentication mode,
+    # then require the runtime to reject it before any registration or effect.
+    with actual_connect(
+        host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
+        user="gasha_tls_unapproved", sslmode="verify-full",
+        sslrootcert=endpoint.ca_file, sslcertmode="disable",
+    ) as unapproved:
+        assert unapproved.execute("SELECT current_user").fetchone()[0] == "gasha_tls_unapproved"
+    unapproved_runtime = build_shadow_delivery_runtime(
+        configuration, lambda: principal,
+        endpoint=replace(endpoint, login="gasha_tls_unapproved"),
+        login="gasha_tls_unapproved", schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert unapproved_runtime is not None
+    with pytest.raises(OperationalError, match="(?i)auth|channel binding"):
+        unapproved_runtime.poll_once()
+
+    ca_copy = tmp_path / "pinned.crt"
+    ca_copy.write_bytes(Path(endpoint.ca_file).read_bytes())
+    ca_copy.chmod(0o600)
+    copied_endpoint = replace(endpoint, ca_file=str(ca_copy))
+    copied_runtime = build_shadow_delivery_runtime(
+        configuration, lambda: principal, endpoint=copied_endpoint,
+        login=role, schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert copied_runtime is not None
+    ca_copy.chmod(0o666)
+    with pytest.raises(ValueError, match="ownership or mode"):
+        copied_runtime.poll_once()
+    ca_copy.chmod(0o600)
+    ca_copy.write_bytes(b"replaced trust anchor")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        copied_runtime.poll_once()
+    ca_copy.unlink()
+    ca_copy.symlink_to(endpoint.ca_file)
+    with pytest.raises(ValueError, match="unavailable protected"):
+        copied_runtime.poll_once()
+    # A validly pinned but unrelated certificate must still fail server TLS.
+    wrong_ca = Path(os.environ["GASHA_TEST_POSTGRES_TLS_CLIENT_CERT"])
+    wrong_ca_runtime = build_shadow_delivery_runtime(
+        configuration, lambda: principal,
+        endpoint=replace(endpoint, ca_file=str(wrong_ca),
+                         ca_sha256=sha256(wrong_ca.read_bytes()).hexdigest()),
+        login=role, schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert wrong_ca_runtime is not None
+    with pytest.raises(OperationalError):
+        wrong_ca_runtime.poll_once()
+    wrong_password_runtime = build_shadow_delivery_runtime(
+        configuration, lambda: principal, endpoint=replace(endpoint, password="wrong-test-password"),
+        login=role, schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert wrong_password_runtime is not None
+    with pytest.raises(OperationalError):
+        wrong_password_runtime.poll_once()
+
     # The CI certificate has only DNS:localhost, not an IP SAN. Connecting
     # to the same server by IP must fail before any ledger mutation.
     wrong_name = build_shadow_delivery_runtime(
