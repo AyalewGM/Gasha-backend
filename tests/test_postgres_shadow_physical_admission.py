@@ -91,7 +91,7 @@ print("denied", flush=True)
 """
 
 
-def test_physical_gateway_caps_raw_and_authenticated_processes_before_registration(outbox):
+def test_physical_gateway_caps_raw_and_authenticated_processes_before_registration(outbox, tmp_path):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
@@ -116,13 +116,20 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
         ))
         try:
             script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+            journal = tmp_path / "admission.state"
+            journal.write_bytes(b"2\n")
+            journal.chmod(0o600)
             args = [
                 sys.executable, "-u", str(script), "--listen-ip", "127.0.0.1",
                 "--listen-port", "0", "--upstream-ip", "127.0.0.1",
                 "--upstream-port", str(params.get("port", 5432)), "--capacity", "2",
+                "--journal", str(journal),
             ]
             with _process(args) as gate:
                 port = int(_line(gate))
+                # A second local process using the same authority cannot listen.
+                second = subprocess.run(args, capture_output=True, timeout=5, check=False)
+                assert second.returncode != 0 and not second.stdout
                 env = dict(os.environ, TEST_GATE_PORT=str(port), TEST_GATE_LOGIN=login,
                            TEST_GATE_PASSWORD=password, TEST_GATE_SCHEMA=outbox)
                 with _process([sys.executable, "-u", "-c", _RAW], env) as raw, _process(
@@ -153,19 +160,64 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
                     ).fetchone()[0]:
                         assert monotonic() < deadline, "old PostgreSQL backend not retired"
                         sleep(0.02)
-                    # Allow the relay to observe the server EOF; no timer-based slot
-                    # reclamation exists in the implementation.
-                    deadline = monotonic() + 5
-                    while True:
-                        with _process([sys.executable, "-u", "-c", _TLS], env) as replacement:
-                            if select.select([replacement.stdout], [], [], 5)[0]:
-                                line = replacement.stdout.readline().strip()
-                                if line:
-                                    assert int(line) != pid
-                                    _stop(replacement)
-                                    break
-                        assert monotonic() < deadline, "physical slot not recovered"
-                        sleep(0.02)
+                    # Even observed EOF and PG retirement do not authorize reuse.
+                    with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                        assert _line(denied) == "denied"
+                    assert journal.read_bytes() == b"2\n++"
+                    # Abrupt process death while the raw negotiation is still open.
+                    gate.kill()
+                    gate.wait(timeout=5)
+                    assert raw.poll() is None
                     _stop(raw)
+            with _process(args) as restarted:
+                env["TEST_GATE_PORT"] = str(int(_line(restarted)))
+                with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                    assert _line(denied) == "denied"
+                assert journal.read_bytes() == b"2\n++"
+                # Restart and exhaustion still do not interrupt independent scoring.
+                intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                with intents.alerts.connect(outbox) as check:
+                    assert check.execute(
+                        "SELECT count(*) AS n FROM shadow_alert_delivery"
+                    ).fetchone()["n"] == 3
+                    for table in ("evaluation_alerts", "analyst_case_events",
+                                  "security_audit_events"):
+                        assert intents.count(check, table) == 0
+                    for table, rows in zip(tables, before, strict=True):
+                        assert check.execute(sql.SQL(
+                            "SELECT * FROM {} WHERE tenant_id = 'tenant-a'"
+                        ).format(sql.Identifier(table))).fetchall() == rows
         finally:
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+def test_physical_gateway_bounds_stalled_tls_without_reclaim(tmp_path):
+    from psycopg.conninfo import conninfo_to_dict
+
+    params = conninfo_to_dict(intents.alerts.DSN)
+    journal = tmp_path / "admission.state"
+    journal.write_bytes(b"1\n")
+    journal.chmod(0o600)
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+    args = [
+        sys.executable, "-u", str(script), "--listen-ip", "127.0.0.1",
+        "--listen-port", "0", "--upstream-ip", "127.0.0.1",
+        "--upstream-port", str(params.get("port", 5432)), "--capacity", "1",
+        "--journal", str(journal), "--lifetime-seconds", "2",
+    ]
+    with _process(args) as gate:
+        env = dict(os.environ, TEST_GATE_PORT=_line(gate))
+        stalled = """
+import os, socket, struct
+with socket.create_connection(("127.0.0.1", int(os.environ["TEST_GATE_PORT"])), 5) as s:
+    s.sendall(struct.pack("!II", 8, 80877103))
+    assert s.recv(1) == b"S"
+    assert s.recv(1) == b""
+print("closed", flush=True)
+"""
+        with _process([sys.executable, "-u", "-c", stalled], env) as child:
+            assert _line(child) == "closed"
+            assert child.wait(timeout=5) == 0
+        assert journal.read_bytes() == b"1\n+"
+        with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+            assert _line(denied) == "denied"

@@ -1,85 +1,129 @@
 """Owner-operated synthetic TCP admission candidate; not installed or activated.
 
-The listener must be the only reachable route from materializer processes to
-the PostgreSQL server. It passes TLS through without inspecting credentials.
-Do not auto-restart or change capacity until the old server sockets are drained.
-The independent scorer must use a different protected network path.
+An owner must provision a stable, private, durable journal before first use,
+only after proving complete upstream drainage. Its initial bytes are the
+configured capacity in decimal followed by a newline. Each admission consumes
+one durable slot, even across process death. No automated reclamation or
+journal reset is provided: TCP EOF is not proof of PostgreSQL retirement.
+
+The owner must protect the journal directory and provision exactly one
+journal for the exclusive upstream route. Network bypass protection and a
+trusted retirement verifier are still required. Scoring uses a separate path.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
+import os
 import select
 import socket
-from threading import BoundedSemaphore, Thread
+import stat
+from pathlib import Path
+from threading import Thread
+from time import monotonic
 
 
-def _relay(client: socket.socket, upstream: socket.socket) -> bool:
-    """Return true only after observing upstream orderly EOF."""
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("physical relay lifetime expired")
+    return remaining
+
+
+def _relay(client: socket.socket, upstream: socket.socket, deadline: float) -> None:
+    """Bound all relay waits, including idle negotiation and blocked writes."""
     read_client = True
     while True:
         readers = [upstream, client] if read_client else [upstream]
-        ready, _, _ = select.select(readers, [], [])
+        ready, _, _ = select.select(readers, [], [], _remaining(deadline))
+        if not ready:
+            raise TimeoutError("physical relay lifetime expired")
         if upstream in ready:
+            upstream.settimeout(_remaining(deadline))
             data = upstream.recv(65536)
             if not data:
-                return True
+                return
             if read_client:
                 try:
+                    client.settimeout(_remaining(deadline))
                     client.sendall(data)
                 except OSError:
                     read_client = False
                     upstream.shutdown(socket.SHUT_WR)
         if read_client and client in ready:
+            client.settimeout(_remaining(deadline))
             try:
                 data = client.recv(65536)
             except OSError:
                 data = b""
             if data:
+                upstream.settimeout(_remaining(deadline))
                 upstream.sendall(data)
             else:
                 read_client = False
                 upstream.shutdown(socket.SHUT_WR)
 
 
-def _serve(
-    client: socket.socket, target: tuple[str, int], slots: BoundedSemaphore,
-) -> None:
-    retired = False
+def _serve(client: socket.socket, target: tuple[str, int], lifetime: int) -> None:
+    deadline = monotonic() + lifetime
     try:
-        with client, socket.create_connection(target, timeout=5) as upstream:
-            upstream.settimeout(None)
-            retired = _relay(client, upstream)
+        with client, socket.create_connection(
+            target, timeout=min(5, _remaining(deadline)),
+        ) as upstream:
+            _relay(client, upstream, deadline)
     except OSError:
-        # An uncertain upstream close must not allow an extra connection.
-        # Deliberately lose the slot until an owner verifies complete drainage.
-        print("physical admission slot quarantined", flush=True)
-        return
-    if retired:
-        slots.release()
+        print("physical admission relay ended without retirement proof", flush=True)
+    # All slots remain consumed even on orderly EOF. An owner-controlled
+    # retirement verifier is required before implementing any reuse.
 
 
 def run(
     listen: tuple[str, int], target: tuple[str, int], capacity: int,
+    journal_path: Path, lifetime: int = 60,
 ) -> None:
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
-    slots = BoundedSemaphore(capacity)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(listen)
-        listener.listen(64)
-        print(listener.getsockname()[1], flush=True)
-        while True:
-            client, _ = listener.accept()
-            if not slots.acquire(blocking=False):
-                client.close()
-                continue
-            try:
-                Thread(target=_serve, args=(client, target, slots), daemon=True).start()
-            except RuntimeError:
-                # No upstream was opened by this failed thread start.
-                client.close()
-                slots.release()
-                raise
+    if type(lifetime) is not int or not 1 <= lifetime <= 300:
+        raise ValueError("invalid physical relay lifetime")
+    header = f"{capacity}\n".encode("ascii")
+    # No O_CREAT or truncation: missing or malformed state must stop startup.
+    fd = os.open(journal_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r+b", buffering=0) as journal:
+        info = os.fstat(journal.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
+            raise ValueError("invalid physical admission journal")
+        fcntl.flock(journal.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = journal.read(256)
+        if not state.startswith(header):
+            raise ValueError("invalid physical admission journal")
+        consumed = len(state) - len(header)
+        if consumed > capacity or state != header + b"+" * consumed:
+            raise ValueError("invalid physical admission journal")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(listen)
+            listener.listen(64)
+            print(listener.getsockname()[1], flush=True)
+            while True:
+                client, _ = listener.accept()
+                if consumed >= capacity:
+                    client.close()
+                    continue
+                try:
+                    # Persist before any upstream connection can be attempted.
+                    # A failed or uncertain write stops the listener.
+                    if journal.write(b"+") != 1:
+                        raise OSError("physical admission journal write failed")
+                    os.fsync(journal.fileno())
+                    consumed += 1
+                    Thread(target=_serve, args=(client, target, lifetime), daemon=True).start()
+                except (OSError, RuntimeError):
+                    client.close()
+                    raise
 
 
 def main() -> None:
@@ -89,6 +133,8 @@ def main() -> None:
     parser.add_argument("--upstream-ip", required=True)
     parser.add_argument("--upstream-port", type=int, required=True)
     parser.add_argument("--capacity", type=int, required=True)
+    parser.add_argument("--journal", type=Path, required=True)
+    parser.add_argument("--lifetime-seconds", type=int, default=60)
     args = parser.parse_args()
     # Numeric IPv4 addresses only: no request-supplied target or DNS fan-out.
     socket.inet_pton(socket.AF_INET, args.listen_ip)
@@ -96,7 +142,8 @@ def main() -> None:
     if not 0 <= args.listen_port <= 65535 or not 1 <= args.upstream_port <= 65535:
         raise ValueError("invalid physical admission port")
     run((args.listen_ip, args.listen_port),
-        (args.upstream_ip, args.upstream_port), args.capacity)
+        (args.upstream_ip, args.upstream_port), args.capacity,
+        args.journal, args.lifetime_seconds)
 
 
 if __name__ == "__main__":
