@@ -2191,6 +2191,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
 
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
+    from psycopg.errors import CheckViolation, InsufficientPrivilege
 
     from gasha.cases.shadow_delivery_runtime import build_shadow_delivery_runtime
     from gasha.domain.models import DecisionAction
@@ -2219,10 +2220,26 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
             "GRANT EXECUTE ON FUNCTION shadow_complete_claimed_alert"
             "(uuid,uuid,text,text,text,text,text) TO {}"
         ).format(sql.Identifier(role)))
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_recover_delivery"
+            "(uuid,uuid,text,text,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
     grant_claim(schema_name, role)
     binding = _grant_session_registration(schema_name, role)
     with connect("work_a") as probe:
         dsn = make_conninfo(probe.info.dsn, password=probe.info.password)
+        # Granting the dispatcher alone does not authorize an unregistered
+        # direct login or expose the individual terminal SQL capabilities.
+        with pytest.raises(InsufficientPrivilege):
+            probe.execute(
+                "SELECT shadow_recover_delivery(NULL,NULL,%s,%s,%s,%s,%s)",
+                (*claim_args()[:3], principal.audit_actor, digest),
+            )
+        with pytest.raises(InsufficientPrivilege):
+            probe.execute(
+                "SELECT shadow_reap_final_alert(%s,%s,%s,%s)",
+                (uuid4(), *claim_args()[:3]),
+            )
 
     calls = 0
 
@@ -2278,6 +2295,90 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
             "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
             (first["event_id"],),
         ).fetchone() == {"state": "delivered", "attempts": 2}
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
+        ).fetchone() == {"state": "pending", "attempts": 0}
+
+    # The first failed event exercises normal retry/backoff and live final
+    # failure. The second exercises terminal audit outage, then expired-final
+    # recovery. No bank action or case side effect may result from either.
+    for fail_terminal_audit in (False, True):
+        event = intents.alerts.event()
+        assert intents.score(schema_name, event).effective_action is DecisionAction.NO_ACTION_SHADOW
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "ALTER TABLE security_audit_events ADD CONSTRAINT runtime_alert_outage "
+                "CHECK (action <> 'alert.generate') NOT VALID"
+            )
+            pending = admin.execute(
+                "SELECT event_id FROM shadow_alert_delivery "
+                "WHERE tenant_id = 'tenant-a' AND state = 'pending'"
+            ).fetchone()
+            event_id = pending["event_id"]
+            if fail_terminal_audit:
+                admin.execute(
+                    "ALTER TABLE security_audit_events ADD CONSTRAINT runtime_terminal_outage "
+                    "CHECK (action <> 'alert.dead_letter') NOT VALID"
+                )
+        for attempt in (1, 2, 3):
+            with pytest.raises(CheckViolation):
+                running.poll_once()
+            with intents.alerts.connect(schema_name) as admin:
+                row = admin.execute(
+                    "SELECT state, attempts, failure_category, lease_token, "
+                    "available_at > clock_timestamp() AS backoff "
+                    "FROM shadow_alert_delivery WHERE event_id = %s", (event_id,),
+                ).fetchone()
+                assert row["attempts"] == attempt
+                if attempt < 3:
+                    assert row["state"] == "pending" and row["lease_token"] is None
+                    assert row["failure_category"] == "materialization_failed"
+                    assert row["backoff"]
+                    admin.execute(
+                        "UPDATE shadow_alert_delivery SET available_at = clock_timestamp() "
+                        "WHERE event_id = %s", (event_id,),
+                    )
+                elif fail_terminal_audit:
+                    assert row["state"] == "pending" and row["lease_token"] is not None
+                    admin.execute(
+                        "UPDATE shadow_alert_delivery "
+                        "SET leased_until = clock_timestamp() - interval '1 second' "
+                        "WHERE event_id = %s", (event_id,),
+                    )
+                else:
+                    assert row["state"] == "dead_letter" and row["lease_token"] is None
+                    assert row["failure_category"] == "materialization_failed"
+        if fail_terminal_audit:
+            with pytest.raises(CheckViolation):
+                running.poll_once()
+            with intents.alerts.connect(schema_name) as admin:
+                assert admin.execute(
+                    "SELECT state FROM shadow_alert_delivery WHERE event_id = %s",
+                    (event_id,),
+                ).fetchone()["state"] == "pending"
+                admin.execute(
+                    "ALTER TABLE security_audit_events DROP CONSTRAINT runtime_terminal_outage"
+                )
+            assert running.poll_once() is None
+            with intents.alerts.connect(schema_name) as admin:
+                assert admin.execute(
+                    "SELECT state, failure_category FROM shadow_alert_delivery WHERE event_id = %s",
+                    (event_id,),
+                ).fetchone() == {"state": "dead_letter", "failure_category": "lease_expired"}
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "ALTER TABLE security_audit_events DROP CONSTRAINT runtime_alert_outage"
+            )
+    assert running.poll_once() is None
+    with intents.alerts.connect(schema_name) as admin:
+        assert intents.count(admin, "evaluation_alerts") == 2
+        assert intents.count(admin, "analyst_case_events") == 1
+        assert intents.count(admin, "shadow_delivery_receipts") == 2
+        assert intents.count(admin, "shadow_evaluations") == 5
+        assert admin.execute(
+            "SELECT count(*) AS n FROM security_audit_events "
+            "WHERE action = 'alert.dead_letter'"
+        ).fetchone()["n"] == 2
         assert admin.execute(
             "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
         ).fetchone() == {"state": "pending", "attempts": 0}
