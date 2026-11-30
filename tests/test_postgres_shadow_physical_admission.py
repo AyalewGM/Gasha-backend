@@ -289,3 +289,85 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
     result = subprocess.run(args, capture_output=True, timeout=5, check=False)
     assert result.returncode != 0 and not result.stdout
     assert journal.read_bytes() == header
+
+
+def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(outbox, tmp_path):
+    import runpy
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+
+    ca = os.environ.get("GASHA_TEST_POSTGRES_TLS_CA")
+    assert ca, "disposable PostgreSQL TLS must be configured"
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    observer = runpy.run_path(str(scripts / "shadow_backend_retirement.py"))
+    observe = observer["observe_backend"]
+    absent = observer["observed_backend_absent"]
+    params = conninfo_to_dict(intents.alerts.DSN)
+    login = "gasha_retire_" + uuid4().hex[:12]
+    password = uuid4().hex
+    tls_options = dict(sslmode="verify-full", sslrootcert=ca, connect_timeout=3)
+    intents.score(outbox, intents.alerts.event())
+    with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls_options) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+            sql.Identifier(login), sql.Literal(password),
+        ))
+        try:
+            journal = tmp_path / "admission.state"
+            header, identity = _provision(journal, params.get("port", 5432), 1)
+            args = [
+                sys.executable, "-u", str(scripts / "shadow_physical_admission.py"),
+                "--listen-ip", "127.0.0.1", "--listen-port", "0",
+                "--upstream-ip", "127.0.0.1", "--upstream-port",
+                str(params.get("port", 5432)), "--capacity", "1",
+                "--journal", str(journal), *identity,
+            ]
+            with _process(args) as gate:
+                env = dict(os.environ, TEST_GATE_PORT=_line(gate), TEST_GATE_LOGIN=login,
+                           TEST_GATE_PASSWORD=password, TEST_GATE_SCHEMA=outbox)
+                with _process([sys.executable, "-u", "-c", _TLS], env) as tls:
+                    pid = int(_line(tls))
+                    address, port, database = admin.execute(
+                        "SELECT host(client_addr), client_port, datname "
+                        "FROM pg_stat_activity WHERE pid = %s", (pid,),
+                    ).fetchone()
+                    pin = observe(admin, address, port, login, database)
+                    assert pin.pid == pid
+                    assert absent(admin, pin) is False
+                    with pytest.raises(ValueError, match="not observed"):
+                        observe(admin, address, port, login + "_wrong", database)
+                    with pytest.raises(ValueError, match="incarnation changed"):
+                        absent(admin, pin._replace(system_id="0"))
+                    with psycopg.connect(
+                        intents.alerts.DSN, user=login, password=password,
+                        autocommit=True, **tls_options,
+                    ) as restricted:
+                        with pytest.raises(PermissionError, match="authority unavailable"):
+                            observe(restricted, address, port, login, database)
+                        with pytest.raises(PermissionError, match="authority unavailable"):
+                            absent(restricted, pin)
+                    with psycopg.connect(intents.alerts.DSN, **tls_options) as transaction:
+                        with pytest.raises(ValueError, match="autocommit"):
+                            absent(transaction, pin)
+                    _stop(tls)
+                    deadline = monotonic() + 5
+                    while not absent(admin, pin):
+                        assert monotonic() < deadline, "observed backend still visible"
+                        sleep(0.02)
+                    with pytest.raises(ValueError, match="not observed"):
+                        observe(admin, address, port, login, database)
+                    # Stats absence is not a release authority: capacity stays consumed.
+                    with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                        assert _line(denied) == "denied"
+                    assert journal.read_bytes() == header + b"+"
+                    intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                    with intents.alerts.connect(outbox) as check:
+                        assert check.execute(
+                            "SELECT count(*) AS n FROM shadow_alert_delivery"
+                        ).fetchone()["n"] == 2
+                        for table in ("evaluation_alerts", "analyst_case_events",
+                                      "security_audit_events"):
+                            assert intents.count(check, table) == 0
+        finally:
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
