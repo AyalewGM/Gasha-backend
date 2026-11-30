@@ -307,7 +307,7 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
     params = conninfo_to_dict(intents.alerts.DSN)
     login = "gasha_retire_" + uuid4().hex[:12]
     password = uuid4().hex
-    tls_options = dict(sslmode="verify-full", sslrootcert=ca, connect_timeout=3)
+    tls_options = {"sslmode": "verify-full", "sslrootcert": ca, "connect_timeout": 3}
     intents.score(outbox, intents.alerts.event())
     with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls_options) as admin:
         admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
@@ -335,6 +335,8 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                     pin = observe(admin, address, port, login, database)
                     assert pin.pid == pid
                     assert absent(admin, pin) is False
+                    with pytest.raises(TypeError, match="invalid backend observation"):
+                        absent(admin, None)
                     with pytest.raises(ValueError, match="not observed"):
                         observe(admin, address, port, login + "_wrong", database)
                     with pytest.raises(ValueError, match="incarnation changed"):
@@ -347,9 +349,11 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                             observe(restricted, address, port, login, database)
                         with pytest.raises(PermissionError, match="authority unavailable"):
                             absent(restricted, pin)
-                    with psycopg.connect(intents.alerts.DSN, **tls_options) as transaction:
-                        with pytest.raises(ValueError, match="autocommit"):
-                            absent(transaction, pin)
+                    with (
+                        psycopg.connect(intents.alerts.DSN, **tls_options) as transaction,
+                        pytest.raises(ValueError, match="autocommit"),
+                    ):
+                        absent(transaction, pin)
                     _stop(tls)
                     deadline = monotonic() + 5
                     while not absent(admin, pin):
