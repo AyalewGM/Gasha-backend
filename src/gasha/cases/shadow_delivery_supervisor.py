@@ -74,7 +74,7 @@ class ShadowDeliverySupervisor:
                         self._checkout.reap_once() if reap
                         else self._checkout.poll_once() is not None
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001 - supervisor boundary; record redacted failure
                     streak = self._record(reap=reap, failed=True, effect=False)
                     # Fixed ceiling and interruptible wait, even under persistent failure.
                     delay = min(5.0, 0.1 * 2 ** min(streak - 1, 6))
