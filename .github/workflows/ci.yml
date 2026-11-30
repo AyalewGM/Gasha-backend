@@ -145,6 +145,51 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,postgres,redis]"
+      - name: Provision disposable PostgreSQL TLS identity
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tls_dir="$RUNNER_TEMP/gasha-postgres-tls"
+          mkdir -p "$tls_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+          docker cp "$tls_dir/server.key" "$POSTGRES_CONTAINER:/tmp/gasha-server.key"
+          docker cp "$tls_dir/server.crt" "$POSTGRES_CONTAINER:/tmp/gasha-server.crt"
+          docker exec -u root "$POSTGRES_CONTAINER" sh -c '
+            install -o postgres -g postgres -m 0600 /tmp/gasha-server.key "$PGDATA/server.key"
+            install -o postgres -g postgres -m 0644 /tmp/gasha-server.crt "$PGDATA/server.crt"
+            rm /tmp/gasha-server.key /tmp/gasha-server.crt'
+          rm "$tls_dir/server.key"
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'ALTER SYSTEM SET ssl = on'
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'SELECT pg_reload_conf()'
+          export GASHA_TEST_POSTGRES_TLS_CA="$tls_dir/server.crt"
+          echo "GASHA_TEST_POSTGRES_TLS_CA=$GASHA_TEST_POSTGRES_TLS_CA" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import os
+          import time
+          import psycopg
+          for attempt in range(30):
+              try:
+                  with psycopg.connect(
+                      os.environ["GASHA_TEST_POSTGRES_DSN"],
+                      sslmode="verify-full",
+                      sslrootcert=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
+                      connect_timeout=2,
+                  ) as db:
+                      assert db.execute(
+                          "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                      ).fetchone() == (True,)
+                  break
+              except psycopg.OperationalError:
+                  if attempt == 29:
+                      raise
+                  time.sleep(1)
+          PY
       - name: Record PostgreSQL version
         run: |
           python - <<'PY'
