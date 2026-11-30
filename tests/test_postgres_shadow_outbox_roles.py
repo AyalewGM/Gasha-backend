@@ -2647,6 +2647,7 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
                     blocker.execute("SELECT pg_advisory_unlock_all()")
                     thread.join(timeout=45)
                 assert not thread.is_alive()
+                assert service.fatal_lanes() == ()
             with intents.alerts.connect(schema_name) as admin:
                 assert admin.execute(
                     "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s", (role,),
@@ -2672,3 +2673,92 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
         assert admin.execute(
             "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
         ).fetchone() == {"state": "pending", "attempts": 0}
+
+    # A fatal verifier exit after physical login/session registration must
+    # unwind the real restricted connection, stop the healthy peer, and
+    # reach the supervisor caller as a redacted failure, not a normal exit.
+    from threading import Event, Timer, current_thread, local
+
+    from gasha.cases.shadow_delivery_supervisor import build_shadow_delivery_supervisor
+    from gasha.cases.shadow_materializer_checkout import DedicatedMaterializerCheckout
+
+    def exercise_fatal_lane(fatal_reap):
+        peer_completed = Event()
+        calls = local()
+        stop = Event()
+        original_poll = DedicatedMaterializerCheckout.poll_once
+        original_reap = DedicatedMaterializerCheckout.reap_once
+
+        def credential():
+            calls.count = getattr(calls, "count", 0) + 1
+            is_reap = current_thread().name == "shadow-reap"
+            if is_reap == fatal_reap and calls.count == 2:
+                peer_completed.wait(timeout=8)
+                raise SystemExit("synthetic-sensitive-fatal-payload")
+            return principal
+
+        def observe_poll(checkout, **kwargs):
+            result = original_poll(checkout, **kwargs)
+            if fatal_reap:
+                peer_completed.set()
+            return result
+
+        def observe_reap(checkout):
+            result = original_reap(checkout)
+            if not fatal_reap:
+                peer_completed.set()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DedicatedMaterializerCheckout, "poll_once", observe_poll)
+            patch.setattr(DedicatedMaterializerCheckout, "reap_once", observe_reap)
+            fatal_service = build_shadow_delivery_supervisor(
+                configuration, credential, endpoint=endpoint, login=role,
+                schema=schema_name, binding_id=binding, enabled=True,
+            )
+            assert fatal_service is not None
+            watchdog = Timer(15, stop.set)
+            watchdog.start()
+            try:
+                with pytest.raises(
+                    RuntimeError, match="^shadow delivery supervisor fatal lane$",
+                ):
+                    fatal_service.run(stop)
+            finally:
+                stop.set()
+                watchdog.cancel()
+                watchdog.join()
+            assert peer_completed.is_set()
+            assert fatal_service.fatal_lanes() == (("reap" if fatal_reap else "poll"),)
+            assert stop.is_set()
+            # A failed supervisor cannot be reused as a healthy service.
+            with pytest.raises(RuntimeError, match="fatal lane"):
+                fatal_service.run(Event())
+        with intents.alerts.connect(schema_name) as admin:
+            assert admin.execute(
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s", (role,),
+            ).fetchone()["n"] == 0
+            assert intents.count(admin, "evaluation_alerts") == 3
+            assert intents.count(admin, "analyst_case_events") == 1
+            assert intents.count(admin, "shadow_delivery_receipts") == 3
+            assert intents.count(admin, "shadow_evaluations") == 6
+            assert admin.execute(
+                "SELECT count(*) AS n FROM security_audit_events "
+                "WHERE action = 'alert.dead_letter'"
+            ).fetchone()["n"] == 2
+            assert admin.execute(
+                "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
+            ).fetchone() == {"state": "pending", "attempts": 0}
+
+    exercise_fatal_lane(True)
+    exercise_fatal_lane(False)
+    # A new supervisor can acquire the process guard after fatal shutdown.
+    clean = build_shadow_delivery_supervisor(
+        configuration, lambda: principal, endpoint=endpoint, login=role,
+        schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert clean is not None
+    stopped = Event()
+    stopped.set()
+    clean.run(stopped)
+    assert clean.fatal_lanes() == ()
