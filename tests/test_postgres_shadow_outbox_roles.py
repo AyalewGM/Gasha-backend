@@ -1697,7 +1697,54 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
         assert next_row["event_id"] == second.event_id
         next_claim = AlertClaim("tenant-a", next_row["event_id"], next_row["lease_token"])
         db.autocommit = False
-        assert worker.materialize_restricted(next_claim) == case_id
+        # Dedicated checkout owns and closes each physical connection.
+        # A bad checkout must not mutate the existing committed claim.
+        from gasha.cases.shadow_materializer_checkout import (
+            DedicatedMaterializerCheckout,
+            MaterializerCheckoutBusy,
+        )
+        from gasha.postgres_evaluations import AlertIntentPolicy
+
+        opened = []
+
+        def fresh(key="work_a", *, dirty=False):
+            conn = connect(key)
+            opened.append(conn)
+            conn.autocommit = False
+            if dirty:
+                conn.execute("SELECT 1")
+            return conn
+
+        def checkout(factory, *, epoch=binding_a, credential=lambda: principal):
+            return DedicatedMaterializerCheckout(
+                factory, AlertIntentPolicy("tenant-a", intents.alerts.ALERT_POLICY),
+                credential, login=roles["work_a"][0], schema=schema_name,
+                binding_id=epoch,
+            )
+
+        with pytest.raises(ValueError, match="clean idle"):
+            checkout(lambda: fresh(dirty=True)).materialize(next_claim)
+        assert opened[-1].closed
+        with pytest.raises(ValueError, match="database identity mismatch"):
+            checkout(lambda: fresh("work_b")).materialize(next_claim)
+        assert opened[-1].closed
+        with pytest.raises(InsufficientPrivilege, match="identity or epoch"):
+            checkout(fresh, epoch=binding_b).materialize(next_claim)
+        assert opened[-1].closed
+
+        def check_busy():
+            with pytest.raises(MaterializerCheckoutBusy):
+                dedicated.materialize(next_claim)
+            return principal
+
+        dedicated = checkout(fresh, credential=check_busy)
+        with pytest.raises(ValueError, match="outside dedicated materializer tenant"):
+            dedicated.materialize(AlertClaim("tenant-b", next_claim.event_id, next_claim.token))
+        assert dedicated.materialize(next_claim) == case_id
+        assert opened[-1].closed
+        with pytest.raises(ObjectNotInPrerequisiteState):
+            dedicated.materialize(next_claim)
+        assert opened[-1].closed
         with intents.alerts.connect(schema_name) as admin:
             assert intents.count(admin, "evaluation_alerts") == 2
             assert intents.count(admin, "analyst_case_events") == 1
