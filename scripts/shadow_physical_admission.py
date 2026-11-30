@@ -2,7 +2,7 @@
 
 An owner must provision a stable, private, durable journal before first use,
 only after proving complete upstream drainage. Its initial bytes are the
-configured capacity in decimal followed by a newline. Each admission consumes
+versioned route, installation, generation and capacity header. Each admission consumes
 one durable slot, even across process death. No automated reclamation or
 journal reset is provided: TCP EOF is not proof of PostgreSQL retirement.
 
@@ -21,6 +21,7 @@ import stat
 from pathlib import Path
 from threading import Thread
 from time import monotonic
+from uuid import UUID
 
 
 def _remaining(deadline: float) -> float:
@@ -77,15 +78,41 @@ def _serve(client: socket.socket, target: tuple[str, int], lifetime: int) -> Non
     # retirement verifier is required before implementing any reuse.
 
 
+def _header(
+    installation: str, generation: str, target: tuple[str, int], capacity: int,
+) -> bytes:
+    if any(str(UUID(value)) != value for value in (installation, generation)):
+        raise ValueError("invalid physical admission identity")
+    socket.inet_pton(socket.AF_INET, target[0])
+    if not 1 <= target[1] <= 65535:
+        raise ValueError("invalid physical admission target")
+    return (
+        f"v2 {installation} {generation} {target[0]} {target[1]} {capacity}\n"
+    ).encode("ascii")
+
+
+def _verify_path(path: Path, info: os.stat_result) -> None:
+    current = path.stat(follow_symlinks=False)
+    if (
+        (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        or current.st_uid != os.geteuid()
+        or stat.S_IMODE(current.st_mode) != 0o600
+        or current.st_nlink != 1
+        or not stat.S_ISREG(current.st_mode)
+    ):
+        raise ValueError("physical admission journal identity changed")
+
+
 def run(
     listen: tuple[str, int], target: tuple[str, int], capacity: int,
-    journal_path: Path, lifetime: int = 60,
+    journal_path: Path, installation: str, generation: str,
+    journal_device: int, journal_inode: int, lifetime: int = 60,
 ) -> None:
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
         raise ValueError("invalid physical relay lifetime")
-    header = f"{capacity}\n".encode("ascii")
+    header = _header(installation, generation, target, capacity)
     # No O_CREAT or truncation: missing or malformed state must stop startup.
     fd = os.open(journal_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r+b", buffering=0) as journal:
@@ -95,10 +122,12 @@ def run(
             or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_uid != os.geteuid()
             or info.st_nlink != 1
+            or (info.st_dev, info.st_ino) != (journal_device, journal_inode)
         ):
             raise ValueError("invalid physical admission journal")
         fcntl.flock(journal.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = journal.read(256)
+        _verify_path(journal_path, info)
+        state = journal.read(512)
         if not state.startswith(header):
             raise ValueError("invalid physical admission journal")
         consumed = len(state) - len(header)
@@ -110,10 +139,14 @@ def run(
             print(listener.getsockname()[1], flush=True)
             while True:
                 client, _ = listener.accept()
-                if consumed >= capacity:
-                    client.close()
-                    continue
                 try:
+                    _verify_path(journal_path, info)
+                    journal.seek(0)
+                    if journal.read(512) != header + b"+" * consumed:
+                        raise ValueError("physical admission journal state changed")
+                    if consumed >= capacity:
+                        client.close()
+                        continue
                     # Persist before any upstream connection can be attempted.
                     # A failed or uncertain write stops the listener.
                     if journal.write(b"+") != 1:
@@ -121,7 +154,7 @@ def run(
                     os.fsync(journal.fileno())
                     consumed += 1
                     Thread(target=_serve, args=(client, target, lifetime), daemon=True).start()
-                except (OSError, RuntimeError):
+                except (OSError, RuntimeError, ValueError):
                     client.close()
                     raise
 
@@ -134,6 +167,10 @@ def main() -> None:
     parser.add_argument("--upstream-port", type=int, required=True)
     parser.add_argument("--capacity", type=int, required=True)
     parser.add_argument("--journal", type=Path, required=True)
+    parser.add_argument("--installation", required=True)
+    parser.add_argument("--generation", required=True)
+    parser.add_argument("--journal-device", type=int, required=True)
+    parser.add_argument("--journal-inode", type=int, required=True)
     parser.add_argument("--lifetime-seconds", type=int, default=60)
     args = parser.parse_args()
     # Numeric IPv4 addresses only: no request-supplied target or DNS fan-out.
@@ -143,7 +180,8 @@ def main() -> None:
         raise ValueError("invalid physical admission port")
     run((args.listen_ip, args.listen_port),
         (args.upstream_ip, args.upstream_port), args.capacity,
-        args.journal, args.lifetime_seconds)
+        args.journal, args.installation, args.generation,
+        args.journal_device, args.journal_inode, args.lifetime_seconds)
 
 
 if __name__ == "__main__":
