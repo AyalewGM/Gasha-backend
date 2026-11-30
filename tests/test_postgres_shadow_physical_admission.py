@@ -94,7 +94,9 @@ print("denied", flush=True)
 
 def _provision(journal, upstream_port, capacity):
     installation, generation = str(uuid4()), str(uuid4())
-    header = f"v2 {installation} {generation} 127.0.0.1 {upstream_port} {capacity}\n".encode()
+    header = (
+        f"v3 {installation} {generation} 127.0.0.1 {upstream_port} 127.0.0.1 {capacity}\n"
+    ).encode()
     journal.write_bytes(header)
     journal.chmod(0o600)
     identity = journal.stat()
@@ -102,7 +104,17 @@ def _provision(journal, upstream_port, capacity):
         "--installation", installation, "--generation", generation,
         "--journal-device", str(identity.st_dev), "--journal-inode", str(identity.st_ino),
     ]
-    return header, options
+    return header, [*options, "--source-ip", "127.0.0.1"]
+
+
+def _reserved_ports(journal, header):
+    state = journal.read_bytes()
+    assert state.startswith(header)
+    records = state[len(header):].splitlines()
+    ports = [int(record) for record in records]
+    assert len(ports) == len(set(ports))
+    assert all(1 <= port <= 65535 for port in ports)
+    return ports
 
 
 def test_physical_gateway_caps_raw_and_authenticated_processes_before_registration(outbox, tmp_path):
@@ -176,7 +188,7 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
                     # Even observed EOF and PG retirement do not authorize reuse.
                     with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
                         assert _line(denied) == "denied"
-                    assert journal.read_bytes() == header + b"++"
+                    assert len(_reserved_ports(journal, header)) == 2
                     # Abrupt process death while the raw negotiation is still open.
                     gate.kill()
                     gate.wait(timeout=5)
@@ -186,7 +198,7 @@ def test_physical_gateway_caps_raw_and_authenticated_processes_before_registrati
                 env["TEST_GATE_PORT"] = str(int(_line(restarted)))
                 with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
                     assert _line(denied) == "denied"
-                assert journal.read_bytes() == header + b"++"
+                assert len(_reserved_ports(journal, header)) == 2
                 # Restart and exhaustion still do not interrupt independent scoring.
                 intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
                 with intents.alerts.connect(outbox) as check:
@@ -230,7 +242,7 @@ print("closed", flush=True)
         with _process([sys.executable, "-u", "-c", stalled], env) as child:
             assert _line(child) == "closed"
             assert child.wait(timeout=5) == 0
-        assert journal.read_bytes() == header + b"+"
+        assert len(_reserved_ports(journal, header)) == 1
         with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
             assert _line(denied) == "denied"
 
@@ -252,6 +264,7 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
         ("--installation", str(uuid4())),
         ("--generation", str(uuid4())),
         ("--upstream-ip", "127.0.0.2"),
+        ("--source-ip", "127.0.0.2"),
         ("--journal-inode", "0"),
         ("--capacity", "3"),
     ):
@@ -265,7 +278,8 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
         env = dict(os.environ, TEST_GATE_PORT=_line(gate))
         with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
             assert _line(raw) == "raw"
-            assert journal.read_bytes() == header + b"+"
+            original = _reserved_ports(journal, header)
+            assert len(original) == 1
             gate.kill()
             gate.wait(timeout=5)
             _stop(raw)
@@ -273,7 +287,8 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
         env["TEST_GATE_PORT"] = _line(gate)
         with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
             assert _line(raw) == "raw"
-            assert journal.read_bytes() == header + b"++"
+            current = _reserved_ports(journal, header)
+            assert len(current) == 2 and current[:1] == original
             with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
                 assert _line(denied) == "denied"
             # Replacement of the pinned inode cannot silently reset capacity.
@@ -284,7 +299,7 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
             with socket.create_connection(("127.0.0.1", int(env["TEST_GATE_PORT"])), 5):
                 assert gate.wait(timeout=5) != 0
             _stop(raw)
-            assert retired.read_bytes() == header + b"++"
+            assert len(_reserved_ports(retired, header)) == 2
             assert journal.read_bytes() == header
     result = subprocess.run(args, capture_output=True, timeout=5, check=False)
     assert result.returncode != 0 and not result.stdout
@@ -328,10 +343,11 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                            TEST_GATE_PASSWORD=password, TEST_GATE_SCHEMA=outbox)
                 with _process([sys.executable, "-u", "-c", _TLS], env) as tls:
                     pid = int(_line(tls))
-                    address, port, database = admin.execute(
-                        "SELECT host(client_addr), client_port, datname "
-                        "FROM pg_stat_activity WHERE pid = %s", (pid,),
-                    ).fetchone()
+                    # Capture route from the durable gateway journal, not the
+                    # materializer-reported PID. Compare the PID only afterwards.
+                    address = "127.0.0.1"
+                    [port] = _reserved_ports(journal, header)
+                    database = admin.info.dbname
                     pin = observe(admin, address, port, login, database)
                     assert pin.pid == pid
                     assert absent(admin, pin) is False
@@ -364,7 +380,7 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                     # Stats absence is not a release authority: capacity stays consumed.
                     with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
                         assert _line(denied) == "denied"
-                    assert journal.read_bytes() == header + b"+"
+                    assert len(_reserved_ports(journal, header)) == 1
                     intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
                     with intents.alerts.connect(outbox) as check:
                         assert check.execute(
@@ -375,3 +391,25 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                             assert intents.count(check, table) == 0
         finally:
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+@pytest.mark.parametrize("suffix", [b"1234", b"1234\n1234\n", b"01234\n", b"0\n"])
+def test_physical_gateway_rejects_malformed_route_journal(tmp_path, suffix):
+    from psycopg.conninfo import conninfo_to_dict
+
+    upstream_port = conninfo_to_dict(intents.alerts.DSN).get("port", 5432)
+    journal = tmp_path / "admission.state"
+    header, identity = _provision(journal, upstream_port, 2)
+    journal.write_bytes(header + suffix)
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+    result = subprocess.run(
+        [
+            sys.executable, "-u", str(script), "--listen-ip", "127.0.0.1",
+            "--listen-port", "0", "--upstream-ip", "127.0.0.1",
+            "--upstream-port", str(upstream_port), "--capacity", "2",
+            "--journal", str(journal), *identity,
+        ],
+        capture_output=True, timeout=5, check=False,
+    )
+    assert result.returncode != 0 and not result.stdout
+    assert journal.read_bytes() == header + suffix

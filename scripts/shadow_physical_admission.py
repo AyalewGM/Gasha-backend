@@ -3,7 +3,9 @@
 An owner must provision a stable, private, durable journal before first use,
 only after proving complete upstream drainage. Its initial bytes are the
 versioned route, installation, generation and capacity header. Each admission consumes
-one durable slot, even across process death. No automated reclamation or
+one durable slot, even across process death. The gateway binds its upstream
+socket and records the source port before any connect; this is route evidence,
+not retirement authority. No automated reclamation or
 journal reset is provided: TCP EOF is not proof of PostgreSQL retirement.
 
 The owner must protect the journal directory and provision exactly one
@@ -65,12 +67,14 @@ def _relay(client: socket.socket, upstream: socket.socket, deadline: float) -> N
                 upstream.shutdown(socket.SHUT_WR)
 
 
-def _serve(client: socket.socket, target: tuple[str, int], lifetime: int) -> None:
+def _serve(
+    client: socket.socket, upstream: socket.socket, target: tuple[str, int], lifetime: int,
+) -> None:
     deadline = monotonic() + lifetime
     try:
-        with client, socket.create_connection(
-            target, timeout=min(5, _remaining(deadline)),
-        ) as upstream:
+        with client, upstream:
+            upstream.settimeout(min(5, _remaining(deadline)))
+            upstream.connect(target)
             _relay(client, upstream, deadline)
     except OSError:
         print("physical admission relay ended without retirement proof", flush=True)
@@ -79,16 +83,37 @@ def _serve(client: socket.socket, target: tuple[str, int], lifetime: int) -> Non
 
 
 def _header(
-    installation: str, generation: str, target: tuple[str, int], capacity: int,
+    installation: str, generation: str, target: tuple[str, int], source_ip: str,
+    capacity: int,
 ) -> bytes:
     if any(str(UUID(value)) != value for value in (installation, generation)):
         raise ValueError("invalid physical admission identity")
     socket.inet_pton(socket.AF_INET, target[0])
+    source = socket.inet_pton(socket.AF_INET, source_ip)
+    if source == bytes(4) or socket.inet_ntop(socket.AF_INET, source) != source_ip:
+        raise ValueError("invalid physical admission source")
     if not 1 <= target[1] <= 65535:
         raise ValueError("invalid physical admission target")
     return (
-        f"v2 {installation} {generation} {target[0]} {target[1]} {capacity}\n"
+        f"v3 {installation} {generation} {target[0]} {target[1]} {source_ip} {capacity}\n"
     ).encode("ascii")
+
+
+def _ports(state: bytes, header: bytes, capacity: int) -> set[int]:
+    if not state.startswith(header):
+        raise ValueError("invalid physical admission journal")
+    records = state[len(header):].splitlines(keepends=True)
+    ports: set[int] = set()
+    if len(records) > capacity:
+        raise ValueError("invalid physical admission journal")
+    for record in records:
+        if not record.endswith(b"\n") or not record[:-1].isdigit():
+            raise ValueError("invalid physical admission journal")
+        port = int(record[:-1])
+        if not 1 <= port <= 65535 or record != f"{port}\n".encode("ascii") or port in ports:
+            raise ValueError("invalid physical admission journal")
+        ports.add(port)
+    return ports
 
 
 def _verify_path(path: Path, info: os.stat_result) -> None:
@@ -106,13 +131,13 @@ def _verify_path(path: Path, info: os.stat_result) -> None:
 def run(
     listen: tuple[str, int], target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
-    journal_device: int, journal_inode: int, lifetime: int = 60,
+    journal_device: int, journal_inode: int, source_ip: str, lifetime: int = 60,
 ) -> None:
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
         raise ValueError("invalid physical relay lifetime")
-    header = _header(installation, generation, target, capacity)
+    header = _header(installation, generation, target, source_ip, capacity)
     # No O_CREAT or truncation: missing or malformed state must stop startup.
     fd = os.open(journal_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r+b", buffering=0) as journal:
@@ -127,12 +152,9 @@ def run(
             raise ValueError("invalid physical admission journal")
         fcntl.flock(journal.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         _verify_path(journal_path, info)
-        state = journal.read(512)
-        if not state.startswith(header):
-            raise ValueError("invalid physical admission journal")
-        consumed = len(state) - len(header)
-        if consumed > capacity or state != header + b"+" * consumed:
-            raise ValueError("invalid physical admission journal")
+        # Maximum valid header plus 32 decimal port records is below 512 bytes.
+        state = journal.read(513)
+        ports = _ports(state, header, capacity)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(listen)
             listener.listen(64)
@@ -142,18 +164,34 @@ def run(
                 try:
                     _verify_path(journal_path, info)
                     journal.seek(0)
-                    if journal.read(512) != header + b"+" * consumed:
+                    if journal.read(513) != state:
                         raise ValueError("physical admission journal state changed")
-                    if consumed >= capacity:
+                    if len(ports) >= capacity:
                         client.close()
                         continue
-                    # Persist before any upstream connection can be attempted.
-                    # A failed or uncertain write stops the listener.
-                    if journal.write(b"+") != 1:
-                        raise OSError("physical admission journal write failed")
-                    os.fsync(journal.fileno())
-                    consumed += 1
-                    Thread(target=_serve, args=(client, target, lifetime), daemon=True).start()
+                    # Bind locally without sending an upstream SYN. Never use a
+                    # request-supplied or client-reported source endpoint.
+                    upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    transferred = False
+                    try:
+                        upstream.bind((source_ip, 0))
+                        port = upstream.getsockname()[1]
+                        if port in ports:
+                            raise ValueError("physical admission source port repeated")
+                        record = f"{port}\n".encode("ascii")
+                        # Persist the exact route before any upstream connect.
+                        if journal.write(record) != len(record):
+                            raise OSError("physical admission journal write failed")
+                        os.fsync(journal.fileno())
+                        state += record
+                        ports.add(port)
+                        Thread(
+                            target=_serve, args=(client, upstream, target, lifetime), daemon=True,
+                        ).start()
+                        transferred = True
+                    finally:
+                        if not transferred:
+                            upstream.close()
                 except (OSError, RuntimeError, ValueError):
                     client.close()
                     raise
@@ -165,6 +203,7 @@ def main() -> None:
     parser.add_argument("--listen-port", type=int, required=True)
     parser.add_argument("--upstream-ip", required=True)
     parser.add_argument("--upstream-port", type=int, required=True)
+    parser.add_argument("--source-ip", required=True)
     parser.add_argument("--capacity", type=int, required=True)
     parser.add_argument("--journal", type=Path, required=True)
     parser.add_argument("--installation", required=True)
@@ -181,7 +220,7 @@ def main() -> None:
     run((args.listen_ip, args.listen_port),
         (args.upstream_ip, args.upstream_port), args.capacity,
         args.journal, args.installation, args.generation,
-        args.journal_device, args.journal_inode, args.lifetime_seconds)
+        args.journal_device, args.journal_inode, args.source_ip, args.lifetime_seconds)
 
 
 if __name__ == "__main__":
