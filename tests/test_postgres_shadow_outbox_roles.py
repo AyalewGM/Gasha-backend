@@ -1480,6 +1480,19 @@ def test_restricted_worker_reads_only_verified_locked_case_history(claim_outbox)
             assert {table: intents.count(admin, table) for table in tables} == before
 
 
+def _grant_session_registration(schema_name, role):
+    from psycopg import sql
+
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_register_materializer_session(uuid) TO {}"
+        ).format(sql.Identifier(role)))
+        return admin.execute(
+            "SELECT binding_id FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+            (role,),
+        ).fetchone()["binding_id"]
+
+
 def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbox):
     from hashlib import sha256
 
@@ -1527,6 +1540,20 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
                 "ALTER TABLE security_audit_events ADD CONSTRAINT synthetic_audit_outage "
                 "CHECK (action <> 'alert.generate') NOT VALID"
             )
+        binding_a = _grant_session_registration(schema_name, roles["work_a"][0])
+        binding_b = _grant_session_registration(schema_name, roles["work_b"][0])
+        register = "SELECT shadow_register_materializer_session(%s) AS epoch"
+        with pytest.raises(InsufficientPrivilege, match="previously registered session"):
+            db.execute(complete, args)
+        with db.transaction(force_rollback=True):
+            assert db.execute(register, (binding_a,)).fetchone()["epoch"] == binding_a
+            with pytest.raises(InsufficientPrivilege, match="previously registered session"):
+                with db.transaction():
+                    db.execute(complete, args)
+        with pytest.raises(InsufficientPrivilege, match="previously registered session"):
+            db.execute(complete, args)
+        assert db.execute(register, (binding_a,)).fetchone()["epoch"] == binding_a
+        assert foreign.execute(register, (binding_b,)).fetchone()["epoch"] == binding_b
         with pytest.raises(InsufficientPrivilege):
             db.execute(complete, (*args[:-2], "0" * 64, digest))
         with pytest.raises(InsufficientPrivilege):
@@ -1728,7 +1755,11 @@ def test_restricted_atomic_writer_rechecks_expiry_after_real_group_lock_wait(cla
             "(uuid,uuid,text,text,text,text,text) TO {}"
         ).format(sql.Identifier(role)))
     grant_claim(schema_name, role)
+    binding = _grant_session_registration(schema_name, role)
     with connect("work_a") as worker, intents.alerts.connect(schema_name) as blocker:
+        assert worker.execute(
+            "SELECT shadow_register_materializer_session(%s) AS epoch", (binding,),
+        ).fetchone()["epoch"] == binding
         worker.execute("SET statement_timeout = '15s'")
         lease_seconds = 5 if expiry == "lease" else 60
         claim = worker.execute(CLAIM_SQL, (*claim_args()[:3], lease_seconds)).fetchone()
@@ -1842,8 +1873,12 @@ def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_o
         "evaluation_alerts", "analyst_case_events",
         "security_audit_events", "shadow_delivery_receipts",
     )
+    assert _grant_session_registration(schema_name, role) == binding
     worker = connect("work_a")
     try:
+        assert worker.execute(
+            "SELECT shadow_register_materializer_session(%s) AS epoch", (binding,),
+        ).fetchone()["epoch"] == binding
         with pytest.raises(InsufficientPrivilege):
             worker.execute(watchdog, (binding, 1))
         claim = worker.execute(CLAIM_SQL, (*claim_args()[:3], 60)).fetchone()
