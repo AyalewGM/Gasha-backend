@@ -159,7 +159,9 @@ class DedicatedMaterializerCheckout:
                         or identity["can_create"] is not False
                         or identity["untrusted_create"] is not False
                     ):
-                        raise ValueError(\n                            "dedicated materializer unsafe schema privileges or temporary objects"\n                        )
+                        raise ValueError(
+                            "dedicated materializer unsafe schema privileges or temporary objects"
+                        )
                     cursor.execute(
                         "SELECT shadow_register_materializer_session(%s) AS epoch",
                         (str(self._binding_id),),
