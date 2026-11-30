@@ -2184,3 +2184,100 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
         with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
             admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(operator_role)))
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(operator_role)))
+
+
+def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outbox):
+    from hashlib import sha256
+
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from gasha.cases.shadow_delivery_runtime import build_shadow_delivery_runtime
+    from gasha.domain.models import DecisionAction
+    from gasha.postgres_evaluations import AlertIntentPolicy
+
+    schema_name, connect, roles = claim_outbox
+    role = roles["work_a"][0]
+    principal = intents.alerts.principal()
+    configuration = AlertIntentPolicy("tenant-a", intents.alerts.ALERT_POLICY)
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    with intents.alerts.connect(schema_name) as admin:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        admin.execute(
+            """INSERT INTO shadow_materializer_authority
+               (binding_id, actor_ref, credential_digest, expires_at)
+               SELECT binding_id, %s, %s, %s FROM shadow_outbox_role_bindings
+               WHERE role_oid = %s::regrole::oid""",
+            (principal.audit_actor, digest, principal.expires_at, role),
+        )
+        for function in ("shadow_read_claimed_alert", "shadow_read_claimed_case_history"):
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION {}(uuid,uuid,text,text,text) TO {}"
+            ).format(sql.Identifier(function), sql.Identifier(role)))
+        admin.execute(sql.SQL(
+            "GRANT EXECUTE ON FUNCTION shadow_complete_claimed_alert"
+            "(uuid,uuid,text,text,text,text,text) TO {}"
+        ).format(sql.Identifier(role)))
+    grant_claim(schema_name, role)
+    binding = _grant_session_registration(schema_name, role)
+    with connect("work_a") as probe:
+        dsn = make_conninfo(probe.info.dsn, password=probe.info.password)
+
+    calls = 0
+
+    def revoked_after_claim():
+        nonlocal calls
+        calls += 1
+        if calls >= 4:
+            raise ValueError("verifier revoked after durable claim")
+        return principal
+
+    def build(credential, **kwargs):
+        return build_shadow_delivery_runtime(
+            configuration, credential, dsn=dsn, login=role, schema=schema_name,
+            binding_id=binding, **kwargs,
+        )
+
+    assert build(revoked_after_claim) is None
+    assert calls == 0
+    with pytest.raises(ValueError, match="enable flag"):
+        build(revoked_after_claim, enabled="true")
+    failing = build(revoked_after_claim, enabled=True)
+    assert failing is not None
+    with pytest.raises(ValueError, match="revoked after durable claim"):
+        failing.poll_once()
+    with intents.alerts.connect(schema_name) as admin:
+        first = admin.execute(
+            "SELECT event_id, state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+        ).fetchone()
+        assert first["state"] == "pending" and first["attempts"] == 1
+        for table in ("evaluation_alerts", "analyst_case_events", "shadow_delivery_receipts"):
+            assert intents.count(admin, table) == 0
+        assert admin.execute(
+            "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = %s", (role,),
+        ).fetchone()["n"] == 0
+    later = intents.alerts.event()
+    assert intents.score(schema_name, later).effective_action is DecisionAction.NO_ACTION_SHADOW
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(
+            "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1 second'"
+            " WHERE event_id = %s", (first["event_id"],),
+        )
+    running = build(lambda: principal, enabled=True)
+    assert running is not None
+    first_case = running.poll_once()
+    assert first_case is not None and running.poll_once() == first_case
+    assert running.poll_once() is None
+    with intents.alerts.connect(schema_name) as admin:
+        assert intents.count(admin, "evaluation_alerts") == 2
+        assert intents.count(admin, "analyst_case_events") == 1
+        assert intents.count(admin, "shadow_delivery_receipts") == 2
+        assert intents.count(admin, "shadow_evaluations") == 3
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE event_id = %s",
+            (first["event_id"],),
+        ).fetchone() == {"state": "delivered", "attempts": 2}
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-b'"
+        ).fetchone() == {"state": "pending", "attempts": 0}
