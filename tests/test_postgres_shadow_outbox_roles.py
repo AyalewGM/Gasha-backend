@@ -2220,13 +2220,17 @@ def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
 
 
 def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outbox):
+    import os
+    from dataclasses import replace
     from hashlib import sha256
 
-    from psycopg import sql
-    from psycopg.conninfo import make_conninfo
+    from psycopg import OperationalError, sql
     from psycopg.errors import CheckViolation, InsufficientPrivilege
 
-    from gasha.cases.shadow_delivery_runtime import build_shadow_delivery_runtime
+    from gasha.cases.shadow_delivery_runtime import (
+        MaterializerEndpoint,
+        build_shadow_delivery_runtime,
+    )
     from gasha.domain.models import DecisionAction
     from gasha.postgres_evaluations import AlertIntentPolicy
 
@@ -2260,7 +2264,11 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
     grant_claim(schema_name, role)
     binding = _grant_session_registration(schema_name, role)
     with connect("work_a") as probe:
-        dsn = make_conninfo(probe.info.dsn, password=probe.info.password)
+        endpoint = MaterializerEndpoint(
+            host=probe.info.host, port=probe.info.port, database=probe.info.dbname,
+            login=role, ca_file=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
+            password=probe.info.password,
+        )
         # Granting the dispatcher alone does not authorize an unregistered
         # direct login or expose the individual terminal SQL capabilities.
         with pytest.raises(InsufficientPrivilege):
@@ -2285,12 +2293,36 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(claim_outb
 
     def build(credential, **kwargs):
         return build_shadow_delivery_runtime(
-            configuration, credential, dsn=dsn, login=role, schema=schema_name,
+            configuration, credential, endpoint=endpoint, login=role, schema=schema_name,
             binding_id=binding, **kwargs,
         )
 
     assert build(revoked_after_claim) is None
     assert calls == 0
+    assert endpoint.password not in repr(endpoint)
+    with pytest.raises(ValueError, match="DSN forbidden"):
+        build(revoked_after_claim, enabled=True, dsn="host=untrusted")
+    with pytest.raises(ValueError, match="invalid protected materializer endpoint"):
+        replace(endpoint, host="localhost,untrusted")
+    with pytest.raises(ValueError, match="login mismatch"):
+        build_shadow_delivery_runtime(
+            configuration, revoked_after_claim, endpoint=replace(endpoint, login="wrong_role"),
+            login=role, schema=schema_name, binding_id=binding, enabled=True,
+        )
+    # The CI certificate has only DNS:localhost, not an IP SAN. Connecting
+    # to the same server by IP must fail before any ledger mutation.
+    wrong_name = build_shadow_delivery_runtime(
+        configuration, lambda: principal, endpoint=replace(endpoint, host="127.0.0.1"),
+        login=role, schema=schema_name, binding_id=binding, enabled=True,
+    )
+    assert wrong_name is not None
+    with pytest.raises(OperationalError):
+        wrong_name.poll_once()
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT state, attempts FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a'"
+        ).fetchone() == {"state": "pending", "attempts": 0}
+        assert intents.count(admin, "evaluation_alerts") == 0
     with pytest.raises(ValueError, match="enable flag"):
         build(revoked_after_claim, enabled="true")
     failing = build(revoked_after_claim, enabled=True)
