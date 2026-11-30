@@ -31,16 +31,17 @@ def _authority(db):
         raise ValueError("retirement observer requires fresh autocommit snapshots")
     allowed, tls = db.execute(
         """
-        SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE'),
-               COALESCE((SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), false)
+        SELECT pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'USAGE'),
+               COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl
+                         WHERE pid = pg_catalog.pg_backend_pid()), false)
         """
     ).fetchone()
     if allowed is not True or tls is not True:
         raise PermissionError("retirement observer authority unavailable")
     system_id, started = db.execute(
         """
-        SELECT system_identifier::text, pg_postmaster_start_time()
-        FROM pg_control_system()
+        SELECT system_identifier::text, pg_catalog.pg_postmaster_start_time()
+        FROM pg_catalog.pg_control_system()
         """
     ).fetchone()
     return system_id, started
@@ -56,9 +57,9 @@ def observe_backend(db, address: str, port: int, login: str, database: str):
     rows = db.execute(
         """
         SELECT a.pid, a.backend_start, a.usename, a.datname, s.ssl, a.backend_type
-        FROM pg_stat_activity a LEFT JOIN pg_stat_ssl s USING (pid)
-        WHERE a.client_addr = %s::inet AND a.client_port = %s
-          AND a.pid <> pg_backend_pid()
+        FROM pg_catalog.pg_stat_activity a LEFT JOIN pg_catalog.pg_stat_ssl s USING (pid)
+        WHERE a.client_addr = %s::pg_catalog.inet AND a.client_port = %s
+          AND a.pid <> pg_catalog.pg_backend_pid()
         """,
         (address, port),
     ).fetchall()
@@ -92,8 +93,8 @@ def observed_backend_absent(db, observation: BackendObservation) -> bool:
     return db.execute(
         """
         SELECT NOT EXISTS (
-            SELECT 1 FROM pg_stat_activity
-            WHERE pid = %s OR (client_addr = %s::inet AND client_port = %s)
+            SELECT 1 FROM pg_catalog.pg_stat_activity
+            WHERE pid = %s OR (client_addr = %s::pg_catalog.inet AND client_port = %s)
         )
         """,
         (observation.pid, observation.address, observation.port),
