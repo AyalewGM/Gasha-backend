@@ -1,0 +1,158 @@
+"""Real PostgreSQL/TLS proof for the separate physical admission candidate."""
+import os
+import select
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+import test_postgres_shadow_alert_intents as intents
+
+pytestmark = pytest.mark.skipif(not intents.alerts.DSN, reason="GASHA_TEST_POSTGRES_DSN not set")
+schema = intents.schema
+installation = intents.installation
+outbox = intents.outbox
+
+
+@contextmanager
+def _process(args, env=None):
+    with subprocess.Popen(
+        args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
+
+def _line(child):
+    assert select.select([child.stdout], [], [], 10)[0], "child readiness timeout"
+    line = child.stdout.readline().strip()
+    assert line, "child exited without readiness"
+    return line
+
+
+def _stop(child):
+    child.stdin.write("\n")
+    child.stdin.flush()
+    assert child.wait(timeout=10) == 0
+
+
+# Both subprocess clients deliberately stop before session registration.
+# A raw client holds a TLS-negotiation socket without presenting credentials.
+_RAW = """
+import os, socket, struct, sys
+with socket.create_connection(("127.0.0.1", int(os.environ["TEST_GATE_PORT"])), 5) as s:
+    s.sendall(struct.pack("!II", 8, 80877103))
+    assert s.recv(1) == b"S"
+    print("raw", flush=True)
+    sys.stdin.readline()
+"""
+_TLS = """
+import os, sys, psycopg
+from psycopg.conninfo import conninfo_to_dict
+p = conninfo_to_dict(os.environ["GASHA_TEST_POSTGRES_DSN"])
+p.update(host="localhost", hostaddr="127.0.0.1", port=os.environ["TEST_GATE_PORT"],
+         user=os.environ["TEST_GATE_LOGIN"], password=os.environ["TEST_GATE_PASSWORD"],
+         sslmode="verify-full", sslrootcert=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
+         connect_timeout=3, autocommit=True)
+with psycopg.connect(**p) as db:
+    print(db.info.backend_pid, flush=True)
+    sys.stdin.readline()
+"""
+_DENIED = """
+import os, socket, struct
+with socket.create_connection(("127.0.0.1", int(os.environ["TEST_GATE_PORT"])), 5) as s:
+    try:
+        s.sendall(struct.pack("!II", 8, 80877103))
+        assert s.recv(1) == b""
+    except ConnectionResetError:
+        pass
+print("denied", flush=True)
+"""
+
+
+def test_physical_gateway_caps_raw_and_authenticated_processes_before_registration(outbox):
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+
+    ca = os.environ.get("GASHA_TEST_POSTGRES_TLS_CA")
+    assert ca, "disposable PostgreSQL TLS must be configured"
+    params = conninfo_to_dict(intents.alerts.DSN)
+    from uuid import uuid4
+
+    login = "gasha_physical_" + uuid4().hex[:12]
+    password = uuid4().hex
+    event = intents.alerts.event()
+    intents.score(outbox, event)
+    tables = ("shadow_alert_intents", "shadow_alert_delivery")
+    with intents.alerts.connect(outbox) as admin:
+        before = [admin.execute(sql.SQL("SELECT * FROM {}").format(
+            sql.Identifier(table),
+        )).fetchall() for table in tables]
+    with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+            sql.Identifier(login), sql.Literal(password),
+        ))
+        try:
+            script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+            args = [
+                sys.executable, "-u", str(script), "--listen-ip", "127.0.0.1",
+                "--listen-port", "0", "--upstream-ip", "127.0.0.1",
+                "--upstream-port", str(params.get("port", 5432)), "--capacity", "2",
+            ]
+            with _process(args) as gate:
+                port = int(_line(gate))
+                env = dict(os.environ, TEST_GATE_PORT=str(port), TEST_GATE_LOGIN=login,
+                           TEST_GATE_PASSWORD=password)
+                with _process([sys.executable, "-u", "-c", _RAW], env) as raw, _process(
+                    [sys.executable, "-u", "-c", _TLS], env,
+                ) as tls:
+                    assert _line(raw) == "raw"
+                    pid = int(_line(tls))
+                    with _process([sys.executable, "-u", "-c", _DENIED], env) as excess:
+                        assert _line(excess) == "denied"
+                    # Scoring uses the independent connection path, not this gate.
+                    other = intents.alerts.event(tenant="tenant-b")
+                    intents.score(outbox, other, tenant="tenant-b")
+                    with intents.alerts.connect(outbox) as check:
+                        assert check.execute(
+                            "SELECT count(*) AS n FROM shadow_alert_delivery"
+                        ).fetchone()["n"] == 2
+                        for table, rows in zip(tables, before, strict=True):
+                            assert check.execute(sql.SQL(
+                                "SELECT * FROM {} WHERE tenant_id = 'tenant-a'"
+                            ).format(sql.Identifier(table))).fetchall() == rows
+                    _stop(tls)
+                    deadline = monotonic() + 5
+                    while admin.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = %s)", (pid,),
+                    ).fetchone()[0]:
+                        assert monotonic() < deadline, "old PostgreSQL backend not retired"
+                        sleep(0.02)
+                    # Allow the relay to observe the server EOF; no timer-based slot
+                    # reclamation exists in the implementation.
+                    deadline = monotonic() + 5
+                    while True:
+                        with _process([sys.executable, "-u", "-c", _TLS], env) as replacement:
+                            if select.select([replacement.stdout], [], [], 5)[0]:
+                                line = replacement.stdout.readline().strip()
+                                if line:
+                                    assert int(line) != pid
+                                    _stop(replacement)
+                                    break
+                        assert monotonic() < deadline, "physical slot not recovered"
+                        sleep(0.02)
+                    _stop(raw)
+        finally:
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
