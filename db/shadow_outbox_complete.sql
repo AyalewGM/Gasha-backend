@@ -506,3 +506,128 @@ $scope$;
 REVOKE ALL ON FUNCTION shadow_run_scoped_watchdog(uuid,integer) FROM PUBLIC;
 -- Default denied; no login or definer-role provisioning, runtime wiring,
 -- automatic scheduling, or signal-versus-commit guarantee in this script.
+
+-- Restricted orchestration boundary. A NULL event/token pair reaps at most
+-- one expired final lease; a non-NULL pair records failure of a live claim.
+-- The database derives attempt and tenant; no caller failure text or actor
+-- attribution is accepted. The existing terminal functions append the audit.
+CREATE FUNCTION shadow_recover_delivery(
+    p_event_id uuid, p_lease_token uuid,
+    p_policy_id text, p_policy_version text, p_policy_digest text,
+    p_actor_ref text, p_credential_digest text
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $recover$
+DECLARE
+    bound_tenant text;
+    bound_id uuid;
+    authority record;
+    target_event uuid;
+    attempt integer;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR current_setting('role') <> 'none'
+       OR (p_event_id IS NULL) <> (p_lease_token IS NULL)
+       OR p_policy_id IS NULL OR length(btrim(p_policy_id)) = 0
+       OR p_policy_version IS NULL OR length(btrim(p_policy_version)) = 0
+       OR p_policy_digest IS NULL OR p_policy_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid recovery request' USING ERRCODE = '42501';
+    END IF;
+    SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
+    FROM shadow_outbox_role_bindings b
+    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'recovery requires bound materializer login' USING ERRCODE = '42501';
+    END IF;
+    SELECT a.* INTO authority FROM shadow_materializer_authority a
+    WHERE a.binding_id = bound_id FOR SHARE;
+    IF NOT FOUND OR authority.actor_ref IS DISTINCT FROM p_actor_ref
+       OR authority.credential_digest IS DISTINCT FROM p_credential_digest
+       OR authority.expires_at <= clock_timestamp() THEN
+        RAISE EXCEPTION 'recovery credential binding denied' USING ERRCODE = '42501';
+    END IF;
+    PERFORM pg_stat_clear_snapshot();
+    IF NOT EXISTS (
+        SELECT 1 FROM shadow_materializer_sessions m
+        JOIN pg_stat_activity s ON s.pid = m.session_pid
+            AND s.backend_start = m.backend_started_at AND s.usesysid = m.role_oid
+        JOIN pg_roles r ON r.oid = m.role_oid
+        WHERE s.pid = pg_backend_pid() AND s.datname = current_database()
+          AND s.backend_type = 'client backend'
+          AND m.binding_id = bound_id AND m.role_oid = session_user::regrole::oid
+          AND m.registered_xid <> pg_current_xact_id()
+          AND r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+              OR r.rolcreatedb OR r.rolreplication OR r.rolinherit)
+          AND NOT EXISTS (SELECT 1 FROM pg_auth_members n WHERE n.member = m.role_oid)
+    ) THEN
+        RAISE EXCEPTION 'recovery requires previously registered session epoch'
+            USING ERRCODE = '42501';
+    END IF;
+
+    IF p_event_id IS NULL THEN
+        SELECT d.event_id INTO target_event
+        FROM shadow_alert_delivery d
+        JOIN shadow_alert_intents i USING (tenant_id, event_id)
+        JOIN evaluation_alert_policy_provenance p USING (tenant_id, event_id)
+        JOIN tenant_alert_policy_installations t
+          ON (t.tenant_id, t.policy_id, t.policy_version) =
+             (p.tenant_id, p.policy_id, p.policy_version)
+        WHERE d.tenant_id = bound_tenant AND d.state = 'pending'
+          AND d.attempts = 3 AND d.lease_token IS NOT NULL
+          AND d.lease_owner_binding_id IS NOT NULL
+          AND d.leased_until <= clock_timestamp() AND i.qualified
+          AND p.policy_id = p_policy_id AND p.policy_version = p_policy_version
+          AND p.content_digest = p_policy_digest
+          AND (p.content_digest, p.digest_schema, p.installation_ref) =
+              (t.content_digest, t.digest_schema, t.installation_ref)
+          AND i.intent_json->>'policy_id' = p.policy_id
+          AND i.intent_json->>'policy_version' = p.policy_version
+          AND i.intent_json->>'policy_digest' = p.content_digest
+          AND NOT EXISTS (
+              SELECT 1 FROM evaluation_alerts a
+              WHERE (a.tenant_id, a.event_id) = (d.tenant_id, d.event_id)
+          )
+        ORDER BY d.leased_until, d.event_id
+        LIMIT 1 FOR UPDATE OF d SKIP LOCKED;
+        IF NOT FOUND THEN
+            RETURN false;
+        END IF;
+        PERFORM shadow_reap_final_alert(
+            target_event, p_policy_id, p_policy_version, p_policy_digest);
+    ELSE
+        SELECT d.attempts INTO attempt FROM shadow_alert_delivery d
+        WHERE d.tenant_id = bound_tenant AND d.event_id = p_event_id
+          AND d.state = 'pending' AND d.lease_token = p_lease_token
+          AND d.lease_owner_binding_id = bound_id
+          AND d.leased_until > clock_timestamp()
+        FOR UPDATE;
+        IF NOT FOUND OR attempt NOT BETWEEN 1 AND 3 THEN
+            RAISE EXCEPTION 'recovery fence lost' USING ERRCODE = '55000';
+        END IF;
+        IF attempt = 3 THEN
+            PERFORM shadow_fail_final_alert(
+                p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+        ELSE
+            PERFORM shadow_retry_alert(
+                p_event_id, p_lease_token, p_policy_id, p_policy_version, p_policy_digest);
+        END IF;
+    END IF;
+    IF authority.expires_at <= clock_timestamp() THEN
+        RAISE EXCEPTION 'recovery authority expired' USING ERRCODE = '42501';
+    END IF;
+    RETURN true;
+END;
+$recover$;
+DO $recover$
+BEGIN
+    EXECUTE format(
+        'ALTER FUNCTION %I.shadow_recover_delivery(uuid,uuid,text,text,text,text,text) '
+        'SET search_path TO pg_catalog, %I, pg_temp',
+        current_schema(), current_schema());
+END;
+$recover$;
+REVOKE ALL ON FUNCTION shadow_recover_delivery(uuid,uuid,text,text,text,text,text) FROM PUBLIC;
+-- No runtime grant; separate external-verifier check before commit required.
