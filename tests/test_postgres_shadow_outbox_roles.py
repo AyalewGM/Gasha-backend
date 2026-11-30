@@ -1956,3 +1956,142 @@ def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_o
             connect("work_a")
     finally:
         worker.close()
+
+
+def test_scoped_watchdog_operator_and_session_epoch(claim_outbox):
+    """A real isolated operator login can signal only an owner-scoped binding."""
+    from hashlib import sha256
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege
+    from psycopg.rows import dict_row
+
+    schema_name, connect, roles = claim_outbox
+    principal = intents.alerts.principal()
+    digest = sha256(principal.credential_ref.encode()).hexdigest()
+    operator_role = "gasha_watch_" + uuid4().hex[:12]
+    password = uuid4().hex
+    scoped = "SELECT * FROM shadow_run_scoped_watchdog(%s,%s)"
+    register = "SELECT shadow_register_materializer_session(%s) AS epoch"
+
+    with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
+        admin.execute(sql.SQL(
+            "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+            "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+        ).format(sql.Identifier(operator_role), sql.Literal(password)))
+    try:
+        with intents.alerts.connect(schema_name) as admin:
+            for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+                admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+            binding = admin.execute(
+                """INSERT INTO shadow_materializer_authority
+                   (binding_id, actor_ref, credential_digest, expires_at)
+                   SELECT binding_id, %s, %s, %s FROM shadow_outbox_role_bindings
+                   WHERE role_oid = %s::regrole::oid RETURNING binding_id""",
+                (principal.audit_actor, digest, principal.expires_at, roles["work_a"][0]),
+            ).fetchone()["binding_id"]
+            foreign_binding = admin.execute(
+                "SELECT binding_id FROM shadow_outbox_role_bindings WHERE role_oid = %s::regrole::oid",
+                (roles["work_b"][0],),
+            ).fetchone()["binding_id"]
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                sql.Identifier(schema_name), sql.Identifier(operator_role),
+            ))
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION shadow_run_scoped_watchdog(uuid,integer) TO {}"
+            ).format(sql.Identifier(operator_role)))
+        with connect("work_a") as worker, connect("work_b") as foreign:
+            with pytest.raises(InsufficientPrivilege):
+                worker.execute(register, (binding,))
+            with intents.alerts.connect(schema_name) as admin:
+                for key in ("work_a", "work_b", "score_a", "peer_a"):
+                    admin.execute(sql.SQL(
+                        "GRANT EXECUTE ON FUNCTION shadow_register_materializer_session(uuid) TO {}"
+                    ).format(sql.Identifier(roles[key][0])))
+            with pytest.raises(InsufficientPrivilege):
+                worker.execute(register, (foreign_binding,))
+            with pytest.raises(InsufficientPrivilege):
+                foreign.execute(register, (binding,))
+            with connect("peer_a") as peer, connect("score_a") as scorer:
+                for sibling in (peer, scorer):
+                    with pytest.raises(InsufficientPrivilege):
+                        sibling.execute(register, (binding,))
+            with worker.transaction(force_rollback=True):
+                assert worker.execute(register, (binding,)).fetchone()["epoch"] == binding
+            with intents.alerts.connect(schema_name) as admin:
+                assert intents.count(admin, "shadow_materializer_sessions") == 0
+            assert worker.execute(register, (binding,)).fetchone()["epoch"] == binding
+            assert worker.execute(register, (binding,)).fetchone()["epoch"] == binding
+            pid = worker.info.backend_pid
+            with intents.alerts.connect(schema_name) as admin:
+                row = admin.execute(
+                    """SELECT m.session_pid, m.binding_id, m.role_oid = s.usesysid AS role_matches,
+                              m.backend_started_at = s.backend_start AS start_matches
+                       FROM shadow_materializer_sessions m JOIN pg_stat_activity s
+                         ON m.session_pid = s.pid"""
+                ).fetchone()
+                assert row == {"session_pid": pid, "binding_id": binding,
+                               "role_matches": True, "start_matches": True}
+                assert intents.count(admin, "shadow_materializer_sessions") == 1
+            with pytest.raises(InsufficientPrivilege):
+                worker.execute("SELECT * FROM shadow_materializer_sessions")
+            with pytest.raises(InsufficientPrivilege):
+                worker.execute("DELETE FROM shadow_materializer_sessions")
+            with pytest.raises(InsufficientPrivilege):
+                worker.execute(scoped, (binding, 1))
+
+            with psycopg.connect(
+                intents.alerts.DSN, user=operator_role, password=password,
+                autocommit=True, row_factory=dict_row,
+            ) as operator:
+                operator.execute(sql.SQL("SET search_path TO {}").format(
+                    sql.Identifier(schema_name),
+                ))
+                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                    operator.execute(scoped, (binding, 1))
+                with pytest.raises(InsufficientPrivilege):
+                    operator.execute("SELECT pg_terminate_backend(%s)", (pid,))
+                with pytest.raises(InsufficientPrivilege):
+                    operator.execute(
+                        "SELECT * FROM shadow_terminate_overdue_materializer(%s,%s)", (binding, 1),
+                    )
+                for table in ("shadow_materializer_sessions", "shadow_watchdog_operator_scope",
+                              "shadow_materializer_authority", "evaluation_alerts"):
+                    with pytest.raises(InsufficientPrivilege):
+                        operator.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
+                with intents.alerts.connect(schema_name) as admin:
+                    admin.execute(
+                        """INSERT INTO shadow_watchdog_operator_scope (operator_oid, binding_id)
+                           VALUES (%s::regrole::oid, %s)""", (operator_role, binding),
+                    )
+                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                    operator.execute(scoped, (foreign_binding, 1))
+                with pytest.raises(InsufficientPrivilege):
+                    operator.execute(register, (binding,))
+                # A current scope cannot terminate a healthy idle session.
+                assert operator.execute(scoped, (binding, 30)).fetchall() == []
+                assert worker.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                # Fence new logins first. The scoped operator drains this
+                # binding, never the unrelated tenant's live connection.
+                with intents.alerts.connect(schema_name) as admin:
+                    admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(
+                        sql.Identifier(roles["work_a"][0]),
+                    ))
+                assert operator.execute(scoped, (binding, 30)).fetchall() == [
+                    {"terminated_pid": pid, "terminated": True},
+                ]
+                with pytest.raises(psycopg.OperationalError):
+                    worker.execute("SELECT 1")
+                assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                assert operator.execute(scoped, (binding, 30)).fetchall() == []
+                with intents.alerts.connect(schema_name) as admin:
+                    admin.execute(
+                        "DELETE FROM shadow_watchdog_operator_scope WHERE binding_id = %s", (binding,),
+                    )
+                with pytest.raises(InsufficientPrivilege, match="operator scope denied"):
+                    operator.execute(scoped, (binding, 30))
+    finally:
+        with psycopg.connect(intents.alerts.DSN, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(operator_role)))
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(operator_role)))
