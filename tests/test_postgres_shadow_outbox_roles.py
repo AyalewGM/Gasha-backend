@@ -1732,6 +1732,39 @@ def test_restricted_atomic_materialization_create_reuse_and_rollback(claim_outbo
             checkout(fresh, epoch=binding_b).materialize(next_claim)
         assert opened[-1].closed
 
+        # Even a clean idle login with a temporary namespace is not a fresh
+        # mediator session. Reject it before registering or touching a claim.
+        def temporary_objects():
+            conn = connect("work_a")
+            opened.append(conn)
+            conn.execute("CREATE TEMP TABLE shadow_delivery_receipts (fake text)")
+            conn.autocommit = False
+            return conn
+
+        with pytest.raises(ValueError, match="unsafe schema privileges or temporary objects"):
+            checkout(temporary_objects).materialize(next_claim)
+        assert opened[-1].closed
+
+        # Object resolution is unsafe if either the worker or an unrelated
+        # runtime identity can create overloads in the protected schema.
+        for unsafe_role in (roles["work_a"][0], roles["work_b"][0]):
+            with intents.alerts.connect(schema_name) as admin:
+                admin.execute(sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                    sql.Identifier(schema_name), sql.Identifier(unsafe_role),
+                ))
+            try:
+                with pytest.raises(ValueError, match="unsafe schema privileges"):
+                    checkout(fresh).materialize(next_claim)
+                assert opened[-1].closed
+                with intents.alerts.connect(schema_name) as admin:
+                    assert intents.count(admin, "evaluation_alerts") == 1
+                    assert intents.count(admin, "shadow_delivery_receipts") == 1
+            finally:
+                with intents.alerts.connect(schema_name) as admin:
+                    admin.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM {}").format(
+                        sql.Identifier(schema_name), sql.Identifier(unsafe_role),
+                    ))
+
         def check_busy():
             with pytest.raises(MaterializerCheckoutBusy):
                 dedicated.materialize(next_claim)
