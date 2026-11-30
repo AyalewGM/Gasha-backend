@@ -8,13 +8,14 @@ runtime grants, or reusable session is introduced by this adapter.
 from __future__ import annotations
 
 from collections.abc import Callable
+from hashlib import sha256
 from threading import BoundedSemaphore
 from typing import Protocol
 from uuid import UUID
 
 from gasha.cases.evaluation_alerts import PostgresEvaluationAlertWriter, alert_policy_digest
 from gasha.cases.shadow_alert_worker import AlertClaim, PostgresShadowAlertWorker
-from gasha.postgres import Connection
+from gasha.postgres import Connection, Cursor
 from gasha.postgres_evaluations import AlertIntentPolicy
 from gasha.security.access import TrustedPrincipal
 
@@ -91,12 +92,29 @@ class DedicatedMaterializerCheckout:
     def poll_once(self, *, lease_seconds: int = 30) -> UUID | None:
         """Claim and commit before delivery, on an isolated registered session.
 
-        Failed delivery leaves the durable lease for recovery. Final-attempt
-        reaping and retry scheduling are not wired by this bounded poller.
+        Reap one expired final lease before claiming, and record live
+        failures only with freshly verified authority after rollback.
+        Uncertain or unauthorized recovery leaves the durable lease intact.
         """
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 300:
             raise ValueError("invalid materializer lease")
         return self._run(None, lease_seconds=lease_seconds)
+
+    def _recover(
+        self, cursor: Cursor, claim: AlertClaim | None, principal: TrustedPrincipal,
+    ) -> bool:
+        policy = self._configuration.policy
+        cursor.execute(
+            "SELECT shadow_recover_delivery(%s,%s,%s,%s,%s,%s,%s) AS recovered",
+            (str(claim.event_id) if claim else None,
+             str(claim.token) if claim else None,
+             policy.policy_id, policy.version, alert_policy_digest(policy),
+             principal.audit_actor, sha256(principal.credential_ref.encode()).hexdigest()),
+        )
+        row = cursor.fetchone()
+        if row is None or type(row["recovered"]) is not bool:
+            raise ValueError("invalid restricted recovery result")
+        return bool(row["recovered"])
 
     def _run(self, claim: AlertClaim | None, *, lease_seconds: int) -> UUID | None:
         if not self._slots.acquire(blocking=False):
@@ -138,6 +156,7 @@ class DedicatedMaterializerCheckout:
                 pinned_credential()
                 connection.commit()
                 self._require_idle(connection)
+                polling = claim is None
                 if claim is None:
                     policy = self._configuration.policy
                     with connection.cursor() as cursor:
@@ -146,6 +165,7 @@ class DedicatedMaterializerCheckout:
                         cursor.execute(
                             "SET LOCAL idle_in_transaction_session_timeout = '20000ms'", (),
                         )
+                        self._recover(cursor, None, principal)
                         cursor.execute(
                             "SELECT * FROM shadow_claim_alert(%s,%s,%s,%s)",
                             (policy.policy_id, policy.version, alert_policy_digest(policy),
@@ -161,9 +181,23 @@ class DedicatedMaterializerCheckout:
                         self._configuration.tenant_id,
                         UUID(str(row["event_id"])), UUID(str(row["lease_token"])),
                     )
-                return PostgresShadowAlertWorker(
-                    connection, self._configuration, pinned_credential,
-                ).materialize_restricted(claim)
+                try:
+                    return PostgresShadowAlertWorker(
+                        connection, self._configuration, pinned_credential,
+                    ).materialize_restricted(claim)
+                except Exception:
+                    if polling:
+                        # Never change the ledger on an uncertain/dirty connection
+                        # or under lost authority. The SQL dispatcher independently
+                        # requires the live owner fence and absence of alert effects.
+                        self._require_idle(connection)
+                        recovery_principal = pinned_credential()
+                        with connection.cursor() as cursor:
+                            if not self._recover(cursor, claim, recovery_principal):
+                                raise ValueError("live failure recovery did not transition")
+                        pinned_credential()
+                        connection.commit()
+                    raise
             finally:
                 # Never return a possibly contaminated or failed connection to
                 # a shared pool. Closing also discards any uncommitted work.
