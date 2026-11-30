@@ -92,10 +92,10 @@ print("denied", flush=True)
 """
 
 
-def _provision(journal, upstream_port, capacity):
+def _provision(journal, upstream_port, capacity, target="127.0.0.1", source="127.0.0.1"):
     installation, generation = str(uuid4()), str(uuid4())
     header = (
-        f"v3 {installation} {generation} 127.0.0.1 {upstream_port} 127.0.0.1 {capacity}\n"
+        f"v3 {installation} {generation} {target} {upstream_port} {source} {capacity}\n"
     ).encode()
     journal.write_bytes(header)
     journal.chmod(0o600)
@@ -104,7 +104,7 @@ def _provision(journal, upstream_port, capacity):
         "--installation", installation, "--generation", generation,
         "--journal-device", str(identity.st_dev), "--journal-inode", str(identity.st_ino),
     ]
-    return header, [*options, "--source-ip", "127.0.0.1"]
+    return header, [*options, "--source-ip", source]
 
 
 def _reserved_ports(journal, header):
@@ -320,6 +320,13 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
     observe = observer["observe_backend"]
     absent = observer["observed_backend_absent"]
     params = conninfo_to_dict(intents.alerts.DSN)
+    # CI pins a direct route, not a published port which may rewrite tuples.
+    target = os.environ.get("GASHA_TEST_PG_DIRECT_TARGET")
+    source = os.environ.get("GASHA_TEST_PG_DIRECT_SOURCE")
+    assert bool(target) == bool(source), "incomplete direct route configuration"
+    upstream_port = 5432 if target else params.get("port", 5432)
+    target = target or "127.0.0.1"
+    source = source or "127.0.0.1"
     login = "gasha_retire_" + uuid4().hex[:12]
     password = uuid4().hex
     tls_options = {"sslmode": "verify-full", "sslrootcert": ca, "connect_timeout": 3}
@@ -330,12 +337,12 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
         ))
         try:
             journal = tmp_path / "admission.state"
-            header, identity = _provision(journal, params.get("port", 5432), 1)
+            header, identity = _provision(journal, upstream_port, 1, target, source)
             args = [
                 sys.executable, "-u", str(scripts / "shadow_physical_admission.py"),
                 "--listen-ip", "127.0.0.1", "--listen-port", "0",
-                "--upstream-ip", "127.0.0.1", "--upstream-port",
-                str(params.get("port", 5432)), "--capacity", "1",
+                "--upstream-ip", target, "--upstream-port",
+                str(upstream_port), "--capacity", "1",
                 "--journal", str(journal), *identity,
             ]
             with _process(args) as gate:
@@ -345,10 +352,23 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                     pid = int(_line(tls))
                     # Capture route from the durable gateway journal, not the
                     # materializer-reported PID. Compare the PID only afterwards.
-                    address = "127.0.0.1"
+                    address = source
                     [port] = _reserved_ports(journal, header)
                     database = admin.info.dbname
+                    # Independent server-side equality assertion for this
+                    # unique test login; never substitute its tuple as input.
+                    server_routes = admin.execute(
+                        "SELECT host(client_addr), client_port FROM pg_stat_activity "
+                        "WHERE usename = %s AND datname = %s",
+                        (login, database),
+                    ).fetchall()
+                    assert server_routes == [(address, port)], "direct route translated or ambiguous"
                     pin = observe(admin, address, port, login, database)
+                    with pytest.raises(ValueError, match="not observed"):
+                        observe(admin, address, port % 65535 + 1, login, database)
+                    wrong_address = "127.0.0.2" if address != "127.0.0.2" else "127.0.0.3"
+                    with pytest.raises(ValueError, match="not observed"):
+                        observe(admin, wrong_address, port, login, database)
                     assert pin.pid == pid
                     assert absent(admin, pin) is False
                     with pytest.raises(TypeError, match="invalid backend observation"):
@@ -413,3 +433,53 @@ def test_physical_gateway_rejects_malformed_route_journal(tmp_path, suffix):
     )
     assert result.returncode != 0 and not result.stdout
     assert journal.read_bytes() == header + suffix
+
+# Inject one reported port collision after an actual bind, before connect.
+_COLLISION_GATE = """
+import runpy, socket, sys
+original = socket.socket
+calls = 0
+
+class CollisionSocket(original):
+    def getsockname(self):
+        global calls
+        actual = super().getsockname()
+        calls += 1
+        if calls == 2:
+            return actual[0], 1
+        return actual
+
+socket.socket = CollisionSocket
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_physical_gateway_rejects_port_collision_without_stopping_listener(tmp_path):
+    from psycopg.conninfo import conninfo_to_dict
+
+    upstream_port = conninfo_to_dict(intents.alerts.DSN).get("port", 5432)
+    journal = tmp_path / "admission.state"
+    header, identity = _provision(journal, upstream_port, 2)
+    original = header + b"1\n"
+    journal.write_bytes(original)
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+    args = [
+        sys.executable, "-u", "-c", _COLLISION_GATE, str(script),
+        "--listen-ip", "127.0.0.1", "--listen-port", "0",
+        "--upstream-ip", "127.0.0.1", "--upstream-port", str(upstream_port),
+        "--capacity", "2", "--journal", str(journal), *identity,
+    ]
+    with _process(args) as gate:
+        env = dict(os.environ, TEST_GATE_PORT=_line(gate))
+        with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+            assert _line(denied) == "denied"
+        assert gate.poll() is None and journal.read_bytes() == original
+        with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
+            assert _line(raw) == "raw"
+            ports = _reserved_ports(journal, header)
+            assert len(ports) == 2 and ports[0] == 1 and ports[1] != 1
+            with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                assert _line(denied) == "denied"
+            _stop(raw)
+        assert _reserved_ports(journal, header) == ports
