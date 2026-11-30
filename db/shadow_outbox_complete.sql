@@ -435,6 +435,7 @@ REVOKE ALL ON FUNCTION shadow_register_materializer_session(uuid) FROM PUBLIC;
 CREATE TABLE shadow_watchdog_operator_scope (
     operator_oid oid NOT NULL,
     binding_id uuid NOT NULL,
+    max_age_seconds integer NOT NULL CHECK (max_age_seconds BETWEEN 1 AND 30),
     PRIMARY KEY (operator_oid, binding_id)
 );
 ALTER TABLE shadow_watchdog_operator_scope ENABLE ROW LEVEL SECURITY;
@@ -447,9 +448,10 @@ SET search_path = pg_catalog, pg_temp
 AS $scope$
 DECLARE
     login_oid oid := session_user::regrole::oid;
+    installed_max_age integer;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM shadow_watchdog_operator_scope o
+    SELECT o.max_age_seconds INTO installed_max_age
+        FROM shadow_watchdog_operator_scope o
         JOIN pg_roles r ON r.oid = o.operator_oid
         JOIN shadow_outbox_role_bindings b ON b.binding_id = o.binding_id
         WHERE o.operator_oid = login_oid AND o.binding_id = p_binding_id
@@ -459,12 +461,15 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = login_oid)
           AND NOT EXISTS (
               SELECT 1 FROM shadow_outbox_role_bindings w WHERE w.role_oid = login_oid
-          )
-    ) THEN
-        RAISE EXCEPTION 'watchdog operator scope denied' USING ERRCODE = '42501';
+          );
+    IF NOT FOUND OR p_max_age_seconds IS DISTINCT FROM installed_max_age THEN
+        RAISE EXCEPTION 'watchdog operator scope or installed deadline denied'
+            USING ERRCODE = '42501';
     END IF;
+    -- The caller may assert the installed deadline but never select it.
+    -- The check is not an atomic barrier against concurrent scope revocation.
     RETURN QUERY SELECT w.terminated_pid, w.terminated
-    FROM shadow_terminate_overdue_materializer(p_binding_id, p_max_age_seconds) w;
+    FROM shadow_terminate_overdue_materializer(p_binding_id, installed_max_age) w;
 END;
 $scope$;
 DO $scope$
