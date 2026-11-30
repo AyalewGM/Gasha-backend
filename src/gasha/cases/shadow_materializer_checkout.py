@@ -134,9 +134,17 @@ class DedicatedMaterializerCheckout:
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT session_user::text AS login, current_user::text AS effective, "
-                        "current_setting('role') AS role_setting, "
-                        "current_schemas(false) AS schemas",
-                        (),
+                        "pg_catalog.current_setting('role') AS role_setting, "
+                        "pg_catalog.current_schemas(false) AS schemas, "
+                        "pg_catalog.pg_my_temp_schema() AS temp_schema, "
+                        "pg_catalog.has_schema_privilege(session_user, %s, 'CREATE') "
+                        "AS can_create, "
+                        "EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n "
+                        "CROSS JOIN LATERAL pg_catalog.aclexplode("
+                        "COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a "
+                        "WHERE n.nspname = %s AND a.privilege_type = 'CREATE' "
+                        "AND a.grantee <> n.nspowner) AS untrusted_create",
+                        (self._schema, self._schema),
                     )
                     identity = cursor.fetchone()
                     if (
@@ -146,6 +154,12 @@ class DedicatedMaterializerCheckout:
                         or identity["schemas"] != [self._schema]
                     ):
                         raise ValueError("dedicated materializer database identity mismatch")
+                    if (
+                        identity["temp_schema"] != 0
+                        or identity["can_create"] is not False
+                        or identity["untrusted_create"] is not False
+                    ):
+                        raise ValueError(\n                            "dedicated materializer unsafe schema privileges or temporary objects"\n                        )
                     cursor.execute(
                         "SELECT shadow_register_materializer_session(%s) AS epoch",
                         (str(self._binding_id),),
