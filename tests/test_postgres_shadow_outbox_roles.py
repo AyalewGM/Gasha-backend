@@ -1917,16 +1917,17 @@ def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_o
             # Retirement must not erase a live epoch from watchdog selection.
             from psycopg.errors import ObjectNotInPrerequisiteState
 
-            with pytest.raises(ObjectNotInPrerequisiteState, match="fence materializer"):
+            with pytest.raises(ObjectNotInPrerequisiteState, match="fence materializer"), operator.transaction():
                 operator.execute(
                     "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
                 )
             with connect("work_a") as stale, connect("peer_a") as survivor:
                 stale_pid = stale.info.backend_pid
                 operator.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+                operator.commit()
                 with pytest.raises(OperationalError):
                     connect("work_a")
-                with pytest.raises(ObjectNotInPrerequisiteState, match="drain materializer"):
+                with pytest.raises(ObjectNotInPrerequisiteState, match="drain materializer"), operator.transaction():
                     operator.execute(
                         "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s", (binding,),
                     )
@@ -1944,7 +1945,7 @@ def test_operator_watchdog_terminates_only_target_and_rolls_back_effects(claim_o
             # new binding ID or tenant is rejected by the lifecycle guard.
             operator.execute(sql.SQL("ALTER ROLE {} LOGIN").format(sql.Identifier(role)))
             try:
-                with pytest.raises(ObjectNotInPrerequisiteState, match="fresh login identity"):
+                with pytest.raises(ObjectNotInPrerequisiteState, match="fresh login identity"), operator.transaction():
                     operator.execute(
                         """INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)
                            VALUES (%s::regrole::oid, 'tenant-b', 'materializer')""", (role,),
