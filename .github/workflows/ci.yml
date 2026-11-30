@@ -204,6 +204,28 @@ jobs:
                       raise
                   time.sleep(1)
           PY
+      - name: Pin disposable direct PostgreSQL observer test route
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          # A published localhost port may translate the gateway source tuple.
+          # Use the direct connected Docker route, with no fallback.
+          export PG_ROUTE_TARGET="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$POSTGRES_CONTAINER")"
+          python - <<'PY'
+          import ipaddress
+          import json
+          import os
+          import subprocess
+          target = str(ipaddress.IPv4Address(os.environ["PG_ROUTE_TARGET"]))
+          routes = json.loads(subprocess.check_output(["ip", "-j", "route", "get", target]))
+          assert len(routes) == 1 and "gateway" not in routes[0], routes
+          source = str(ipaddress.IPv4Address(routes[0]["prefsrc"]))
+          assert source != target and not ipaddress.IPv4Address(source).is_loopback
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"GASHA_TEST_PG_DIRECT_TARGET={target}\nGASHA_TEST_PG_DIRECT_SOURCE={source}\n")
+          print("Disposable direct route pinned:", source, target)
+          PY
       - name: Record PostgreSQL version
         run: |
           python - <<'PY'
