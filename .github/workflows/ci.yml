@@ -173,6 +173,20 @@ jobs:
           assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
           print("Protected worker namespace: two executed tests, zero skips/failures")
           PY
+      - name: Execute fixed synthetic worker service launch contract
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-worker-service.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_worker_service.py
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 5
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Fixed synthetic worker service: five executed tests, zero skips/failures")
+          PY
       - name: Provision disposable PostgreSQL TLS identity
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
