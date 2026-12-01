@@ -434,6 +434,20 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                             observe(restricted, address, port, login, database)
                         with pytest.raises(PermissionError, match="authority unavailable"):
                             absent(restricted, pin)
+                    # A privileged encrypted connection is not necessarily an
+                    # independently authenticated observer. Require verify-full.
+                    for mode in ("require", "verify-ca"):
+                        with psycopg.connect(
+                            intents.alerts.DSN, autocommit=True,
+                            **(tls_options | {"sslmode": mode}),
+                        ) as unverified:
+                            assert unverified.execute(
+                                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                            ).fetchone() == (True,)
+                            with pytest.raises(PermissionError, match="hostname-verified TLS"):
+                                observe(unverified, address, port, login, database)
+                            with pytest.raises(PermissionError, match="hostname-verified TLS"):
+                                absent(unverified, pin)
                     with (
                         psycopg.connect(intents.alerts.DSN, **tls_options) as transaction,
                         pytest.raises(ValueError, match="autocommit"),
