@@ -503,7 +503,7 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                             ],
                             "login": login, "database": database,
                             "expected_server": [pin.system_id, pin.postmaster_started.isoformat()],
-                        }) + "\\n")
+                        }) + "\n")
                         owner.stdin.flush()
                         assert _line(owner) == "live"
                         # Ensure the authenticated backend identity did not
