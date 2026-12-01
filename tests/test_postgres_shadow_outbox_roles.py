@@ -2531,9 +2531,10 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
     import socket
     import sys
 
+    from test_postgres_shadow_physical_admission import _line, _process, _provision, _reserved_ports
+
     from gasha.cases import shadow_worker_transport
     from gasha.cases.shadow_delivery_runtime import build_protected_shadow_delivery_runtime
-    from test_postgres_shadow_physical_admission import _line, _process, _provision, _reserved_ports
 
     gate_dir = tmp_path / "worker-gate"
     gate_dir.mkdir()
@@ -2551,11 +2552,17 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from shadow_physical_admission import run
 class Witness:
+    def __init__(self):
+        self.header = Path(sys.argv[5]).read_bytes()
+        self.evidence = Path(sys.argv[2])
     def check(self, state, count):
-        assert count == 0
+        history = self.evidence.read_bytes() if self.evidence.exists() else b""
+        assert state == self.header + history
+        assert count == len(history.splitlines())
     def append(self, state, record, count):
-        with Path(sys.argv[2]).open("ab") as file:
-            file.write(record)
+        self.check(state, count)
+        with self.evidence.open("ab") as file:
+            assert file.write(record) == len(record)
 run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
     Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
     int(sys.argv[9]), "127.0.0.1", 30, witness=Witness(), worker_uid=int(sys.argv[10]))
@@ -2572,6 +2579,8 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
             schema=schema_name, binding_id=binding, gateway_route=route, enabled=True,
         )
 
+    upstream_ports = []
+
     def inspect_protected_connect(*args, **kwargs):
         assert kwargs["hostaddr"] == "127.0.0.1"
         assert kwargs["host"] == endpoint.host
@@ -2584,6 +2593,9 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
             assert connection.execute(
                 "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
             ).fetchone()["ssl"] is True
+            upstream_ports.append(connection.execute(
+                "SELECT inet_client_port() AS port"
+            ).fetchone()["port"])
             connection.rollback()
         except BaseException:
             connection.close()
@@ -2605,17 +2617,29 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
             with monkeypatch.context() as tls:
                 tls.setattr(psycopg, "connect", inspect_protected_connect)
                 assert protected.reap_once() is False
-            assert len(_reserved_ports(journal, header)) == 1
+            assert len(upstream_ports) == 1
+            assert _reserved_ports(journal, header) == upstream_ports
+            assert journal.read_bytes() == header + evidence.read_bytes()
+            assert gate.poll() is None, "gateway exited after successful TLS checkout"
             wrong_host = protected_build(replace(endpoint, host="wrong.invalid"))
             assert wrong_host is not None
-            with pytest.raises(OperationalError):
+            # A generic transport failure (including a dead gateway) cannot
+            # satisfy this negative. libpq must reach the server certificate.
+            with pytest.raises(
+                OperationalError,
+                match=r'server certificate .* does not match host name "wrong\.invalid"',
+            ):
                 wrong_host.reap_once()
-            assert len(_reserved_ports(journal, header)) == 2
-            assert journal.read_bytes() == header + evidence.read_bytes()
+            assert gate.poll() is None, f"gateway exited with status {gate.returncode}"
+            ports = _reserved_ports(journal, header)
+            assert len(ports) == 2 and ports[0] == upstream_ports[0]
+            retained = journal.read_bytes()
+            assert retained == header + evidence.read_bytes()
         # No gateway available: fail rather than use the still-live direct DB.
+        assert clean.reap_once() is False
         with pytest.raises(OperationalError):
             protected.reap_once()
-        assert len(_reserved_ports(journal, header)) == 2
+        assert journal.read_bytes() == retained == header + evidence.read_bytes()
 
     # Fail the snapshot context's exit after a real authenticated restricted
     # connection has been created, before checkout owns or registers it.
