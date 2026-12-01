@@ -82,6 +82,40 @@ CREATE TRIGGER validate_route_seed
     BEFORE INSERT ON gasha_physical_witness.reservations
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_seed();
 
+-- Dedicated witness logins have no role memberships or raw witness object
+-- privileges. Deny even NOINHERIT memberships: SET ROLE may still be possible.
+-- This is a point-in-time database check, not a deployment-wide grant manifest
+-- or a substitute for fencing concurrent administrator changes.
+CREATE FUNCTION gasha_physical_witness.restricted_login(p_oid oid)
+RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.oid = p_oid AND r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                   OR r.rolreplication OR r.rolbypassrls)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid
+          )
+          AND NOT pg_catalog.has_schema_privilege(r.oid, 'gasha_physical_witness', 'CREATE')
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.bindings',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.reservations',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.bindings', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.reservations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.restricted_login(oid) FROM PUBLIC;
+
 -- A separately authorized provisioning login receives only this function, not
 -- raw INSERT or owner membership. Binding and canonical seed commit together.
 -- External protected provisioning must first prove physical route drainage.
@@ -96,11 +130,23 @@ DECLARE
 BEGIN
     SELECT r.oid INTO v_oid
     FROM pg_catalog.pg_roles r
-    WHERE r.rolname = p_login AND r.rolcanlogin
-      AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
-               OR r.rolreplication OR r.rolbypassrls)
-      AND r.rolname <> session_user
-      AND NOT pg_catalog.pg_has_role(r.oid, current_user, 'MEMBER');
+    WHERE r.rolname = p_login AND r.rolname <> session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
+          'EXECUTE'
+      )
+      AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_roles caller
+          WHERE caller.rolname = session_user
+            AND gasha_physical_witness.restricted_login(caller.oid)
+            AND NOT pg_catalog.has_function_privilege(
+                caller.oid, 'gasha_physical_witness.latest(uuid,uuid)', 'EXECUTE'
+            )
+            AND NOT pg_catalog.has_function_privilege(
+                caller.oid, 'gasha_physical_witness.append(uuid,uuid,integer,text,text)', 'EXECUTE'
+            )
+      );
     IF NOT FOUND THEN
         RAISE EXCEPTION 'invalid witness gateway login' USING ERRCODE = '42501';
     END IF;
@@ -132,6 +178,11 @@ BEGIN
         SELECT 1 FROM gasha_physical_witness.bindings b
         JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
         WHERE r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
+          'EXECUTE'
+      )
           AND b.installation = p_installation AND b.generation = p_generation
     ) THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
@@ -161,6 +212,11 @@ BEGIN
     FROM gasha_physical_witness.bindings b
     JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
     WHERE r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
+          'EXECUTE'
+      )
       AND b.installation = p_installation AND b.generation = p_generation
     FOR UPDATE OF b;
     IF NOT FOUND THEN
