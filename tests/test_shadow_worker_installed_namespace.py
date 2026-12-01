@@ -31,10 +31,10 @@ def test_protected_supervisor_uses_only_protected_two_slot_factory(monkeypatch):
     configuration, credential, endpoint = object(), object(), object()
     route = WorkerGatewayRoute(15432, 62002)
     binding = uuid4()
-    kwargs = dict(
-        endpoint=endpoint, gateway_route=route, login="worker",
-        schema="shadow", binding_id=binding,
-    )
+    kwargs = {
+        "endpoint": endpoint, "gateway_route": route, "login": "worker",
+        "schema": "shadow", "binding_id": binding,
+    }
     assert supervisor.build_protected_shadow_delivery_supervisor(
         configuration, credential, **kwargs,
     ) is None
@@ -147,10 +147,12 @@ with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.arg
 """
             worker_args = [
                 "unshare", "--net", "--", "sh", "-eu", "-c",
-                'ip link set lo up; uid="$1"; gid="$2"; shift 2; '
-                'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups '
-                '--no-new-privs --bounding-set=-all --inh-caps=-all '
-                '--ambient-caps=-all "$@"',
+                (
+                    'ip link set lo up; uid="$1"; gid="$2"; shift 2; '
+                    'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups '
+                    '--no-new-privs --bounding-set=-all --inh-caps=-all '
+                    '--ambient-caps=-all "$@"'
+                ),
                 "gasha-netns", str(worker_uid), str(worker_gid),
             ]
             worker_args += [
