@@ -7,6 +7,8 @@ prove process death, or authorize journal reclamation.
 """
 from __future__ import annotations
 
+import os
+import select
 import sys
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
@@ -88,3 +90,154 @@ def local_inventory(target: str, port: int, source: str) -> tuple[SocketObservat
         Path("/proc/net/tcp6").read_text(encoding="ascii"),
         target, port, source,
     )
+
+
+class BackendProcessPin:
+    """Live, local kernel process handle; never a serializable release token.
+
+    The protected owner must supply the independently authenticated backend
+    PID in the server PID namespace, the pinned postmaster's host PID and
+    the exact durable gateway route. This helper does not authenticate those
+    inputs or authorize release. It must execute in the server host PID
+    namespace with access to the server's proc entries.
+    """
+
+    def __init__(self, backend_fd: int, postmaster_fd: int):
+        self._backend_fd = backend_fd
+        self._postmaster_fd = postmaster_fd
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self) -> None:
+        for name in ("_backend_fd", "_postmaster_fd"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                setattr(self, name, -1)
+                os.close(fd)
+
+    def exited(self) -> bool:
+        """Observe the original process, not a possibly recycled numeric PID."""
+        if min(self._backend_fd, self._postmaster_fd) < 0:
+            raise ValueError("closed backend process pin")
+        if _exited(self._postmaster_fd):
+            raise ValueError("postmaster incarnation lost")
+        result = _exited(self._backend_fd)
+        if _exited(self._postmaster_fd):
+            raise ValueError("postmaster incarnation lost")
+        return result
+
+
+def _exited(fd: int) -> bool:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    events = poller.poll(0)
+    if not events:
+        return False
+    if any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in events):
+        raise OSError("invalid process handle")
+    if not any(flags & select.POLLIN for _, flags in events):
+        raise OSError("unknown process handle state")
+    return True
+
+
+def _status(pid: int) -> dict[str, str]:
+    return dict(
+        line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+        if ":" in line
+    )
+
+
+def _children(pid: int) -> list[int]:
+    return [int(value) for value in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+
+def _matches_child(pid: int, parent: int, backend_pid: int) -> bool:
+    try:
+        status = _status(pid)
+        return (
+            int(status["PPid"]) == parent
+            and int(status["NSpid"].split()[-1]) == backend_pid
+            and os.readlink(f"/proc/{pid}/ns/pid") == os.readlink(f"/proc/{parent}/ns/pid")
+            and os.readlink(f"/proc/{pid}/ns/net") == os.readlink(f"/proc/{parent}/ns/net")
+        )
+    except FileNotFoundError:
+        return False
+
+
+def _owned_route_inode(
+    pid: int, target: str, target_port: int, source: str, source_port: int,
+) -> str:
+    # Only a live established socket with a nonzero inode owned by this
+    # process is eligible. TIME_WAIT/absence and unowned sockets are not.
+    matches = []
+    for version, name in ((4, "tcp"), (6, "tcp6")):
+        table = Path(f"/proc/{pid}/net/{name}").read_text(encoding="ascii")
+        observations = parse_tcp_table(table, version)
+        for row, line in zip(observations, table.splitlines()[1:], strict=True):
+            if row == SocketObservation(target, target_port, source, source_port, 1):
+                matches.append(line.split()[9])
+    if len(matches) != 1 or not matches[0].isdigit() or int(matches[0]) <= 0:
+        raise ValueError("exact live backend socket not observed")
+    inode = matches[0]
+    for path in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            if os.readlink(path) == f"socket:[{inode}]":
+                return inode
+        except FileNotFoundError:
+            continue
+    raise ValueError("exact live socket not owned by backend")
+
+
+def pin_backend_process(
+    postmaster_host_pid: int, backend_pid: int, target: str, target_port: int,
+    source: str, source_port: int,
+) -> BackendProcessPin:
+    """Bind a live process handle to the independently observed exact socket.
+
+    Reject an unknown namespace, missing/ambiguous child, incorrect socket,
+    inaccessible proc entries, or any exit during capture. The caller must
+    independently revalidate PostgreSQL identity after capture and prevent
+    route reuse while this evidence is outstanding. This is one prerequisite
+    for retirement, not a gateway accounting or activation mechanism.
+    """
+    if (
+        type(postmaster_host_pid) is not int or postmaster_host_pid <= 0
+        or type(backend_pid) is not int or backend_pid <= 0
+        or str(IPv4Address(target)) != target or str(IPv4Address(source)) != source
+        or any(type(port) is not int or not 1 <= port <= 65535
+               for port in (target_port, source_port))
+    ):
+        raise ValueError("invalid backend process route")
+    parent_fd = os.pidfd_open(postmaster_host_pid)
+    backend_fd = -1
+    try:
+        if _exited(parent_fd):
+            raise ValueError("postmaster incarnation lost")
+        matches = [
+            pid for pid in _children(postmaster_host_pid)
+            if _matches_child(pid, postmaster_host_pid, backend_pid)
+        ]
+        if len(matches) != 1:
+            raise ValueError("exact postmaster child not observed")
+        pid = matches[0]
+        backend_fd = os.pidfd_open(pid)
+        if _exited(backend_fd) or not _matches_child(pid, postmaster_host_pid, backend_pid):
+            raise ValueError("backend incarnation lost")
+        inode = _owned_route_inode(pid, target, target_port, source, source_port)
+        if (
+            _owned_route_inode(pid, target, target_port, source, source_port) != inode
+            or not _matches_child(pid, postmaster_host_pid, backend_pid)
+            or _exited(backend_fd) or _exited(parent_fd)
+        ):
+            raise ValueError("backend incarnation lost")
+        result = BackendProcessPin(backend_fd, parent_fd)
+        backend_fd = parent_fd = -1
+        return result
+    finally:
+        for fd in (backend_fd, parent_fd):
+            if fd >= 0:
+                os.close(fd)
