@@ -1,0 +1,183 @@
+"""Fixed owner-installed launcher for the synthetic-only shadow worker.
+
+Not an installer or credential issuer. The owner must provision the dedicated
+non-login account, root-owned immutable application/venv and provider, and
+independent gateway/database controls. No activation marker is shipped.
+"""
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import grp
+import os
+import pwd
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from threading import Event
+
+_ROOT = Path("/opt/gasha-shadow")
+_ENTRY = _ROOT / "scripts/shadow_worker_service.py"
+_NAMESPACE = _ROOT / "scripts/shadow_worker_namespace.sh"
+_PYTHON = _ROOT / "venv/bin/python"
+_CONFIG = Path("/etc/gasha/shadow-worker")
+_MARKER = _CONFIG / "synthetic-enabled"
+_PROVIDER = _CONFIG / "provider.py"
+_RUN = Path("/run/gasha-shadow-worker")
+_ACCOUNT = "gasha-shadow-worker"
+
+
+def _protected_path(path: Path, *, directory: bool = False) -> None:
+    # All ancestors, including the final node, must be root-owned and not
+    # writable by the service identity. Never accept symlinks/hardlinked files.
+    if not path.is_absolute():
+        raise PermissionError("absolute installed path required")
+    for node in (*reversed(path.parents), path):
+        info = node.lstat()
+        is_directory = node != path or directory
+        if (
+            info.st_uid != 0 or info.st_mode & 0o022
+            or (is_directory and not stat.S_ISDIR(info.st_mode))
+            or (not is_directory and (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            ))
+        ):
+            raise PermissionError("unprotected installed worker path")
+
+
+def _enabled() -> bool:
+    try:
+        _MARKER.lstat()
+    except FileNotFoundError:
+        return False
+    _protected_path(_MARKER)
+    with _MARKER.open("rb") as marker:
+        if marker.read(64) != b"synthetic-shadow-v1\n":
+            raise PermissionError("invalid synthetic activation marker")
+    return True
+
+
+def _identity() -> tuple[int, int]:
+    account = pwd.getpwnam(_ACCOUNT)
+    group = grp.getgrnam(_ACCOUNT)
+    if (
+        not 0 < account.pw_uid < 2**32 - 1
+        or not 0 < account.pw_gid < 2**32 - 1
+        or account.pw_gid != group.gr_gid
+        or account.pw_shell not in {"/usr/sbin/nologin", "/sbin/nologin"}
+    ):
+        raise PermissionError("dedicated non-login worker account required")
+    return account.pw_uid, account.pw_gid
+
+
+def _assert_unused_uid(uid: int, proc: Path = Path("/proc")) -> None:
+    # Reject an already occupied UID before spawning. This is a startup
+    # inventory, not proof against a privileged owner assigning the UID later.
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            lines = (process / "status").read_text().splitlines()
+        except FileNotFoundError:
+            continue  # process exited during inventory
+        identities = [line.split()[1:] for line in lines if line.startswith("Uid:")]
+        if len(identities) != 1 or len(identities[0]) != 4:
+            raise PermissionError("worker identity inventory incomplete")
+        if uid in map(int, identities[0]):
+            raise PermissionError("dedicated worker UID already occupied")
+
+
+def _launch() -> int:
+    if os.getuid() != 0 or os.geteuid() != 0:
+        raise PermissionError("owner service required")
+    uid, gid = _identity()
+    for path in (_ENTRY, _NAMESPACE, _PYTHON, _PROVIDER):
+        _protected_path(path)
+    _protected_path(_RUN, directory=True)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(_RUN / "owner.lock", flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            info.st_uid != 0 or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise PermissionError("unprotected worker service lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _assert_unused_uid(uid)
+        # Fixed argv, no caller-selected code or ambient environment. The
+        # child gets only controlled null stdio, not service-manager sockets.
+        return subprocess.run(
+            [
+                "/bin/sh", str(_NAMESPACE), str(uid), str(gid),
+                str(_PYTHON), "-I", str(_ENTRY), "--worker",
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+            env={"PATH": "/usr/bin:/bin"}, cwd="/", check=False,
+        ).returncode
+    finally:
+        os.close(fd)
+
+
+def _run_worker() -> int:
+    uid, gid = _identity()
+    if (
+        os.getuid() != uid or os.geteuid() != uid
+        or os.getgid() != gid or os.getegid() != gid or os.getgroups()
+    ):
+        raise PermissionError("worker service identity mismatch")
+    # Do not expose credential-bearing process memory or /proc/<pid>/fd
+    # through ordinary same-UID ptrace access after entering this process.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:
+        raise PermissionError("worker dumpability restriction failed")
+    _protected_path(_PROVIDER)
+    from gasha.cases.shadow_delivery_supervisor import (
+        build_protected_shadow_delivery_supervisor,
+    )
+    from gasha.cases.shadow_worker_transport import _require_isolated_worker
+
+    # Fixed, separately provisioned trusted owner adapter. It supplies typed
+    # policy, endpoint and a live verifier callback; no local identity fallback.
+    # Missing adapter/keys/route abort rather than constructing a principal.
+    values = runpy.run_path(str(_PROVIDER))["configuration"]()
+    route = values["gateway_route"]
+    if route.worker_uid != uid:
+        raise PermissionError("worker gateway identity mismatch")
+    _require_isolated_worker(route)
+    supervisor = build_protected_shadow_delivery_supervisor(
+        values["policy"], values["credential"],
+        endpoint=values["endpoint"], gateway_route=route,
+        login=values["login"], schema=values["schema"],
+        binding_id=values["binding_id"], enabled=True,
+    )
+    if supervisor is None:
+        raise RuntimeError("protected worker unavailable")
+    stop = Event()
+
+    def shutdown(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    supervisor.run(stop)
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] not in ([], ["--worker"]):
+        return 78
+    try:
+        if not _enabled():
+            return 0
+        return _run_worker() if sys.argv[1:] else _launch()
+    except Exception:  # noqa: BLE001 - redact all startup/credential diagnostics
+        return 78
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
