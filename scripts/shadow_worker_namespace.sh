@@ -35,7 +35,13 @@ exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/unshare --net -- /bin/sh -eu -c
         --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
         /usr/bin/python3 -I -S -c "
 import os
+import stat
 import sys
+# Reject live sockets even when inherited as standard I/O. The installed
+# supervisor must still supply owner-controlled non-database stdio channels.
+# Exit with a distinct status without writing to an untrusted descriptor.
+if any(stat.S_ISSOCK(os.fstat(fd).st_mode) for fd in range(3)):
+    sys.exit(78)
 # Close every inherited descriptor above standard I/O before worker exec.
 # /proc includes descriptors above a subsequently lowered RLIMIT_NOFILE.
 os.closerange(3, max(map(int, os.listdir(\"/proc/self/fd\"))) + 1)
