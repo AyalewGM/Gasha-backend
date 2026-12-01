@@ -1087,6 +1087,28 @@ def test_witness_provisioning_is_atomic_and_restricted():
                 for invalid_login in (owner, provisioner):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         operator.execute(provision, (invalid_login, *args[1:]))
+                # Even an ordinary assumable role is forbidden for a dedicated login.
+                for member in (gateway, provisioner):
+                    admin.execute(sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(peer), sql.Identifier(member),
+                    ))
+                    try:
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            operator.execute(provision, args)
+                    finally:
+                        admin.execute(sql.SQL("REVOKE {} FROM {}").format(
+                            sql.Identifier(peer), sql.Identifier(member),
+                        ))
+                admin.execute(sql.SQL(
+                    "GRANT SELECT (journal_sha256) ON gasha_physical_witness.reservations TO {}"
+                ).format(sql.Identifier(gateway)))
+                try:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        operator.execute(provision, args)
+                finally:
+                    admin.execute(sql.SQL(
+                        "REVOKE SELECT (journal_sha256) ON gasha_physical_witness.reservations FROM {}"
+                    ).format(sql.Identifier(gateway)))
                 # An explicit rollback must remove both the binding and seed.
                 with operator.transaction(force_rollback=True):
                     assert operator.execute(provision, args).fetchone() == (digest,)
@@ -1116,6 +1138,49 @@ def test_witness_provisioning_is_atomic_and_restricted():
                 assert client.execute(
                     "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
                 ).fetchall() == [(0, digest)]
+                # Revalidate on the already-authenticated session, not only at provision.
+                grant_membership = sql.SQL("GRANT {} TO {}").format(
+                    sql.Identifier(peer), sql.Identifier(gateway),
+                )
+                revoke_membership = sql.SQL("REVOKE {} FROM {}").format(
+                    sql.Identifier(peer), sql.Identifier(gateway),
+                )
+                grant_column = sql.SQL(
+                    "GRANT SELECT (journal_sha256) ON gasha_physical_witness.reservations TO {}"
+                ).format(sql.Identifier(gateway))
+                revoke_column = sql.SQL(
+                    "REVOKE SELECT (journal_sha256) ON gasha_physical_witness.reservations FROM {}"
+                ).format(sql.Identifier(gateway))
+                grant_provision = sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                    "provision(name, uuid, uuid, integer, inet, integer, inet) TO {}"
+                ).format(sql.Identifier(gateway))
+                revoke_provision = sql.SQL(
+                    "REVOKE EXECUTE ON FUNCTION gasha_physical_witness."
+                    "provision(name, uuid, uuid, integer, inet, integer, inet) FROM {}"
+                ).format(sql.Identifier(gateway))
+                for grant, revoke in (
+                    (grant_membership, revoke_membership),
+                    (grant_column, revoke_column),
+                    (grant_provision, revoke_provision),
+                ):
+                    admin.execute(grant)
+                    try:
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            client.execute(
+                                "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                            )
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            client.execute(
+                                "SELECT gasha_physical_witness.append(%s, %s, 0, %s, %s)",
+                                (*identity, digest, "b" * 64),
+                            )
+                        assert admin.execute(
+                            "SELECT reservation_count, journal_sha256 "
+                            "FROM gasha_physical_witness.reservations"
+                        ).fetchall() == [(0, digest)]
+                    finally:
+                        admin.execute(revoke)
                 assert client.execute(
                     "SELECT gasha_physical_witness.append(%s, %s, 0, %s, %s)",
                     (*identity, digest, "b" * 64),
