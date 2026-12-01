@@ -713,7 +713,9 @@ def test_server_inventory_keeps_mapped_ipv6_and_non_established_states():
 
 def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_path):
     """Actual independent commit and restricted-login negatives; no release authority."""
+    from concurrent.futures import ThreadPoolExecutor
     from hashlib import sha256
+    from threading import Barrier
 
     import psycopg
     from psycopg import sql
@@ -753,7 +755,7 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             with pytest.raises(psycopg.errors.UniqueViolation):
                 admin.execute(
                     "INSERT INTO gasha_physical_witness.bindings "
-                    "SELECT oid, %s, %s, 2 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                    "SELECT oid, %s, %s, 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
                     (identity[1], str(uuid4()), other_login),
                 )
             # The committed zero record pins the generation even if no socket
@@ -930,15 +932,14 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 assert peer.execute(
                     "SELECT * FROM gasha_physical_witness.latest(%s, %s)", other_identity,
                 ).fetchall() == [(0, "b" * 64)]
-            with psycopg.connect(dsn, autocommit=True) as restricted:
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                    restricted.execute(append, (*other_identity, 0, "b" * 64, "a" * 64))
+            with (
+                psycopg.connect(dsn, autocommit=True) as restricted,
+                pytest.raises(psycopg.errors.InsufficientPrivilege),
+            ):
+                restricted.execute(append, (*other_identity, 0, "b" * 64, "a" * 64))
 
             # Two live sessions of the second login race for its only slot.
             # One may commit; the other must observe the new count and fail.
-            from concurrent.futures import ThreadPoolExecutor
-            from threading import Barrier
-
             start = Barrier(2)
 
             def compete(next_digest):
