@@ -998,3 +998,131 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
             for login in (owner_login, other_login):
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+def test_witness_provisioning_is_atomic_and_restricted():
+    """Separate non-login owner, provisioning login, and gateway login."""
+    from hashlib import sha256
+
+    import psycopg
+    from psycopg import sql
+
+    root = Path(__file__).resolve().parents[1]
+    tls = {"sslmode": "verify-full", "sslrootcert": os.environ["GASHA_TEST_POSTGRES_TLS_CA"]}
+    owner, provisioner, gateway, peer = (
+        "gasha_w_" + uuid4().hex[:12] for _ in range(4)
+    )
+    password = uuid4().hex
+    identity = (str(uuid4()), str(uuid4()))
+    second = (str(uuid4()), str(uuid4()))
+    provision = (
+        "SELECT gasha_physical_witness.provision(%s, %s, %s, %s, %s, %s, %s)"
+    )
+    args = (gateway, *identity, 2, "192.0.2.1", 5432, "192.0.2.2")
+    digest = sha256(
+        f"v3 {identity[0]} {identity[1]} 192.0.2.1 5432 192.0.2.2 2\n".encode()
+    ).hexdigest()
+    with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls) as admin:
+        database = admin.execute("SELECT current_database()").fetchone()[0]
+        admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(owner)))
+        try:
+            for login in (provisioner, gateway, peer):
+                admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+                    sql.Identifier(login), sql.Literal(password),
+                ))
+            admin.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(database), sql.Identifier(owner),
+            ))
+            admin.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
+            try:
+                admin.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
+            finally:
+                admin.execute("RESET ROLE")
+            admin.execute(sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
+                sql.Identifier(database), sql.Identifier(owner),
+            ))
+            for login in (provisioner, gateway):
+                admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                    sql.Identifier(login),
+                ))
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                "provision(name, uuid, uuid, integer, inet, integer, inet) TO {}"
+            ).format(sql.Identifier(provisioner)))
+            for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
+                ).format(sql.Identifier(gateway)))
+
+            with psycopg.connect(
+                intents.alerts.DSN, user=provisioner, password=password, autocommit=True, **tls,
+            ) as operator:
+                for statement in (
+                    "INSERT INTO gasha_physical_witness.bindings "
+                    "SELECT oid, gen_random_uuid(), gen_random_uuid(), 1, "
+                    "'192.0.2.3'::inet, 5432, '192.0.2.4'::inet FROM pg_catalog.pg_roles "
+                    "WHERE rolname = session_user",
+                    "INSERT INTO gasha_physical_witness.reservations "
+                    "VALUES (gen_random_uuid(), gen_random_uuid(), 32, repeat('a', 64))",
+                    "ALTER TABLE gasha_physical_witness.reservations DISABLE TRIGGER ALL",
+                    "SELECT * FROM gasha_physical_witness.reservations",
+                    "SELECT * FROM gasha_physical_witness.bindings",
+                    "SELECT gasha_physical_witness.append("
+                    "gen_random_uuid(), gen_random_uuid(), 0, repeat('a', 64), repeat('b', 64))",
+                    "SELECT * FROM gasha_physical_witness.latest(gen_random_uuid(), gen_random_uuid())",
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        operator.execute(statement)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    operator.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
+                for invalid_login in (owner, provisioner):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        operator.execute(provision, (invalid_login, *args[1:]))
+                # An explicit rollback must remove both the binding and seed.
+                with operator.transaction(force_rollback=True):
+                    assert operator.execute(provision, args).fetchone() == (digest,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.bindings"
+                ).fetchone() == (0,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.reservations"
+                ).fetchone() == (0,)
+                assert operator.execute(provision, args).fetchone() == (digest,)
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    operator.execute(provision, (peer, *second, *args[3:]))
+                # The existing binding cannot be replaced or seeded again.
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    operator.execute(provision, args)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    operator.execute(
+                        "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 32, %s)",
+                        (*identity, "a" * 64),
+                    )
+
+            with psycopg.connect(
+                intents.alerts.DSN, user=gateway, password=password, autocommit=True, **tls,
+            ) as client:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    client.execute(provision, (peer, *second, *args[3:]))
+                assert client.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                ).fetchall() == [(0, digest)]
+                assert client.execute(
+                    "SELECT gasha_physical_witness.append(%s, %s, 0, %s, %s)",
+                    (*identity, digest, "b" * 64),
+                ).fetchone() == (1,)
+            assert admin.execute(
+                "SELECT installation::text, generation::text "
+                "FROM gasha_physical_witness.bindings"
+            ).fetchall() == [identity]
+            assert admin.execute(
+                "SELECT reservation_count, journal_sha256 "
+                "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+            ).fetchall() == [(0, digest), (1, "b" * 64)]
+        finally:
+            admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
+            admin.execute(sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
+                sql.Identifier(database), sql.Identifier(owner),
+            ))
+            for login in (provisioner, gateway, peer, owner):
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login)))
