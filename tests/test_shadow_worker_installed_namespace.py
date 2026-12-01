@@ -176,6 +176,20 @@ with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.arg
                 try:
                     assert select.select([gateway.stdout], [], [], 10)[0]
                     assert gateway.stdout.readline().strip() == endpoint
+                    # A live inherited socket on any standard descriptor must
+                    # abort before executing even the owner-selected command.
+                    # Distinct exit status rules out a generic namespace failure.
+                    for stream in ("stdin", "stdout", "stderr"):
+                        stdio = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
+                        stdio[stream] = inherited
+                        rejected = subprocess.run(
+                            worker_args[:4] + [sys.executable, "-I", "-c", "raise SystemExit(99)"],
+                            **stdio, check=False, timeout=10,
+                        )
+                        assert rejected.returncode == 78
+                        assert journal.read_bytes() == header
+                        assert not evidence.exists()
+                        assert not select.select([upstream], [], [], 0)[0]
                     with subprocess.Popen(
                         worker_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                         pass_fds=(inherited.fileno(),),
