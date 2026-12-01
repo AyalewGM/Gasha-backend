@@ -152,7 +152,12 @@ def _status(pid: int) -> dict[str, str]:
 
 
 def _children(pid: int) -> list[int]:
-    return [int(value) for value in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+    try:
+        return [int(value) for value in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+    except FileNotFoundError:
+        # Some kernels do not expose the optional children proc entry.
+        # Exact parent, PID namespace and network namespace are still checked.
+        return [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdecimal()]
 
 
 def _matches_child(pid: int, parent: int, backend_pid: int) -> bool:
