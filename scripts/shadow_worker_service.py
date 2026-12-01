@@ -13,7 +13,9 @@ import os
 import pwd
 import runpy
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -90,6 +92,57 @@ def _assert_unused_uid(uid: int, proc: Path = Path("/proc")) -> None:
             raise PermissionError("dedicated worker UID already occupied")
 
 
+def _peer_identity(connection: socket.socket) -> tuple[int, int, int]:
+    return struct.unpack(
+        "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+
+
+def _admit_worker(listener: socket.socket, pid: int, uid: int, gid: int) -> None:
+    # The namespace primitive execs in place (no fork). Only the exact
+    # child of this lock-holding root launcher may receive admission.
+    with listener.accept()[0] as connection:
+        connection.settimeout(5)
+        if _peer_identity(connection) != (pid, uid, gid):
+            raise PermissionError("unexpected worker launch peer")
+        proc = Path("/proc") / str(pid) / "ns"
+        if (
+            (proc / "net").stat().st_ino == Path("/proc/self/ns/net").stat().st_ino
+            or (proc / "user").stat().st_ino != Path("/proc/self/ns/user").stat().st_ino
+        ):
+            raise PermissionError("worker namespace provenance mismatch")
+        connection.sendall(b"1")
+
+
+def _require_owner_launch(uid: int, gid: int) -> None:
+    # Authenticate the listening root process before loading any provider
+    # or application imports. A claimed UID or private namespace alone
+    # cannot establish that this process is the selected service child.
+    _protected_path(_RUN, directory=True)
+    address = _RUN / "admission.sock"
+    info = address.lstat()
+    if (
+        not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0
+        or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o660
+    ):
+        raise PermissionError("unprotected worker launch socket")
+    parent = os.getppid()
+    if parent <= 1 or os.getuid() != uid:
+        raise PermissionError("worker service parent missing")
+    libc = ctypes.CDLL(None, use_errno=True)
+    # If the trusted supervisor dies, the kernel kills the worker rather
+    # than leaving it running after the owner lock has been released.
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+        raise PermissionError("worker parent lifetime restriction failed")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(str(address))
+        if _peer_identity(connection) != (parent, 0, 0):
+            raise PermissionError("worker launcher identity mismatch")
+        if connection.recv(1) != b"1" or os.getppid() != parent:
+            raise PermissionError("worker launch not admitted")
+
+
 def _launch() -> int:
     if os.getuid() != 0 or os.geteuid() != 0:
         raise PermissionError("owner service required")
@@ -110,15 +163,35 @@ def _launch() -> int:
         _assert_unused_uid(uid)
         # Fixed argv, no caller-selected code or ambient environment. The
         # child gets only controlled null stdio, not service-manager sockets.
-        return subprocess.run(
-            [
-                "/bin/sh", str(_NAMESPACE), str(uid), str(gid),
-                str(_PYTHON), "-I", str(_ENTRY), "--worker",
-            ],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
-            env={"PATH": "/usr/bin:/bin"}, cwd="/", check=False,
-        ).returncode
+        address = _RUN / "admission.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(address))
+            try:
+                os.chown(address, 0, gid)
+                address.chmod(0o660)
+                listener.listen(1)
+                listener.settimeout(10)
+                child = subprocess.Popen(
+                    [
+                        "/bin/sh", str(_NAMESPACE), str(uid), str(gid),
+                        str(_PYTHON), "-I", str(_ENTRY), "--worker",
+                    ],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, close_fds=True,
+                    env={"PATH": "/usr/bin:/bin"}, cwd="/",
+                )
+                try:
+                    _admit_worker(listener, child.pid, uid, gid)
+                    # No other caller can receive a launch admission.
+                    listener.close()
+                    address.unlink()
+                    return child.wait()
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+            finally:
+                address.unlink(missing_ok=True)
     finally:
         os.close(fd)
 
@@ -135,6 +208,7 @@ def _run_worker() -> int:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:
         raise PermissionError("worker dumpability restriction failed")
+    _require_owner_launch(uid, gid)
     _protected_path(_PROVIDER)
     from gasha.cases.shadow_delivery_supervisor import (
         build_protected_shadow_delivery_supervisor,
