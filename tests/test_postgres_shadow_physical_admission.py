@@ -755,13 +755,16 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             dsn = make_conninfo(
                 intents.alerts.DSN, user=owner_login, password=password, **tls,
             )
+            raw_insert = (
+                "INSERT INTO gasha_physical_witness.reservations "
+                "SELECT installation, generation, 2, journal_sha256 "
+                "FROM gasha_physical_witness.reservations"
+            )
             with psycopg.connect(dsn, autocommit=True) as restricted:
                 for statement in (
                     "SELECT * FROM gasha_physical_witness.reservations",
                     "SELECT * FROM gasha_physical_witness.bindings",
-                    "INSERT INTO gasha_physical_witness.reservations "
-                    "SELECT installation, generation, 2, journal_sha256 "
-                    "FROM gasha_physical_witness.reservations",
+                    raw_insert,
                     "UPDATE gasha_physical_witness.reservations SET reservation_count = 1",
                     "DELETE FROM gasha_physical_witness.reservations",
                     "TRUNCATE gasha_physical_witness.reservations",
@@ -858,12 +861,14 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                         assert _line(excess) == "denied"
                     _stop(raw)
             final_digest = sha256(journal.read_bytes()).hexdigest()
-            with psycopg.connect(dsn, autocommit=True) as restricted:
-                with pytest.raises(psycopg.errors.InvalidParameterValue):
-                    restricted.execute(
-                        "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)",
-                        (identity[1], identity[3], 2, final_digest, "a" * 64),
-                    )
+            with (
+                psycopg.connect(dsn, autocommit=True) as restricted,
+                pytest.raises(psycopg.errors.InvalidParameterValue),
+            ):
+                restricted.execute(
+                    "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)",
+                    (identity[1], identity[3], 2, final_digest, "a" * 64),
+                )
             assert admin.execute(
                 "SELECT reservation_count, journal_sha256 "
                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
