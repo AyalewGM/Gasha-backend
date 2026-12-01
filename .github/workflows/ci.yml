@@ -145,6 +145,20 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,postgres,redis]"
+      - name: Execute distinct Linux socket admission identities
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-socket-admission.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_protected_admission.py::test_distinct_uid_group_socket_admission
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 1
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Distinct UID socket admission: one executed test, zero skips/failures")
+          PY
       - name: Provision disposable PostgreSQL TLS identity
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
