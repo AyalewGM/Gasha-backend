@@ -2525,6 +2525,98 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
         assert clean.reap_once() is False
         assert observed == [None]
 
+    # Exercise the actual restricted runtime through a real Unix peer-gated
+    # gateway and disposable PostgreSQL TLS. The recording witness and mocked
+    # namespace inventory are bounded test seams, not installation evidence.
+    import socket
+    import sys
+
+    from gasha.cases import shadow_worker_transport
+    from gasha.cases.shadow_delivery_runtime import build_protected_shadow_delivery_runtime
+    from test_postgres_shadow_physical_admission import _line, _process, _provision, _reserved_ports
+
+    gate_dir = tmp_path / "worker-gate"
+    gate_dir.mkdir()
+    route = shadow_worker_transport.WorkerGatewayRoute(6543, os.getuid())
+    socket_path = gate_dir / f".s.PGSQL.{route.listen_port}"
+    journal = gate_dir / "journal"
+    header, _ = _provision(journal, endpoint.port, 2)
+    identity = journal.stat()
+    _, installation_id, generation_id, *_ = header.decode().split()
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    evidence = gate_dir / "witness"
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import run
+class Witness:
+    def check(self, state, count):
+        assert count == 0
+    def append(self, state, record, count):
+        with Path(sys.argv[2]).open("ab") as file:
+            file.write(record)
+run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
+    Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
+    int(sys.argv[9]), "127.0.0.1", 30, witness=Witness(), worker_uid=int(sys.argv[10]))
+"""
+    args = [
+        sys.executable, "-u", "-c", script, str(scripts), str(evidence), str(socket_path),
+        str(endpoint.port), str(journal), installation_id, generation_id,
+        str(identity.st_dev), str(identity.st_ino), str(route.worker_uid),
+    ]
+
+    def protected_build(server=endpoint):
+        return build_protected_shadow_delivery_runtime(
+            configuration, lambda: principal, endpoint=server, login=role,
+            schema=schema_name, binding_id=binding, gateway_route=route, enabled=True,
+        )
+
+    def inspect_protected_connect(*args, **kwargs):
+        assert kwargs["hostaddr"] == "127.0.0.1"
+        assert kwargs["host"] == endpoint.host
+        assert kwargs["port"] != endpoint.port
+        assert kwargs["sslmode"] == "verify-full"
+        assert kwargs["require_auth"] == "scram-sha-256"
+        assert kwargs["channel_binding"] == "require"
+        connection = actual_connect(*args, **kwargs)
+        try:
+            assert connection.execute(
+                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+            ).fetchone()["ssl"] is True
+            connection.rollback()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    with monkeypatch.context() as env:
+        env.setattr(shadow_worker_transport, "_GATEWAY_DIR", gate_dir)
+        # Deliberately fail namespace verification before any reservation.
+        env.setattr(socket, "if_nameindex", lambda: [(1, "lo"), (2, "eth0")])
+        protected = protected_build()
+        assert protected is not None
+        with pytest.raises(PermissionError, match="network namespace"):
+            protected.reap_once()
+        assert journal.read_bytes() == header
+        env.setattr(socket, "if_nameindex", lambda: [(1, "lo")])
+        with _process(args) as gate:
+            assert _line(gate) == str(socket_path)
+            with monkeypatch.context() as tls:
+                tls.setattr(psycopg, "connect", inspect_protected_connect)
+                assert protected.reap_once() is False
+            assert len(_reserved_ports(journal, header)) == 1
+            wrong_host = protected_build(replace(endpoint, host="wrong.invalid"))
+            assert wrong_host is not None
+            with pytest.raises(OperationalError):
+                wrong_host.reap_once()
+            assert len(_reserved_ports(journal, header)) == 2
+            assert journal.read_bytes() == header + evidence.read_bytes()
+        # No gateway available: fail rather than use the still-live direct DB.
+        with pytest.raises(OperationalError):
+            protected.reap_once()
+        assert len(_reserved_ports(journal, header)) == 2
+
     # Fail the snapshot context's exit after a real authenticated restricted
     # connection has been created, before checkout owns or registers it.
     from gasha.cases import shadow_delivery_runtime
