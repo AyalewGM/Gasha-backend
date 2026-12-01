@@ -2541,7 +2541,15 @@ def test_default_off_direct_delivery_runtime_recovers_committed_claim(
     route = shadow_worker_transport.WorkerGatewayRoute(6543, os.getuid())
     socket_path = gate_dir / f".s.PGSQL.{route.listen_port}"
     journal = gate_dir / "journal"
-    header, _ = _provision(journal, endpoint.port, 2)
+    # Match the server-observed tuple on the pinned direct CI route; a
+    # published Docker localhost port may translate the source address/port.
+    target = os.environ.get("GASHA_TEST_PG_DIRECT_TARGET")
+    source = os.environ.get("GASHA_TEST_PG_DIRECT_SOURCE")
+    assert bool(target) == bool(source), "incomplete direct route configuration"
+    upstream_port = 5432 if target else endpoint.port
+    target = target or "127.0.0.1"
+    source = source or "127.0.0.1"
+    header, _ = _provision(journal, upstream_port, 2, target, source)
     identity = journal.stat()
     _, installation_id, generation_id, *_ = header.decode().split()
     scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -2563,14 +2571,14 @@ class Witness:
         self.check(state, count)
         with self.evidence.open("ab") as file:
             assert file.write(record) == len(record)
-run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
+run(sys.argv[3], (sys.argv[11], int(sys.argv[4])), 2,
     Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
-    int(sys.argv[9]), "127.0.0.1", 30, witness=Witness(), worker_uid=int(sys.argv[10]))
+    int(sys.argv[9]), sys.argv[12], 30, witness=Witness(), worker_uid=int(sys.argv[10]))
 """
     args = [
         sys.executable, "-u", "-c", script, str(scripts), str(evidence), str(socket_path),
-        str(endpoint.port), str(journal), installation_id, generation_id,
-        str(identity.st_dev), str(identity.st_ino), str(route.worker_uid),
+        str(upstream_port), str(journal), installation_id, generation_id,
+        str(identity.st_dev), str(identity.st_ino), str(route.worker_uid), target, source,
     ]
 
     def protected_build(server=endpoint):
@@ -2593,9 +2601,11 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 2,
             assert connection.execute(
                 "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
             ).fetchone()["ssl"] is True
-            upstream_ports.append(connection.execute(
-                "SELECT inet_client_port() AS port"
-            ).fetchone()["port"])
+            server_route = connection.execute(
+                "SELECT host(inet_client_addr()) AS address, inet_client_port() AS port"
+            ).fetchone()
+            assert server_route["address"] == source
+            upstream_ports.append(server_route["port"])
             connection.rollback()
         except BaseException:
             connection.close()
