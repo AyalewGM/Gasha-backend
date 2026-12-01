@@ -1,7 +1,11 @@
 """Fixed launch contract tests; no live Bank credentials or deployment."""
 import importlib.util
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -70,3 +74,70 @@ def test_service_unit_is_fixed_and_not_auto_enabled():
     assert all(f"Standard{stream}=null" in unit for stream in ("Input", "Output", "Error"))
     assert "KillMode=control-group" in unit
     assert "Restart=no" in unit
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.getuid() != 0,
+    reason="requires disposable privileged Linux CI runner",
+)
+def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
+    # Exercise the actual fixed launcher and existing namespace primitive,
+    # with a disposable noncredential sentinel in place of the worker.
+    # This is not a service-manager, real verifier or PostgreSQL acceptance.
+    for executable in ("unshare", "ip", "setpriv", "iptables"):
+        assert shutil.which(executable)
+    uid, gid = 62022, 62024
+    with TemporaryDirectory(prefix="gasha-service-ci-", dir="/run") as scratch:
+        root = Path(scratch)
+        root.chmod(0o755)
+        namespace = root / "namespace.sh"
+        shutil.copyfile(_PATH.with_name("shadow_worker_namespace.sh"), namespace)
+        namespace.chmod(0o444)
+        python = root / "python"
+        shutil.copyfile(Path("/usr/bin/python3").resolve(), python)
+        python.chmod(0o555)
+        provider = root / "provider.py"
+        provider.write_text("# disposable, never imported by sentinel\n")
+        provider.chmod(0o444)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        result = root / "result"
+        result.touch(mode=0o600)
+        os.chown(result, uid, gid)
+        entry = root / "entry.py"
+        parent_net = os.readlink("/proc/self/ns/net")
+        entry.write_text(
+            "import os, stat, sys\n"
+            "from pathlib import Path\n"
+            f"assert os.getuid() == os.geteuid() == {uid}\n"
+            f"assert os.getgid() == os.getegid() == {gid}\n"
+            "assert not os.getgroups()\n"
+            f"assert os.readlink('/proc/self/ns/net') != {parent_net!r}\n"
+            "assert sys.argv[1:] == ['--worker']\n"
+            "for fd in range(3):\n"
+            "    info = os.fstat(fd)\n"
+            "    assert stat.S_ISCHR(info.st_mode)\n"
+            "    assert (os.major(info.st_rdev), os.minor(info.st_rdev)) == (1, 3)\n"
+            f"Path({str(result)!r}).write_text('executed')\n"
+        )
+        entry.chmod(0o444)
+        for name, path in (
+            ("_ENTRY", entry), ("_NAMESPACE", namespace), ("_PYTHON", python),
+            ("_PROVIDER", provider), ("_RUN", state),
+        ):
+            monkeypatch.setattr(service, name, path)
+        monkeypatch.setattr(service, "_identity", lambda: (uid, gid))
+        # An actual unrelated process with the worker UID blocks startup.
+        with subprocess.Popen(
+            ["/usr/bin/sleep", "30"], user=uid, group=gid, extra_groups=[],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as occupant:
+            try:
+                with pytest.raises(PermissionError, match="already occupied"):
+                    service._launch()
+                assert result.read_text() == ""
+            finally:
+                occupant.terminate()
+                occupant.wait(timeout=5)
+        assert service._launch() == 0
+        assert result.read_text() == "executed"
