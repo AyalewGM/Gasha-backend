@@ -1155,6 +1155,7 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                 "lifetime_seconds": 60,
                 "service_uid": 1001,
                 "worker_uid": 1002,
+                "worker_gid": 1003,
                 "witness_host": "localhost",
                 "witness_ip": os.environ["GASHA_TEST_PG_DIRECT_TARGET"],
                 "witness_port": 5432,
