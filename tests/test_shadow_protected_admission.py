@@ -2,12 +2,14 @@
 import json
 import os
 import select
+import shutil
 import socket
 import subprocess
 import sys
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pytest
@@ -281,7 +283,7 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
 
 def test_socket_directory_requires_private_group_and_setgid(protected, manifest, tmp_path):
     manifest["service_uid"] = os.getuid()
-    manifest["worker_gid"] = os.getgid()
+    manifest["worker_gid"] = tmp_path.stat().st_gid
     # Directly instantiate for this filesystem test; parse rejects root in production.
     config = protected.AdmissionManifest(**manifest)
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -295,3 +297,115 @@ def test_socket_directory_requires_private_group_and_setgid(protected, manifest,
     finally:
         tmp_path.chmod(0o700)
         os.close(fd)
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or os.getuid() != 0,
+    reason="requires disposable root-capable Linux test runner",
+)
+def test_distinct_uid_group_socket_admission():
+    # Actual OS identities, not mocked UID values. A recording witness and
+    # TCP fixture do not establish installed namespace/HBA or PG authority.
+    service_uid, worker_uid, outsider_uid = 62001, 62002, 62003
+    shared_gid, outsider_gid = 62004, 62005
+    with TemporaryDirectory(prefix="gasha-socket-test-", dir="/tmp") as scratch:
+        root = Path(scratch)
+        root.chmod(0o755)
+        module = root / "shadow_physical_admission.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / module.name, module)
+        module.chmod(0o444)
+        directory = root / "gateway"
+        directory.mkdir()
+        os.chown(directory, service_uid, shared_gid)
+        directory.chmod(0o2750)
+        journal = directory / "state"
+        evidence = directory / "witness"
+        endpoint = str(directory / "sock")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen(1)
+            upstream.settimeout(1)
+            port = upstream.getsockname()[1]
+            installation, generation = str(uuid4()), str(uuid4())
+            header = (
+                f"v3 {installation} {generation} 127.0.0.1 {port} 127.0.0.1 1\n"
+            ).encode()
+            journal.write_bytes(header)
+            os.chown(journal, service_uid, shared_gid)
+            journal.chmod(0o600)
+            info = journal.stat()
+            gateway_code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import run
+class Witness:
+    def check(self, state, count):
+        assert count == 0 and not Path(sys.argv[2]).exists()
+    def append(self, state, record, count):
+        Path(sys.argv[2]).write_bytes(record)
+run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
+    Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+"""
+            args = [
+                sys.executable, "-B", "-c", gateway_code, str(root), str(evidence),
+                endpoint, str(port), str(journal), installation, generation,
+                str(info.st_dev), str(info.st_ino), str(worker_uid),
+            ]
+            client_code = """
+import socket
+import sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    try:
+        client.connect(sys.argv[1])
+    except PermissionError:
+        assert sys.argv[2] == "filesystem-denied"
+    else:
+        if sys.argv[2] == "peer-denied":
+            assert client.recv(1) == b""
+        else:
+            assert sys.argv[2] == "authorized"
+            client.sendall(b"fixture")
+            assert client.recv(2) == b"ok"
+"""
+
+            def client(uid, gid, expected):
+                return subprocess.Popen(
+                    [sys.executable, "-c", client_code, endpoint, expected],
+                    user=uid, group=gid, extra_groups=[],
+                )
+
+            with subprocess.Popen(
+                args, user=service_uid, group=shared_gid, extra_groups=[],
+                stdout=subprocess.PIPE, text=True,
+            ) as gateway:
+                try:
+                    assert select.select([gateway.stdout], [], [], 10)[0]
+                    assert gateway.stdout.readline().strip() == endpoint
+                    socket_info = Path(endpoint).stat()
+                    assert socket_info.st_gid == shared_gid
+                    assert socket_info.st_mode & 0o777 == 0o660
+                    for gid, expected in (
+                        (outsider_gid, "filesystem-denied"), (shared_gid, "peer-denied"),
+                    ):
+                        with client(outsider_uid, gid, expected) as rejected:
+                            assert rejected.wait(timeout=10) == 0
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert journal.read_bytes() == header
+                        assert not evidence.exists()
+                        assert gateway.poll() is None
+                    upstream.settimeout(5)
+                    with client(worker_uid, shared_gid, "authorized") as accepted:
+                        with upstream.accept()[0] as remote:
+                            remote.settimeout(5)
+                            assert remote.recv(7) == b"fixture"
+                            remote.sendall(b"ok")
+                        assert accepted.wait(timeout=10) == 0
+                    assert journal.read_bytes() == header + evidence.read_bytes()
+                    assert gateway.poll() is None
+                finally:
+                    gateway.terminate()
+                    gateway.wait(timeout=5)
