@@ -2,6 +2,7 @@
 import importlib.util
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +73,7 @@ def test_service_unit_is_fixed_and_not_auto_enabled():
         in unit
     )
     assert all(f"Standard{stream}=null" in unit for stream in ("Input", "Output", "Error"))
+    assert "RuntimeDirectoryMode=0711" in unit
     assert "KillMode=control-group" in unit
     assert "Restart=no" in unit
 
@@ -100,15 +102,24 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         provider.write_text("# disposable, never imported by sentinel\n")
         provider.chmod(0o444)
         state = root / "state"
-        state.mkdir(mode=0o700)
+        state.mkdir(mode=0o711)
         result = root / "result"
         result.touch(mode=0o600)
         os.chown(result, uid, gid)
+        service_source = root / "service.py"
+        shutil.copyfile(_PATH, service_source)
+        service_source.chmod(0o444)
         entry = root / "entry.py"
         parent_net = os.readlink("/proc/self/ns/net")
         entry.write_text(
-            "import os, stat, sys\n"
+            "import os, runpy, stat, sys\n"
             "from pathlib import Path\n"
+            f"gate = runpy.run_path({str(service_source)!r})['_require_owner_launch']\n"
+            f"gate.__globals__['_RUN'] = Path({str(state)!r})\n"
+            "try:\n"
+            f"    gate({uid}, {gid})\n"
+            "except OSError:\n"
+            "    sys.exit(78)\n"
             f"assert os.getuid() == os.geteuid() == {uid}\n"
             f"assert os.getgid() == os.getegid() == {gid}\n"
             "assert not os.getgroups()\n"
@@ -127,6 +138,57 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         ):
             monkeypatch.setattr(service, name, path)
         monkeypatch.setattr(service, "_identity", lambda: (uid, gid))
+        # Direct entry as the dedicated account, with no owner launch,
+        # must fail in the actual worker before touching the provider.
+        direct = root / "direct.py"
+        direct.write_text(
+            "import runpy, sys\n"
+            "from pathlib import Path\n"
+            f"worker = runpy.run_path({str(service_source)!r})['_run_worker']\n"
+            "config = worker.__globals__\n"
+            f"config['_identity'] = lambda: ({uid}, {gid})\n"
+            f"config['_RUN'] = Path({str(state)!r})\n"
+            f"config['_PROVIDER'] = Path({str(provider)!r})\n"
+            "original = config['_protected_path']\n"
+            "def observe(path, **kwargs):\n"
+            "    if path == config['_PROVIDER']:\n"
+            f"        Path({str(result)!r}).write_text('provider touched')\n"
+            "    return original(path, **kwargs)\n"
+            "config['_protected_path'] = observe\n"
+            "try:\n"
+            "    worker()\n"
+            "except OSError:\n"
+            "    sys.exit(78)\n"
+        )
+        direct.chmod(0o444)
+        assert subprocess.run(
+            [str(python), "-I", str(direct), "--worker"],
+            user=uid, group=gid, extra_groups=[], check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 78
+        assert result.read_text() == ""
+
+        # A live root socket must not admit a peer with the correct UID/GID
+        # but a different kernel PID from the selected service child.
+        address = state / "admission.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(address))
+            os.chown(address, 0, gid)
+            address.chmod(0o660)
+            listener.listen(1)
+            listener.settimeout(10)
+            with subprocess.Popen(
+                [str(python), "-I", str(entry), "--worker"],
+                user=uid, group=gid, extra_groups=[],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as outsider:
+                with pytest.raises(PermissionError, match="unexpected worker launch peer"):
+                    service._admit_worker(listener, outsider.pid + 1, uid, gid)
+                assert outsider.wait(timeout=10) == 78
+        address.unlink()
+        assert result.read_text() == ""
+
         # An actual unrelated process with the worker UID blocks startup.
         with subprocess.Popen(
             ["/usr/bin/sleep", "30"], user=uid, group=gid, extra_groups=[],
@@ -141,3 +203,4 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
                 occupant.wait(timeout=5)
         assert service._launch() == 0
         assert result.read_text() == "executed"
+        assert not (state / "admission.sock").exists()
