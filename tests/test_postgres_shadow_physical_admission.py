@@ -743,9 +743,15 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             ))
             admin.execute(
                 "INSERT INTO gasha_physical_witness.bindings "
-                "SELECT oid, %s, %s, 2 FROM pg_catalog.pg_roles WHERE rolname = %s",
-                (identity[1], identity[3], owner_login),
+                "SELECT oid, %s, %s, 2, '127.0.0.1'::inet, %s, '127.0.0.1'::inet "
+                "FROM pg_catalog.pg_roles WHERE rolname = %s",
+                (identity[1], identity[3], upstream_port, owner_login),
             )
+            with pytest.raises(psycopg.errors.InvalidParameterValue, match="route seed"):
+                admin.execute(
+                    "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
+                    (identity[1], identity[3], "a" * 64),
+                )
             admin.execute(
                 "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
                 (identity[1], identity[3], sha256(header).hexdigest()),
@@ -755,22 +761,34 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             with pytest.raises(psycopg.errors.UniqueViolation):
                 admin.execute(
                     "INSERT INTO gasha_physical_witness.bindings "
-                    "SELECT oid, %s, %s, 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
-                    (identity[1], str(uuid4()), other_login),
+                    "SELECT oid, %s, %s, 1, '192.0.2.1'::inet, %s, '192.0.2.2'::inet "
+                    "FROM pg_catalog.pg_roles WHERE rolname = %s",
+                    (identity[1], str(uuid4()), upstream_port, other_login),
                 )
-            # The committed zero record pins the generation even if no socket
-            # was ever opened. No reset/rotation is supported by this schema.
-            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            # A different installation cannot claim the same numeric upstream
+            # endpoint even with a different source address and login.
+            with pytest.raises(psycopg.errors.UniqueViolation):
                 admin.execute(
-                    "DELETE FROM gasha_physical_witness.bindings WHERE installation = %s",
-                    (identity[1],),
+                    "INSERT INTO gasha_physical_witness.bindings "
+                    "SELECT oid, %s, %s, 1, '127.0.0.1'::inet, %s, '192.0.2.2'::inet "
+                    "FROM pg_catalog.pg_roles WHERE rolname = %s",
+                    (str(uuid4()), str(uuid4()), upstream_port, other_login),
                 )
-            with pytest.raises(psycopg.errors.ForeignKeyViolation):
-                admin.execute(
-                    "UPDATE gasha_physical_witness.bindings SET generation = %s "
-                    "WHERE installation = %s",
-                    (str(uuid4()), identity[1]),
-                )
+            # Ordinary DML, including owner DML, cannot reset or rebind.
+            for statement in (
+                "DELETE FROM gasha_physical_witness.bindings",
+                "UPDATE gasha_physical_witness.bindings SET generation = gen_random_uuid()",
+                "UPDATE gasha_physical_witness.bindings SET capacity = 32",
+                "UPDATE gasha_physical_witness.bindings SET login_oid = 0",
+                "UPDATE gasha_physical_witness.bindings SET upstream_port = 1",
+                "UPDATE gasha_physical_witness.bindings SET source_ip = '192.0.2.2'",
+                "UPDATE gasha_physical_witness.reservations SET journal_sha256 = repeat('a', 64)",
+                "DELETE FROM gasha_physical_witness.reservations",
+                "TRUNCATE gasha_physical_witness.reservations",
+                "TRUNCATE gasha_physical_witness.bindings CASCADE",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
+                    admin.execute(statement)
             for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
                 admin.execute(sql.SQL(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
@@ -904,12 +922,18 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             other_identity = (str(uuid4()), str(uuid4()))
             admin.execute(
                 "INSERT INTO gasha_physical_witness.bindings "
-                "SELECT oid, %s, %s, 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
-                (*other_identity, other_login),
+                "SELECT oid, %s, %s, 1, '192.0.2.1'::inet, %s, '192.0.2.2'::inet "
+                "FROM pg_catalog.pg_roles WHERE rolname = %s",
+                (*other_identity, upstream_port, other_login),
             )
+            other_header = (
+                f"v3 {other_identity[0]} {other_identity[1]} "
+                f"192.0.2.1 {upstream_port} 192.0.2.2 1\n"
+            ).encode()
+            other_digest = sha256(other_header).hexdigest()
             admin.execute(
                 "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
-                (*other_identity, "b" * 64),
+                (*other_identity, other_digest),
             )
             admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
                 sql.Identifier(other_login),
@@ -931,12 +955,12 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                     peer.execute(append, (identity[1], identity[3], 2, final_digest, "a" * 64))
                 assert peer.execute(
                     "SELECT * FROM gasha_physical_witness.latest(%s, %s)", other_identity,
-                ).fetchall() == [(0, "b" * 64)]
+                ).fetchall() == [(0, other_digest)]
             with (
                 psycopg.connect(dsn, autocommit=True) as restricted,
                 pytest.raises(psycopg.errors.InsufficientPrivilege),
             ):
-                restricted.execute(append, (*other_identity, 0, "b" * 64, "a" * 64))
+                restricted.execute(append, (*other_identity, 0, other_digest, "a" * 64))
 
             # Two live sessions of the second login race for its only slot.
             # One may commit; the other must observe the new count and fail.
@@ -948,7 +972,7 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                     start.wait(timeout=10)
                     try:
                         assert peer.execute(
-                            append, (*other_identity, 0, "b" * 64, next_digest),
+                            append, (*other_identity, 0, other_digest, next_digest),
                         ).fetchone() == (1,)
                     except psycopg.errors.InvalidParameterValue:
                         return False
