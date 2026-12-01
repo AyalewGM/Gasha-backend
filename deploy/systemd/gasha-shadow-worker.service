@@ -1,0 +1,27 @@
+# Synthetic-only service candidate; intentionally no [Install] section.
+# Do not start until the independently administered gateway/DB/verifier are
+# provisioned and installed security acceptance is complete.
+[Unit]
+Description=Gasha synthetic shadow delivery worker (default off)
+ConditionPathExists=/etc/gasha/shadow-worker/synthetic-enabled
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -S /opt/gasha-shadow/scripts/shadow_worker_service.py
+RuntimeDirectory=gasha-shadow-worker
+RuntimeDirectoryMode=0700
+WorkingDirectory=/
+StandardInput=null
+StandardOutput=null
+StandardError=null
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadOnlyPaths=/opt/gasha-shadow
+NoNewPrivileges=yes
+KillMode=control-group
+Restart=no
+TimeoutStopSec=45
+UMask=0077
