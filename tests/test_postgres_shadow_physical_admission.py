@@ -1,4 +1,5 @@
 """Real PostgreSQL/TLS proof for the separate physical admission candidate."""
+import json
 import os
 import select
 import socket
@@ -310,33 +311,61 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
 # The disposable test owner, not the materializer, pins a host process handle.
 # The PID originates from the authenticated exact-route observer.
 _PROCESS_PIN = """
-import runpy, sys, time
+import json, runpy, sys, time
+from datetime import datetime
+from pathlib import Path
+import psycopg
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from shadow_reservation_retirement import capture_reserved_backend
 api = runpy.run_path(sys.argv[1])
 capture = api["pin_backend_process"]
 parent, backend = map(int, sys.argv[2:4])
 target, source = sys.argv[4:6]
 target_port, source_port = map(int, sys.argv[6:8])
+settings = json.loads(sys.stdin.readline())
+dsn, ca = settings.pop("dsn"), settings.pop("ca")
+settings["journal_path"] = Path(settings["journal_path"])
+settings["journal_identity"] = tuple(settings["journal_identity"])
+system_id, started = settings.pop("expected_server")
+settings.update(target=(target, target_port), source=source, source_port=source_port,
+                expected_server=(system_id, datetime.fromisoformat(started)),
+                postmaster_host_pid=parent)
 try:
     capture(parent, backend, target, target_port, source, source_port % 65535 + 1)
 except ValueError:
     pass
 else:
     raise AssertionError("wrong route accepted")
-with capture(parent, backend, target, target_port, source, source_port) as pin:
-    assert not pin.exited()
-    print("live", flush=True)
-    sys.stdin.readline()
-    deadline = time.monotonic() + 5
-    while not pin.exited():
-        assert time.monotonic() < deadline, "pinned process has not exited"
-        time.sleep(0.02)
-    print("exited", flush=True)
-try:
-    pin.exited()
-except ValueError:
-    pass
-else:
-    raise AssertionError("closed process handle accepted")
+with psycopg.connect(dsn, sslmode="verify-full", sslrootcert=ca,
+                     connect_timeout=3, autocommit=True) as db:
+    for changed in ({"expected_server": ("0", settings["expected_server"][1])},
+                    {"generation": settings["installation"]},
+                    {"source_port": source_port % 65535 + 1}):
+        try:
+            with capture_reserved_backend(db, **(settings | changed)):
+                raise AssertionError("wrong reservation accepted")
+        except ValueError:
+            pass
+    with capture(parent, backend, target, target_port, source, source_port) as pin, (
+        capture_reserved_backend(db, **settings)
+    ) as observed_exit:
+        assert not pin.exited()
+        assert not observed_exit()
+        print("live", flush=True)
+        sys.stdin.readline()
+        deadline = time.monotonic() + 5
+        while not observed_exit():
+            assert time.monotonic() < deadline, "bound backend has not retired"
+            time.sleep(0.02)
+        assert pin.exited()
+        print("exited", flush=True)
+    for closed in (pin.exited, observed_exit):
+        try:
+            closed()
+        except (ValueError, OSError):
+            pass
+        else:
+            raise AssertionError("closed process evidence accepted")
 """
 
 
@@ -464,6 +493,18 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                         str(parent), str(pin.pid), target, source,
                         str(upstream_port), str(port),
                     ]) as owner:
+                        identity_stat = journal.stat()
+                        owner.stdin.write(json.dumps({
+                            "dsn": intents.alerts.DSN, "ca": ca,
+                            "journal_path": str(journal),
+                            "installation": identity[1], "generation": identity[3],
+                            "capacity": 1, "journal_identity": [
+                                identity_stat.st_dev, identity_stat.st_ino, identity_stat.st_uid,
+                            ],
+                            "login": login, "database": database,
+                            "expected_server": [pin.system_id, pin.postmaster_started.isoformat()],
+                        }) + "\\n")
+                        owner.stdin.flush()
                         assert _line(owner) == "live"
                         # Ensure the authenticated backend identity did not
                         # change during host process-handle capture.
