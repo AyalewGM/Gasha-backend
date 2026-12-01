@@ -743,20 +743,55 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
                 sql.Identifier(owner_login),
             ))
-            admin.execute(sql.SQL(
-                "GRANT SELECT, INSERT ON gasha_physical_witness.reservations TO {}"
-            ).format(sql.Identifier(owner_login)))
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.bindings "
+                "SELECT oid, %s, %s, 2 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                (identity[1], identity[3], owner_login),
+            )
+            for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
+                ).format(sql.Identifier(owner_login)))
             dsn = make_conninfo(
                 intents.alerts.DSN, user=owner_login, password=password, **tls,
             )
             with psycopg.connect(dsn, autocommit=True) as restricted:
                 for statement in (
+                    "SELECT * FROM gasha_physical_witness.reservations",
+                    "SELECT * FROM gasha_physical_witness.bindings",
+                    "INSERT INTO gasha_physical_witness.reservations "
+                    "SELECT installation, generation, 2, journal_sha256 "
+                    "FROM gasha_physical_witness.reservations",
                     "UPDATE gasha_physical_witness.reservations SET reservation_count = 1",
                     "DELETE FROM gasha_physical_witness.reservations",
                     "TRUNCATE gasha_physical_witness.reservations",
                 ):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         restricted.execute(statement)
+                digest = sha256(header).hexdigest()
+                append = "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)"
+                for installation, generation in (
+                    (str(uuid4()), identity[3]), (identity[1], str(uuid4())),
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        restricted.execute(append, (installation, generation, 0, digest, "a" * 64))
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        restricted.execute(
+                            "SELECT * FROM gasha_physical_witness.latest(%s, %s)",
+                            (installation, generation),
+                        )
+                for count, parent, next_digest in (
+                    (1, digest, "a" * 64), (0, "b" * 64, "a" * 64),
+                    (0, digest, digest), (0, digest, "malformed"),
+                ):
+                    with pytest.raises(psycopg.errors.InvalidParameterValue):
+                        restricted.execute(
+                            append, (identity[1], identity[3], count, parent, next_digest),
+                        )
+                assert restricted.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)",
+                    (identity[1], identity[3]),
+                ).fetchall() == [(0, digest)]
             with (
                 psycopg.connect(
                     intents.alerts.DSN, user=other_login, password=password,
@@ -801,7 +836,8 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             journal.write_bytes(committed)
             # A witness write denial must stop admission before any local append.
             admin.execute(sql.SQL(
-                "REVOKE INSERT ON gasha_physical_witness.reservations FROM {}"
+                "REVOKE EXECUTE ON FUNCTION "
+                "gasha_physical_witness.append(uuid, uuid, integer, text, text) FROM {}"
             ).format(sql.Identifier(owner_login)))
             with _process(args, owner_env) as gate:
                 env["TEST_GATE_PORT"] = _line(gate)
@@ -810,7 +846,8 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 assert gate.wait(timeout=10) != 0
             assert journal.read_bytes() == committed
             admin.execute(sql.SQL(
-                "GRANT INSERT ON gasha_physical_witness.reservations TO {}"
+                "GRANT EXECUTE ON FUNCTION "
+                "gasha_physical_witness.append(uuid, uuid, integer, text, text) TO {}"
             ).format(sql.Identifier(owner_login)))
             with _process(args, owner_env) as gate:
                 env["TEST_GATE_PORT"] = _line(gate)
@@ -820,12 +857,19 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                     with _process([sys.executable, "-u", "-c", _DENIED], env) as excess:
                         assert _line(excess) == "denied"
                     _stop(raw)
+            final_digest = sha256(journal.read_bytes()).hexdigest()
+            with psycopg.connect(dsn, autocommit=True) as restricted:
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    restricted.execute(
+                        "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)",
+                        (identity[1], identity[3], 2, final_digest, "a" * 64),
+                    )
             assert admin.execute(
                 "SELECT reservation_count, journal_sha256 "
                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
             ).fetchall() == [
                 (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
-                (2, sha256(journal.read_bytes()).hexdigest()),
+                (2, final_digest),
             ]
         finally:
             admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")

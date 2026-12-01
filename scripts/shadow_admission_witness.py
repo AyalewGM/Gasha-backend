@@ -1,8 +1,8 @@
 """Optional owner-only PostgreSQL witness for the synthetic admission journal.
 
 The separately provisioned witness must be durable and outside the gateway's
-journal rollback domain. The gateway login receives SELECT/INSERT only, never
-ownership or DELETE/UPDATE/TRUNCATE. Materializer/scorer logins receive none.
+journal rollback domain. The gateway login receives only scoped function execution, never
+ownership or direct table access. Materializer/scorer logins receive none.
 This is append-only reservation accounting, not retirement or release authority.
 An ambiguous commit or mismatch requires owner investigation; never auto-repair.
 """
@@ -29,9 +29,7 @@ class ReservationWitness:
         rows = self._db.execute(
             """
             SELECT reservation_count, journal_sha256
-              FROM gasha_physical_witness.reservations
-             WHERE installation = %s AND generation = %s
-             ORDER BY reservation_count DESC LIMIT 1
+              FROM gasha_physical_witness.latest(%s, %s)
             """,
             self._identity,
         ).fetchall()
@@ -39,27 +37,12 @@ class ReservationWitness:
             raise ValueError("physical admission witness mismatch")
 
     def append(self, state: bytes, record: bytes, count: int) -> None:
-        # The unique next sequence makes competing append attempts fail closed.
-        # The prior digest and latest-sequence predicate must both match.
+        # The database serializes and authorizes the scoped transition.
         self.check(state, count)
         row = self._db.execute(
-            """
-            INSERT INTO gasha_physical_witness.reservations
-                   (installation, generation, reservation_count, journal_sha256)
-            SELECT %s, %s, %s, %s
-             WHERE EXISTS (
-                SELECT 1 FROM gasha_physical_witness.reservations
-                 WHERE installation = %s AND generation = %s
-                   AND reservation_count = %s AND journal_sha256 = %s
-             ) AND NOT EXISTS (
-                SELECT 1 FROM gasha_physical_witness.reservations
-                 WHERE installation = %s AND generation = %s
-                   AND reservation_count > %s
-             )
-            RETURNING reservation_count
-            """,
-            (*self._identity, count + 1, sha256(state + record).hexdigest(),
-             *self._identity, count, sha256(state).hexdigest(), *self._identity, count),
+            "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)",
+            (*self._identity, count, sha256(state).hexdigest(),
+             sha256(state + record).hexdigest()),
         ).fetchone()
         if row != (count + 1,):
             raise ValueError("physical admission witness append rejected")
