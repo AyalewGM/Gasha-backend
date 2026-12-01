@@ -14,6 +14,18 @@ CREATE TABLE gasha_physical_witness.bindings (
     installation uuid NOT NULL,
     generation uuid NOT NULL,
     capacity integer NOT NULL CHECK (capacity BETWEEN 1 AND 32),
+    upstream_ip inet NOT NULL CHECK (
+        family(upstream_ip) = 4 AND masklen(upstream_ip) = 32
+        AND upstream_ip <> '0.0.0.0'::inet
+    ),
+    upstream_port integer NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
+    source_ip inet NOT NULL CHECK (
+        family(source_ip) = 4 AND masklen(source_ip) = 32
+        AND source_ip <> '0.0.0.0'::inet
+    ),
+    -- Conservatively allow one installation per numeric upstream endpoint,
+    -- even if a different source address is proposed.
+    UNIQUE (upstream_ip, upstream_port),
     -- No parallel generation, even with a different authenticated gateway.
     -- Rotation is deliberately unsupported until physical drainage is proven.
     UNIQUE (installation),
@@ -26,6 +38,49 @@ ALTER TABLE gasha_physical_witness.reservations
     REFERENCES gasha_physical_witness.bindings (installation, generation)
     ON DELETE RESTRICT ON UPDATE RESTRICT;
 REVOKE ALL ON ALL TABLES IN SCHEMA gasha_physical_witness FROM PUBLIC;
+
+-- Ordinary provisioning DML cannot change a pinned binding or erase witness
+-- history. The protected database owner remains a trusted DDL authority.
+CREATE FUNCTION gasha_physical_witness.reject_mutation()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+BEGIN
+    RAISE EXCEPTION 'immutable physical admission witness' USING ERRCODE = '42501';
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.reject_mutation() FROM PUBLIC;
+CREATE TRIGGER immutable_binding
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.bindings
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+CREATE TRIGGER immutable_history
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.reservations
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
+-- The first committed digest must encode the actual owner-pinned numeric
+-- route and capacity, not just an arbitrary caller-supplied hash.
+CREATE FUNCTION gasha_physical_witness.validate_seed()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_digest text;
+BEGIN
+    IF NEW.reservation_count = 0 THEN
+        SELECT encode(sha256(convert_to(format(
+            'v3 %s %s %s %s %s %s%s',
+            b.installation, b.generation, host(b.upstream_ip), b.upstream_port,
+            host(b.source_ip), b.capacity, chr(10)
+        ), 'UTF8')), 'hex') INTO v_digest
+        FROM gasha_physical_witness.bindings b
+        WHERE b.installation = NEW.installation AND b.generation = NEW.generation;
+        IF NOT FOUND OR NEW.journal_sha256 IS DISTINCT FROM v_digest THEN
+            RAISE EXCEPTION 'invalid witness route seed' USING ERRCODE = '22023';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.validate_seed() FROM PUBLIC;
+CREATE TRIGGER validate_route_seed
+    BEFORE INSERT ON gasha_physical_witness.reservations
+    FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_seed();
 
 -- Bind the actual authenticated login, not current_user or a caller assertion.
 CREATE FUNCTION gasha_physical_witness.latest(p_installation uuid, p_generation uuid)
@@ -89,7 +144,10 @@ $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.latest(uuid, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION gasha_physical_witness.append(uuid, uuid, integer, text, text) FROM PUBLIC;
 -- Protected owner provisions exactly one binding (actual login OID, identity,
--- capacity) before inserting its count=0 header digest after independently verified drainage.
+-- capacity, numeric upstream endpoint and source address) before inserting the
+-- matching count=0 header digest after independently verified drainage.
+-- Numeric endpoint uniqueness is not installed network isolation: aliases,
+-- alternate witness databases, or owner DDL must be prevented externally.
 -- Never delete witness history or replace a generation to reclaim capacity.
 -- Grant only schema USAGE and EXECUTE on the two functions to that login.
 -- Never grant table access, ownership, mutation, reset, or materializer access.
