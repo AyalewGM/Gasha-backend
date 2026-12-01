@@ -58,7 +58,7 @@ def test_worker_private_namespace_denies_direct_route_and_relays_through_gateway
     # supplemental groups, and cannot acquire privilege through exec.
     # Real kernel namespace/UID/socket boundary, TCP fixture and recording
     # witness only; this is not installed PostgreSQL or HBA acceptance.
-    for executable in ("unshare", "ip", "setpriv", "iptables", "nsenter"):
+    for executable in ("unshare", "ip", "setpriv", "iptables", "nsenter", "python3"):
         assert shutil.which(executable), f"required namespace tool: {executable}"
     service_uid, worker_uid, worker_gid, outsider_uid = 62001, 62002, 62004, 62003
     source = Path(__file__).resolve().parents[1]
@@ -80,7 +80,8 @@ def test_worker_private_namespace_denies_direct_route_and_relays_through_gateway
         journal = directory / "state"
         evidence = directory / "witness"
         endpoint = str(directory / ".s.PGSQL.15432")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+        inherited, peer = socket.socketpair()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream, inherited, peer:
             upstream.bind(("127.0.0.1", 0))
             upstream.listen(1)
             upstream.settimeout(10)
@@ -115,6 +116,7 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                 generation, str(info.st_dev), str(info.st_ino), str(worker_uid),
             ]
             worker_code = """
+import errno
 import os
 import socket
 import sys
@@ -134,6 +136,14 @@ assert all(int(status[key].strip(), 16) == 0
 assert status["NoNewPrivs"].strip() == "1"
 assert not os.access(Path(sys.argv[1]) / "shadow_worker_transport.py", os.W_OK)
 assert not os.access(Path(sys.argv[1]), os.W_OK)
+# The owner intentionally passed a live socket descriptor to the launcher.
+# It must not survive into the worker; tolerate reuse only for a different inode.
+try:
+    info = os.fstat(int(sys.argv[7]))
+except OSError as exc:
+    assert exc.errno == errno.EBADF
+else:
+    assert (info.st_dev, info.st_ino) != (int(sys.argv[8]), int(sys.argv[9]))
 try:
     with socket.create_connection(("127.0.0.1", int(sys.argv[6])), timeout=2):
         raise AssertionError("direct host route unexpectedly reachable")
@@ -152,10 +162,12 @@ with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.arg
                 "/bin/sh", str(root / "shadow_worker_namespace.sh"),
                 str(worker_uid), str(worker_gid),
             ]
+            inherited_info = os.fstat(inherited.fileno())
             worker_args += [
                 sys.executable, "-I", "-B", "-c", worker_code, str(root),
                 str(directory), str(worker_uid), str(worker_gid),
-                os.readlink("/proc/self/ns/net"), str(port),
+                os.readlink("/proc/self/ns/net"), str(port), str(inherited.fileno()),
+                str(inherited_info.st_dev), str(inherited_info.st_ino),
             ]
             with subprocess.Popen(
                 gateway_args, user=service_uid, group=worker_gid, extra_groups=[],
@@ -166,10 +178,15 @@ with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.arg
                     assert gateway.stdout.readline().strip() == endpoint
                     with subprocess.Popen(
                         worker_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                        pass_fds=(inherited.fileno(),),
                     ) as worker:
                         try:
                             assert select.select([worker.stdout], [], [], 10)[0]
                             relay_port = int(worker.stdout.readline().strip())
+                            # The socket was live, not an already-invalid descriptor.
+                            inherited.sendall(b"live")
+                            peer.settimeout(2)
+                            assert peer.recv(4) == b"live"
                             # The root test harness deliberately places a foreign UID
                             # (even in the worker group) in the same network namespace.
                             # Without the owner rule, it can take the one-shot relay.
