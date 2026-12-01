@@ -15,9 +15,11 @@ from uuid import UUID
 
 from gasha.cases.shadow_delivery_runtime import (
     MaterializerEndpoint,
+    build_protected_shadow_delivery_runtime,
     build_shadow_delivery_runtime,
 )
 from gasha.cases.shadow_materializer_checkout import DedicatedMaterializerCheckout
+from gasha.cases.shadow_worker_transport import WorkerGatewayRoute
 from gasha.postgres_evaluations import AlertIntentPolicy
 from gasha.security.access import TrustedPrincipal
 
@@ -158,5 +160,28 @@ def build_shadow_delivery_supervisor(
     checkout = build_shadow_delivery_runtime(
         configuration, credential, endpoint=endpoint, login=login, schema=schema,
         binding_id=binding_id, enabled=enabled, capacity=2,
+    )
+    return None if checkout is None else ShadowDeliverySupervisor(checkout)
+
+
+def build_protected_shadow_delivery_supervisor(
+    configuration: AlertIntentPolicy,
+    credential: Callable[[], TrustedPrincipal],
+    *,
+    endpoint: MaterializerEndpoint,
+    gateway_route: WorkerGatewayRoute,
+    login: str,
+    schema: str,
+    binding_id: UUID,
+    enabled: bool = False,
+) -> ShadowDeliverySupervisor | None:
+    """Compose both dedicated lanes through the mandatory protected route.
+
+    Owner-installed identity and network isolation remain prerequisites.
+    The direct diagnostic factory is not a fallback for this supervisor.
+    """
+    checkout = build_protected_shadow_delivery_runtime(
+        configuration, credential, endpoint=endpoint, gateway_route=gateway_route,
+        login=login, schema=schema, binding_id=binding_id, enabled=enabled, capacity=2,
     )
     return None if checkout is None else ShadowDeliverySupervisor(checkout)
