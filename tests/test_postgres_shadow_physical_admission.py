@@ -709,3 +709,110 @@ def test_server_inventory_keeps_mapped_ipv6_and_non_established_states():
     with pytest.raises(ValueError, match="row"):
         inventory["route_inventory"](header + "truncated\n", header,
                                      "192.0.2.1", 5432, "192.0.2.2")
+
+
+def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_path):
+    """Actual independent commit and restricted-login negatives; no release authority."""
+    from hashlib import sha256
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    ca = os.environ["GASHA_TEST_POSTGRES_TLS_CA"]
+    params = conninfo_to_dict(intents.alerts.DSN)
+    upstream_port = params.get("port", 5432)
+    root = Path(__file__).resolve().parents[1]
+    journal = tmp_path / "witness.state"
+    header, identity = _provision(journal, upstream_port, 2)
+    owner_login = "gasha_witness_" + uuid4().hex[:12]
+    other_login = "gasha_witness_denied_" + uuid4().hex[:12]
+    password = uuid4().hex
+    tls = {"sslmode": "verify-full", "sslrootcert": ca}
+    with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls) as admin:
+        for login in (owner_login, other_login):
+            admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+                sql.Identifier(login), sql.Literal(password),
+            ))
+        try:
+            admin.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
+                (identity[1], identity[3], sha256(header).hexdigest()),
+            )
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                sql.Identifier(owner_login),
+            ))
+            admin.execute(sql.SQL(
+                "GRANT SELECT, INSERT ON gasha_physical_witness.reservations TO {}"
+            ).format(sql.Identifier(owner_login)))
+            dsn = make_conninfo(
+                intents.alerts.DSN, user=owner_login, password=password, **tls,
+            )
+            with psycopg.connect(dsn, autocommit=True) as restricted:
+                for statement in (
+                    "UPDATE gasha_physical_witness.reservations SET reservation_count = 1",
+                    "DELETE FROM gasha_physical_witness.reservations",
+                    "TRUNCATE gasha_physical_witness.reservations",
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        restricted.execute(statement)
+            with (
+                psycopg.connect(
+                    intents.alerts.DSN, user=other_login, password=password,
+                    autocommit=True, **tls,
+                ) as denied,
+                pytest.raises(psycopg.errors.InsufficientPrivilege),
+            ):
+                denied.execute("SELECT * FROM gasha_physical_witness.reservations")
+            args = [
+                sys.executable, "-u", str(root / "scripts/shadow_physical_admission.py"),
+                "--listen-ip", "127.0.0.1", "--listen-port", "0",
+                "--upstream-ip", "127.0.0.1", "--upstream-port", str(upstream_port),
+                "--capacity", "2", "--journal", str(journal), *identity, "--witness",
+            ]
+            env = dict(os.environ, GASHA_PHYSICAL_WITNESS_DSN=dsn)
+            with _process(args, env) as gate:
+                env["TEST_GATE_PORT"] = _line(gate)
+                with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
+                    assert _line(raw) == "raw"
+                    committed = journal.read_bytes()
+                    assert len(_reserved_ports(journal, header)) == 1
+                    assert admin.execute(
+                        "SELECT reservation_count, journal_sha256 "
+                        "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                    ).fetchall() == [
+                        (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
+                    ]
+                    gate.kill()
+                    gate.wait(timeout=5)
+                    _stop(raw)
+            # Simulate a restored old local snapshot on the original pinned inode.
+            inode = journal.stat().st_ino
+            journal.write_bytes(header)
+            assert journal.stat().st_ino == inode
+            failed = subprocess.run(args, env=env, capture_output=True, timeout=10, check=False)
+            assert failed.returncode != 0 and not failed.stdout
+            assert b"physical admission witness mismatch" in failed.stderr
+            assert journal.read_bytes() == header
+            # Restore the exact committed bytes, not a reset or guessed state.
+            journal.write_bytes(committed)
+            with _process(args, env) as gate:
+                env["TEST_GATE_PORT"] = _line(gate)
+                with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
+                    assert _line(raw) == "raw"
+                    assert len(_reserved_ports(journal, header)) == 2
+                    with _process([sys.executable, "-u", "-c", _DENIED], env) as excess:
+                        assert _line(excess) == "denied"
+                    _stop(raw)
+            assert admin.execute(
+                "SELECT reservation_count, journal_sha256 "
+                "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+            ).fetchall() == [
+                (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
+                (2, sha256(journal.read_bytes()).hexdigest()),
+            ]
+        finally:
+            admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
+            for login in (owner_login, other_login):
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
