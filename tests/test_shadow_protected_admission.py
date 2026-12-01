@@ -1,6 +1,9 @@
 """Protected gateway launch negatives, without activating a runtime."""
 import json
 import os
+import select
+import socket
+import subprocess
 import sys
 from contextlib import contextmanager
 from hashlib import sha256
@@ -32,6 +35,7 @@ def manifest():
         "journal_inode": 2,
         "lifetime_seconds": 60,
         "service_uid": 1001,
+        "worker_uid": 1002,
         "witness_host": "witness.example.test",
         "witness_ip": "192.0.2.3",
         "witness_port": 5432,
@@ -49,6 +53,9 @@ def manifest():
         ("listen_port", 0),
         ("lifetime_seconds", 301),
         ("service_uid", 0),
+        ("worker_uid", 0),
+        ("worker_uid", True),
+        ("worker_uid", 1001),
         ("journal_inode", 0),
         ("upstream_ip", "localhost"),
         ("source_ip", "0.0.0.0"),
@@ -161,13 +168,14 @@ def test_main_requires_witness_and_exact_service_identity(
         protected, "_read_protected", lambda _fd, name, _limit, **_kw: files[name],
     )
     monkeypatch.setattr(protected, "connect_witness", connect)
+    monkeypatch.setattr(protected, "_listener_path", lambda _m: "/run/fixture/.s.PGSQL.15432")
     monkeypatch.setattr(protected, "run", lambda *a, **kw: captured.append((a, kw)))
     monkeypatch.setattr(os, "getuid", lambda: manifest["service_uid"])
     monkeypatch.setattr(os, "geteuid", lambda: manifest["service_uid"])
     protected.main()
     args, kwargs = captured.pop()
-    assert args[:3] == (("127.0.0.1", 15432), ("192.0.2.1", 5432), 2)
-    assert kwargs == {"witness": witness}
+    assert args[:3] == ("/run/fixture/.s.PGSQL.15432", ("192.0.2.1", 5432), 2)
+    assert kwargs == {"witness": witness, "worker_uid": manifest["worker_uid"]}
 
     monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py", "--no-witness"])
     with pytest.raises(SystemExit, match="no arguments"):
@@ -187,3 +195,76 @@ def test_main_requires_witness_and_exact_service_identity(
     with pytest.raises(SystemExit, match="rejected"):
         protected.main()
     assert captured == []
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or os.getuid() == 0,
+    reason="requires Linux unprivileged test runner",
+)
+@pytest.mark.parametrize("authorized", [False, True])
+def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized):
+    # Use a real kernel Unix socket peer and a real TCP upstream listener.
+    # The two cases intentionally vary the trusted UID, not client assertions.
+    # The witness is a recording double; actual PG witness is tested separately.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        upstream.settimeout(2)
+        port = upstream.getsockname()[1]
+        installation, generation = str(uuid4()), str(uuid4())
+        journal = tmp_path / "state"
+        header = f"v3 {installation} {generation} 127.0.0.1 {port} 127.0.0.1 1\n".encode()
+        journal.write_bytes(header)
+        journal.chmod(0o600)
+        info = journal.stat()
+        endpoint = str(tmp_path / "sock")
+        evidence = tmp_path / "witness"
+        worker_uid = os.getuid() if authorized else (1 if os.getuid() != 1 else 2)
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import run
+
+class Witness:
+    def check(self, state, count):
+        pass
+    def append(self, state, record, count):
+        Path(sys.argv[2]).write_bytes(record)
+
+run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
+    Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+"""
+        args = [
+            sys.executable, "-c", script,
+            str(Path(__file__).resolve().parents[1] / "scripts"),
+            str(evidence), endpoint, str(port), str(journal), installation, generation,
+            str(info.st_dev), str(info.st_ino), str(worker_uid),
+        ]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as gateway:
+            try:
+                assert select.select([gateway.stdout], [], [], 10)[0]
+                assert gateway.stdout.readline().strip() == endpoint
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(5)
+                    client.connect(endpoint)
+                    if authorized:
+                        with upstream.accept()[0] as remote:
+                            remote.settimeout(5)
+                            client.sendall(b"fixture")
+                            assert remote.recv(7) == b"fixture"
+                            remote.sendall(b"ok")
+                            assert client.recv(2) == b"ok"
+                        assert evidence.read_bytes()
+                        assert journal.read_bytes() == header + evidence.read_bytes()
+                    else:
+                        assert client.recv(1) == b""
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert not evidence.exists()
+                        assert journal.read_bytes() == header
+                        assert gateway.poll() is None
+            finally:
+                gateway.terminate()
+                gateway.wait(timeout=5)

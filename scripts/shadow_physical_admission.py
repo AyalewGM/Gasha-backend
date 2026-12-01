@@ -22,6 +22,7 @@ import os
 import select
 import socket
 import stat
+import struct
 from pathlib import Path
 from threading import Thread
 from time import monotonic
@@ -130,12 +131,38 @@ def _verify_path(path: Path, info: os.stat_result) -> None:
         raise ValueError("physical admission journal identity changed")
 
 
+def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
+    """Linux supplies the connecting process credentials, never client bytes."""
+    if client.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
+        return False
+    try:
+        pid, uid, _gid = struct.unpack(
+            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+        )
+    except OSError:
+        return False
+    return pid > 0 and uid == worker_uid
+
+
 def run(
-    listen: tuple[str, int], target: tuple[str, int], capacity: int,
+    listen: tuple[str, int] | str, target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
     journal_device: int, journal_inode: int, source_ip: str, lifetime: int = 60,
-    *, witness=None,
+    *, witness=None, worker_uid: int | None = None,
 ) -> None:
+    # The TCP mode exists only for the diagnostic harness. Protected mode
+    # has no TCP fallback and requires both a witness and a kernel peer UID.
+    if isinstance(listen, str):
+        if (
+            type(worker_uid) is not int or not 1 <= worker_uid <= 2**32 - 2
+            or witness is None or not hasattr(socket, "SO_PEERCRED")
+        ):
+            raise ValueError("protected admission requires a worker UID and witness")
+        family = socket.AF_UNIX
+    else:
+        if worker_uid is not None:
+            raise ValueError("TCP admission cannot authenticate local peers")
+        family = socket.AF_INET
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
@@ -160,12 +187,19 @@ def run(
         ports = _ports(state, header, capacity)
         if witness is not None:
             witness.check(state, len(ports))
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        with socket.socket(family, socket.SOCK_STREAM) as listener:
             listener.bind(listen)
+            if isinstance(listen, str):
+                # The protected service owns the containing directory.
+                # Permission to reach the socket is not permission to reserve.
+                os.chmod(listen, 0o666)
             listener.listen(64)
-            print(listener.getsockname()[1], flush=True)
+            print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
                 client, _ = listener.accept()
+                if worker_uid is not None and not _peer_allowed(client, worker_uid):
+                    client.close()
+                    continue
                 try:
                     _verify_path(journal_path, info)
                     journal.seek(0)

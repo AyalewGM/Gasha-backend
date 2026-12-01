@@ -26,6 +26,7 @@ from shadow_physical_admission import _header, run
 
 _CONFIG = Path("/etc/gasha/shadow-admission")
 _JOURNAL = Path("/var/lib/gasha-shadow-admission/admission.state")
+_SOCKET_DIR = Path("/run/gasha-shadow-admission")
 _TRUSTED_UID = 0
 
 
@@ -110,6 +111,7 @@ class AdmissionManifest:
     journal_inode: int
     lifetime_seconds: int
     service_uid: int
+    worker_uid: int
     witness_host: str
     witness_ip: str
     witness_port: int
@@ -130,11 +132,14 @@ class AdmissionManifest:
             (manifest.capacity, 1, 32),
             (manifest.lifetime_seconds, 1, 300),
             (manifest.service_uid, 1, 2**32 - 2),
+            (manifest.worker_uid, 1, 2**32 - 2),
             (manifest.journal_device, 0, 2**64 - 1),
             (manifest.journal_inode, 1, 2**64 - 1),
         ):
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError("invalid admission manifest numeric field")
+        if manifest.worker_uid == manifest.service_uid:
+            raise ValueError("worker and admission service identities must differ")
         for value in (manifest.installation, manifest.generation):
             if type(value) is not str:
                 raise ValueError("invalid admission manifest identity")
@@ -209,6 +214,31 @@ def connect_witness(manifest: AdmissionManifest, ca: bytes, password: bytes):
             yield ReservationWitness(db, manifest.installation, manifest.generation)
 
 
+def _listener_path(manifest: AdmissionManifest) -> str:
+    """Require a preprovisioned private-writer directory under trusted /run."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root = os.open("/", flags)
+    try:
+        _directory_is_protected(root)
+        parent = os.open(_SOCKET_DIR.parent.name, flags, dir_fd=root)
+        try:
+            _directory_is_protected(parent)
+            directory = os.open(_SOCKET_DIR.name, flags, dir_fd=parent)
+            try:
+                info = os.fstat(directory)
+                if info.st_uid != manifest.service_uid or stat.S_IMODE(info.st_mode) != 0o755:
+                    raise PermissionError("unprotected admission socket directory")
+            finally:
+                os.close(directory)
+        finally:
+            os.close(parent)
+    finally:
+        os.close(root)
+    # No unlink or replacement of stale sockets. A failed bind requires owner
+    # intervention; a caller cannot select a different endpoint.
+    return str(_SOCKET_DIR / f".s.PGSQL.{manifest.listen_port}")
+
+
 def main() -> None:
     if len(sys.argv) != 1:
         raise SystemExit("protected admission accepts no arguments")
@@ -220,15 +250,16 @@ def main() -> None:
                 raise PermissionError("admission service identity mismatch")
             ca = _read_protected(directory, "witness-ca.pem", 1024 * 1024)
             password = _read_protected(directory, "witness-password", 512, secret=True)
+        listen = _listener_path(manifest)
         with connect_witness(manifest, ca, password) as witness:
             # run() verifies the exact journal inode/header and the committed
             # witness digest before opening its listener; no optional fallback.
             run(
-                ("127.0.0.1", manifest.listen_port),
+                listen,
                 (manifest.upstream_ip, manifest.upstream_port),
                 manifest.capacity, _JOURNAL, manifest.installation, manifest.generation,
                 manifest.journal_device, manifest.journal_inode, manifest.source_ip,
-                manifest.lifetime_seconds, witness=witness,
+                manifest.lifetime_seconds, witness=witness, worker_uid=manifest.worker_uid,
             )
     except Exception:  # noqa: BLE001 - top-level fail-closed diagnostic boundary
         # Even unexpected driver/runtime errors must not expose credentials or
