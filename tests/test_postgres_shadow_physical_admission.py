@@ -736,10 +736,6 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             ))
         try:
             admin.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
-            admin.execute(
-                "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
-                (identity[1], identity[3], sha256(header).hexdigest()),
-            )
             admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
                 sql.Identifier(owner_login),
             ))
@@ -748,6 +744,31 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 "SELECT oid, %s, %s, 2 FROM pg_catalog.pg_roles WHERE rolname = %s",
                 (identity[1], identity[3], owner_login),
             )
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
+                (identity[1], identity[3], sha256(header).hexdigest()),
+            )
+            # A second real login cannot be provisioned for the same installation,
+            # even with a fresh generation and a different capacity.
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                admin.execute(
+                    "INSERT INTO gasha_physical_witness.bindings "
+                    "SELECT oid, %s, %s, 2 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                    (identity[1], str(uuid4()), other_login),
+                )
+            # The committed zero record pins the generation even if no socket
+            # was ever opened. No reset/rotation is supported by this schema.
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                admin.execute(
+                    "DELETE FROM gasha_physical_witness.bindings WHERE installation = %s",
+                    (identity[1],),
+                )
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                admin.execute(
+                    "UPDATE gasha_physical_witness.bindings SET generation = %s "
+                    "WHERE installation = %s",
+                    (str(uuid4()), identity[1]),
+                )
             for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
                 admin.execute(sql.SQL(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
@@ -872,6 +893,78 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             assert admin.execute(
                 "SELECT reservation_count, journal_sha256 "
                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+            ).fetchall() == [
+                (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
+                (2, final_digest),
+            ]
+            # A genuinely separate installation can coexist. Its authenticated
+            # gateway must not read or append to the first installation.
+            other_identity = (str(uuid4()), str(uuid4()))
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.bindings "
+                "SELECT oid, %s, %s, 1 FROM pg_catalog.pg_roles WHERE rolname = %s",
+                (*other_identity, other_login),
+            )
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
+                (*other_identity, "b" * 64),
+            )
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                sql.Identifier(other_login),
+            ))
+            for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
+                ).format(sql.Identifier(other_login)))
+            other_dsn = make_conninfo(
+                intents.alerts.DSN, user=other_login, password=password, **tls,
+            )
+            with psycopg.connect(other_dsn, autocommit=True) as peer:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    peer.execute(
+                        "SELECT * FROM gasha_physical_witness.latest(%s, %s)",
+                        (identity[1], identity[3]),
+                    )
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    peer.execute(append, (identity[1], identity[3], 2, final_digest, "a" * 64))
+                assert peer.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", other_identity,
+                ).fetchall() == [(0, "b" * 64)]
+            with psycopg.connect(dsn, autocommit=True) as restricted:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    restricted.execute(append, (*other_identity, 0, "b" * 64, "a" * 64))
+
+            # Two live sessions of the second login race for its only slot.
+            # One may commit; the other must observe the new count and fail.
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+
+            start = Barrier(2)
+
+            def compete(next_digest):
+                with psycopg.connect(other_dsn, autocommit=True) as peer:
+                    peer.execute("SET statement_timeout = '5s'")
+                    start.wait(timeout=10)
+                    try:
+                        assert peer.execute(
+                            append, (*other_identity, 0, "b" * 64, next_digest),
+                        ).fetchone() == (1,)
+                    except psycopg.errors.InvalidParameterValue:
+                        return False
+                    return True
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert sorted(pool.map(compete, ("c" * 64, "d" * 64))) == [False, True]
+            assert admin.execute(
+                "SELECT reservation_count FROM gasha_physical_witness.reservations "
+                "WHERE installation = %s ORDER BY reservation_count",
+                (other_identity[0],),
+            ).fetchall() == [(0,), (1,)]
+            assert admin.execute(
+                "SELECT reservation_count, journal_sha256 "
+                "FROM gasha_physical_witness.reservations "
+                "WHERE installation = %s ORDER BY reservation_count",
+                (identity[1],),
             ).fetchall() == [
                 (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
                 (2, final_digest),

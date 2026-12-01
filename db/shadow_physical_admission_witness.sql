@@ -14,8 +14,17 @@ CREATE TABLE gasha_physical_witness.bindings (
     installation uuid NOT NULL,
     generation uuid NOT NULL,
     capacity integer NOT NULL CHECK (capacity BETWEEN 1 AND 32),
+    -- No parallel generation, even with a different authenticated gateway.
+    -- Rotation is deliberately unsupported until physical drainage is proven.
+    UNIQUE (installation),
     UNIQUE (installation, generation)
 );
+-- Once the initial witness is committed, neither deletion nor re-keying of
+-- its binding is allowed by ordinary provisioning DML. Retain history.
+ALTER TABLE gasha_physical_witness.reservations
+    ADD FOREIGN KEY (installation, generation)
+    REFERENCES gasha_physical_witness.bindings (installation, generation)
+    ON DELETE RESTRICT ON UPDATE RESTRICT;
 REVOKE ALL ON ALL TABLES IN SCHEMA gasha_physical_witness FROM PUBLIC;
 
 -- Bind the actual authenticated login, not current_user or a caller assertion.
@@ -80,7 +89,8 @@ $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.latest(uuid, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION gasha_physical_witness.append(uuid, uuid, integer, text, text) FROM PUBLIC;
 -- Protected owner provisions exactly one binding (actual login OID, identity,
--- capacity) and one count=0 header digest after independently verified drainage.
+-- capacity) before inserting its count=0 header digest after independently verified drainage.
+-- Never delete witness history or replace a generation to reclaim capacity.
 -- Grant only schema USAGE and EXECUTE on the two functions to that login.
 -- Never grant table access, ownership, mutation, reset, or materializer access.
 -- The gateway remains trusted to compute the next journal digest; this is not
