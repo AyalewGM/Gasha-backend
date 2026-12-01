@@ -22,7 +22,8 @@ esac
 # The root owner is trusted; ordinary processes may not join or alter it.
 # The IPv4 TCP relay is loopback-only. Deny foreign socket-owner UIDs even
 # if a different unprivileged UID has been placed in this same namespace.
-# Same-UID exclusivity and descriptor non-transfer remain service obligations.
+# Same-UID exclusivity, trusted standard I/O and post-launch descriptor
+# non-transfer remain service obligations.
 # If any setup step fails, do not execute the worker.
 exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/unshare --net -- /bin/sh -eu -c '
     /usr/sbin/ip link set lo up
@@ -31,5 +32,13 @@ exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/unshare --net -- /bin/sh -eu -c
     shift 2
     /usr/sbin/iptables -w 5 -A OUTPUT -o lo -p tcp -m owner ! --uid-owner "$uid" -j REJECT --reject-with tcp-reset
     exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-        --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"
+        --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+        /usr/bin/python3 -I -S -c "
+import os
+import sys
+# Close every inherited descriptor above standard I/O before worker exec.
+# /proc includes descriptors above a subsequently lowered RLIMIT_NOFILE.
+os.closerange(3, max(map(int, os.listdir(\"/proc/self/fd\"))) + 1)
+os.execv(sys.argv[1], sys.argv[1:])
+" "$@"
 ' gasha-shadow-netns "$uid" "$gid" "$@"
