@@ -771,8 +771,10 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 "--upstream-ip", "127.0.0.1", "--upstream-port", str(upstream_port),
                 "--capacity", "2", "--journal", str(journal), *identity, "--witness",
             ]
-            env = dict(os.environ, GASHA_PHYSICAL_WITNESS_DSN=dsn)
-            with _process(args, env) as gate:
+            owner_env = dict(os.environ, GASHA_PHYSICAL_WITNESS_DSN=dsn)
+            env = dict(os.environ)
+            env.pop("GASHA_PHYSICAL_WITNESS_DSN", None)
+            with _process(args, owner_env) as gate:
                 env["TEST_GATE_PORT"] = _line(gate)
                 with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
                     assert _line(raw) == "raw"
@@ -791,13 +793,26 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             inode = journal.stat().st_ino
             journal.write_bytes(header)
             assert journal.stat().st_ino == inode
-            failed = subprocess.run(args, env=env, capture_output=True, timeout=10, check=False)
+            failed = subprocess.run(args, env=owner_env, capture_output=True, timeout=10, check=False)
             assert failed.returncode != 0 and not failed.stdout
             assert b"physical admission witness mismatch" in failed.stderr
             assert journal.read_bytes() == header
             # Restore the exact committed bytes, not a reset or guessed state.
             journal.write_bytes(committed)
-            with _process(args, env) as gate:
+            # A witness write denial must stop admission before any local append.
+            admin.execute(sql.SQL(
+                "REVOKE INSERT ON gasha_physical_witness.reservations FROM {}"
+            ).format(sql.Identifier(owner_login)))
+            with _process(args, owner_env) as gate:
+                env["TEST_GATE_PORT"] = _line(gate)
+                with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                    assert _line(denied) == "denied"
+                assert gate.wait(timeout=10) != 0
+            assert journal.read_bytes() == committed
+            admin.execute(sql.SQL(
+                "GRANT INSERT ON gasha_physical_witness.reservations TO {}"
+            ).format(sql.Identifier(owner_login)))
+            with _process(args, owner_env) as gate:
                 env["TEST_GATE_PORT"] = _line(gate)
                 with _process([sys.executable, "-u", "-c", _RAW], env) as raw:
                     assert _line(raw) == "raw"
