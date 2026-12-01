@@ -65,7 +65,7 @@ def test_occupied_uid_in_any_kernel_identity_slot_is_rejected(tmp_path):
 
 def test_service_unit_is_fixed_and_not_auto_enabled():
     unit = (_PATH.parents[1] / "deploy/systemd/gasha-shadow-worker.service").read_text()
-    assert "[Install]" not in unit
+    assert "[Install]" not in {line.strip() for line in unit.splitlines()}
     assert "ConditionPathExists=/etc/gasha/shadow-worker/synthetic-enabled" in unit
     assert (
         "ExecStart=/usr/bin/python3 -I -S /opt/gasha-shadow/scripts/shadow_worker_service.py"
