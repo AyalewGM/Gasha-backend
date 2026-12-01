@@ -230,8 +230,9 @@ def main() -> None:
                 manifest.journal_device, manifest.journal_inode, manifest.source_ip,
                 manifest.lifetime_seconds, witness=witness,
             )
-    except Exception:
-        # Do not expose connection strings or driver diagnostics to clients/logs.
+    except Exception:  # noqa: BLE001 - top-level fail-closed diagnostic boundary
+        # Even unexpected driver/runtime errors must not expose credentials or
+        # connection diagnostics; terminate without a traceback or fallback.
         raise SystemExit("protected admission launch or operation rejected") from None
 
 
