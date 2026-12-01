@@ -190,9 +190,9 @@ def run(
         with socket.socket(family, socket.SOCK_STREAM) as listener:
             listener.bind(listen)
             if isinstance(listen, str):
-                # The protected service owns the containing directory.
-                # Permission to reach the socket is not permission to reserve.
-                os.chmod(listen, 0o666)
+                # The protected launcher requires a setgid, non-public directory.
+                # Group reachability is not authority: SO_PEERCRED is still required.
+                os.chmod(listen, 0o660)
             listener.listen(64)
             print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
