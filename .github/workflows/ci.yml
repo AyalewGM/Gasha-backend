@@ -159,6 +159,20 @@ jobs:
           assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
           print("Distinct UID socket admission: one executed test, zero skips/failures")
           PY
+      - name: Execute protected worker namespace boundary
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-worker-netns.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_worker_installed_namespace.py
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 2
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Protected worker namespace: two executed tests, zero skips/failures")
+          PY
       - name: Provision disposable PostgreSQL TLS identity
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
