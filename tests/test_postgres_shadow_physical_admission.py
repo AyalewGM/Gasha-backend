@@ -1057,18 +1057,27 @@ def test_witness_provisioning_is_atomic_and_restricted():
             with psycopg.connect(
                 intents.alerts.DSN, user=provisioner, password=password, autocommit=True, **tls,
             ) as operator:
-                for statement in (
+                raw_binding = (
                     "INSERT INTO gasha_physical_witness.bindings "
                     "SELECT oid, gen_random_uuid(), gen_random_uuid(), 1, "
                     "'192.0.2.3'::inet, 5432, '192.0.2.4'::inet FROM pg_catalog.pg_roles "
-                    "WHERE rolname = session_user",
+                    "WHERE rolname = session_user"
+                )
+                raw_history = (
                     "INSERT INTO gasha_physical_witness.reservations "
-                    "VALUES (gen_random_uuid(), gen_random_uuid(), 32, repeat('a', 64))",
+                    "VALUES (gen_random_uuid(), gen_random_uuid(), 32, repeat('a', 64))"
+                )
+                raw_append = (
+                    "SELECT gasha_physical_witness.append("
+                    "gen_random_uuid(), gen_random_uuid(), 0, repeat('a', 64), repeat('b', 64))"
+                )
+                for statement in (
+                    raw_binding,
+                    raw_history,
                     "ALTER TABLE gasha_physical_witness.reservations DISABLE TRIGGER ALL",
                     "SELECT * FROM gasha_physical_witness.reservations",
                     "SELECT * FROM gasha_physical_witness.bindings",
-                    "SELECT gasha_physical_witness.append("
-                    "gen_random_uuid(), gen_random_uuid(), 0, repeat('a', 64), repeat('b', 64))",
+                    raw_append,
                     "SELECT * FROM gasha_physical_witness.latest(gen_random_uuid(), gen_random_uuid())",
                 ):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
