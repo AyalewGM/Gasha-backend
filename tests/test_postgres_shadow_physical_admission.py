@@ -306,6 +306,55 @@ def test_physical_gateway_rejects_changed_identity_and_preserves_partial_crash(t
     assert journal.read_bytes() == header
 
 
+
+# The disposable test owner, not the materializer, pins a host process handle.
+# The PID originates from the authenticated exact-route observer.
+_PROCESS_PIN = """
+import runpy, sys, time
+api = runpy.run_path(sys.argv[1])
+capture = api["pin_backend_process"]
+parent, backend = map(int, sys.argv[2:4])
+target, source = sys.argv[4:6]
+target_port, source_port = map(int, sys.argv[6:8])
+try:
+    capture(parent, backend, target, target_port, source, source_port % 65535 + 1)
+except ValueError:
+    pass
+else:
+    raise AssertionError("wrong route accepted")
+with capture(parent, backend, target, target_port, source, source_port) as pin:
+    assert not pin.exited()
+    print("live", flush=True)
+    sys.stdin.readline()
+    deadline = time.monotonic() + 5
+    while not pin.exited():
+        assert time.monotonic() < deadline, "pinned process has not exited"
+        time.sleep(0.02)
+    print("exited", flush=True)
+try:
+    pin.exited()
+except ValueError:
+    pass
+else:
+    raise AssertionError("closed process handle accepted")
+"""
+
+
+def _postmaster_host_pid(admin):
+    container = os.environ.get("GASHA_TEST_PG_CONTAINER")
+    if container:
+        return int(subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.State.Pid}}", container],
+            text=True, timeout=5,
+        ).strip())
+    # Explicit local PostgreSQL topology only; no guessed namespace mapping.
+    assert not os.environ.get("GASHA_TEST_PG_DIRECT_TARGET")
+    pid = admin.execute("SELECT pg_backend_pid()").fetchone()[0]
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(next(line.split()[1] for line in status.splitlines()
+                    if line.startswith("PPid:")))
+
+
 def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(outbox, tmp_path):
     import runpy
 
@@ -390,7 +439,26 @@ def test_owner_observer_pins_authenticated_backend_and_denies_live_or_unknown(ou
                         pytest.raises(ValueError, match="autocommit"),
                     ):
                         absent(transaction, pin)
-                    _stop(tls)
+                    parent = _postmaster_host_pid(admin)
+                    # CI uses the disposable container's host PID namespace.
+                    # Root is needed only in the owner-side test helper to
+                    # inspect PostgreSQL's process-owned descriptors.
+                    owner_prefix = ["sudo", "-n"] if os.geteuid() != 0 else []
+                    with _process([
+                        *owner_prefix, sys.executable, "-u", "-c", _PROCESS_PIN,
+                        str(scripts / "shadow_server_socket_inventory.py"),
+                        str(parent), str(pin.pid), target, source,
+                        str(upstream_port), str(port),
+                    ]) as owner:
+                        assert _line(owner) == "live"
+                        # Ensure the authenticated backend identity did not
+                        # change during host process-handle capture.
+                        assert observe(admin, address, port, login, database) == pin
+                        _stop(tls)
+                        owner.stdin.write("\n")
+                        owner.stdin.flush()
+                        assert _line(owner) == "exited"
+                        assert owner.wait(timeout=5) == 0
                     deadline = monotonic() + 5
                     while not absent(admin, pin):
                         assert monotonic() < deadline, "observed backend still visible"
