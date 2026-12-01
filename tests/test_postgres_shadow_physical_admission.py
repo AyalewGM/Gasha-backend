@@ -483,3 +483,106 @@ def test_physical_gateway_rejects_port_collision_without_stopping_listener(tmp_p
                 assert _line(denied) == "denied"
             _stop(raw)
         assert _reserved_ports(journal, header) == ports
+
+
+def _server_route_inventory(target, port, source):
+    """Read independent kernel state in the disposable server namespace."""
+    import runpy
+
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_server_socket_inventory.py"
+    inventory = runpy.run_path(str(script))
+    container = os.environ.get("GASHA_TEST_PG_CONTAINER")
+    if container:
+        tables = [
+            subprocess.check_output(
+                ["docker", "exec", container, "cat", table], text=True, timeout=5,
+            )
+            for table in ("/proc/net/tcp", "/proc/net/tcp6")
+        ]
+        return inventory["route_inventory"](*tables, target, port, source)
+    assert target == source == "127.0.0.1", "server network namespace not configured"
+    return inventory["local_inventory"](target, port, source)
+
+
+def test_server_inventory_counts_pre_auth_sockets_without_authorizing_reuse(outbox, tmp_path):
+    from psycopg.conninfo import conninfo_to_dict
+
+    target = os.environ.get("GASHA_TEST_PG_DIRECT_TARGET")
+    source = os.environ.get("GASHA_TEST_PG_DIRECT_SOURCE")
+    assert bool(target) == bool(source), "incomplete direct route configuration"
+    upstream_port = 5432 if target else int(conninfo_to_dict(intents.alerts.DSN).get("port", 5432))
+    target = target or "127.0.0.1"
+    source = source or "127.0.0.1"
+    journal = tmp_path / "admission.state"
+    header, identity = _provision(journal, upstream_port, 2, target, source)
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_physical_admission.py"
+    args = [
+        sys.executable, "-u", str(script), "--listen-ip", "127.0.0.1",
+        "--listen-port", "0", "--upstream-ip", target,
+        "--upstream-port", str(upstream_port), "--capacity", "2",
+        "--journal", str(journal), *identity,
+    ]
+
+    def established_ports():
+        return {
+            row.remote_port for row in _server_route_inventory(target, upstream_port, source)
+            if row.state == 1
+        }
+
+    intents.score(outbox, intents.alerts.event())
+    baseline = established_ports()
+    with _process(args) as gate:
+        env = dict(os.environ, TEST_GATE_PORT=_line(gate))
+        with _process([sys.executable, "-u", "-c", _RAW], env) as first, _process(
+            [sys.executable, "-u", "-c", _RAW], env,
+        ) as second:
+            assert _line(first) == _line(second) == "raw"
+            reservations = set(_reserved_ports(journal, header))
+            assert len(reservations) == 2
+            assert established_ports() - baseline == reservations
+            with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+                assert _line(denied) == "denied"
+            assert established_ports() - baseline == reservations
+            _stop(first)
+            _stop(second)
+        # Socket closure, regardless of kernel state, cannot recycle either slot.
+        with _process([sys.executable, "-u", "-c", _DENIED], env) as denied:
+            assert _line(denied) == "denied"
+        assert set(_reserved_ports(journal, header)) == reservations
+        intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+        with intents.alerts.connect(outbox) as check:
+            assert intents.count(check, "shadow_alert_delivery") == 2
+            for table in ("evaluation_alerts", "analyst_case_events", "security_audit_events"):
+                assert intents.count(check, table) == 0
+
+
+def test_server_inventory_keeps_mapped_ipv6_and_non_established_states():
+    import runpy
+
+    script = Path(__file__).resolve().parents[1] / "scripts/shadow_server_socket_inventory.py"
+    inventory = runpy.run_path(str(script))
+    header = "sl local_address rem_address st tx_queue tr retrnsmt uid timeout inode\n"
+
+    def address(packed):
+        return "".join(
+            f"{int.from_bytes(packed[i:i + 4], sys.byteorder):08X}"
+            for i in range(0, len(packed), 4)
+        )
+
+    def row(local, remote, state):
+        return f"0: {address(local)}:1538 {address(remote)}:C001 {state} 0 0 0 0 0 0\n"
+
+    local = socket.inet_aton("192.0.2.1")
+    remote = socket.inet_aton("192.0.2.2")
+    prefix = bytes(10) + b"\xff\xff"
+    result = inventory["route_inventory"](
+        header + row(local, remote, "06"),
+        header + row(prefix + local, prefix + remote, "03"),
+        "192.0.2.1", 5432, "192.0.2.2",
+    )
+    assert [(item.remote_port, item.state) for item in result] == [(49153, 6), (49153, 3)]
+    with pytest.raises(ValueError, match="header"):
+        inventory["route_inventory"](header, "", "192.0.2.1", 5432, "192.0.2.2")
+    with pytest.raises(ValueError, match="row"):
+        inventory["route_inventory"](header + "truncated\n", header,
+                                     "192.0.2.1", 5432, "192.0.2.2")
