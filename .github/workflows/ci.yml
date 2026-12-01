@@ -238,6 +238,8 @@ jobs:
           PY
       - name: Run PostgreSQL tests with failure and performance evidence
         shell: bash
+        env:
+          GASHA_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           mkdir -p test-results
           pytest -vv -rA --capture=tee-sys --junitxml=test-results/postgres.xml tests/test_postgres*.py 2>&1 | tee test-results/postgres.log
