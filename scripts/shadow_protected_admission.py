@@ -112,6 +112,7 @@ class AdmissionManifest:
     lifetime_seconds: int
     service_uid: int
     worker_uid: int
+    worker_gid: int
     witness_host: str
     witness_ip: str
     witness_port: int
@@ -133,6 +134,7 @@ class AdmissionManifest:
             (manifest.lifetime_seconds, 1, 300),
             (manifest.service_uid, 1, 2**32 - 2),
             (manifest.worker_uid, 1, 2**32 - 2),
+            (manifest.worker_gid, 1, 2**32 - 2),
             (manifest.journal_device, 0, 2**64 - 1),
             (manifest.journal_inode, 1, 2**64 - 1),
         ):
@@ -214,6 +216,17 @@ def connect_witness(manifest: AdmissionManifest, ca: bytes, password: bytes):
             yield ReservationWitness(db, manifest.installation, manifest.generation)
 
 
+def _socket_directory_is_protected(fd: int, manifest: AdmissionManifest) -> None:
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != manifest.service_uid
+        or info.st_gid != manifest.worker_gid
+        or stat.S_IMODE(info.st_mode) != 0o2750
+    ):
+        raise PermissionError("unprotected admission socket directory")
+
+
 def _listener_path(manifest: AdmissionManifest) -> str:
     """Require a preprovisioned private-writer directory under trusted /run."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -225,9 +238,7 @@ def _listener_path(manifest: AdmissionManifest) -> str:
             _directory_is_protected(parent)
             directory = os.open(_SOCKET_DIR.name, flags, dir_fd=parent)
             try:
-                info = os.fstat(directory)
-                if info.st_uid != manifest.service_uid or stat.S_IMODE(info.st_mode) != 0o755:
-                    raise PermissionError("unprotected admission socket directory")
+                _socket_directory_is_protected(directory, manifest)
             finally:
                 os.close(directory)
         finally:
@@ -246,7 +257,10 @@ def main() -> None:
         _reject_ambient_configuration()
         with _configuration_directory() as directory:
             manifest = AdmissionManifest.parse(_read_protected(directory, "manifest.json", 8192))
-            if os.getuid() != manifest.service_uid or os.geteuid() != manifest.service_uid:
+            if (
+                os.getuid() != manifest.service_uid or os.geteuid() != manifest.service_uid
+                or os.getgid() != manifest.worker_gid or os.getegid() != manifest.worker_gid
+            ):
                 raise PermissionError("admission service identity mismatch")
             ca = _read_protected(directory, "witness-ca.pem", 1024 * 1024)
             password = _read_protected(directory, "witness-password", 512, secret=True)
