@@ -1000,7 +1000,7 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
 
 
-def test_witness_provisioning_is_atomic_and_restricted():
+def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
     """Separate non-login owner, provisioning login, and gateway login."""
     from hashlib import sha256
 
@@ -1129,6 +1129,52 @@ def test_witness_provisioning_is_atomic_and_restricted():
                         "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 32, %s)",
                         (*identity, "a" * 64),
                     )
+
+            # The protected launcher uses a direct, separately pinned witness
+            # endpoint instead of a caller-selected DSN. Exercise actual SCRAM,
+            # channel binding, TLS CA pinning and the restricted database login.
+            from dataclasses import replace
+
+            monkeypatch.syspath_prepend(str(root / "scripts"))
+            from shadow_protected_admission import AdmissionManifest, connect_witness
+
+            ca = Path(tls["sslrootcert"]).read_bytes()
+            header = (
+                f"v3 {identity[0]} {identity[1]} 192.0.2.1 5432 192.0.2.2 2\n"
+            ).encode()
+            pinned = AdmissionManifest.parse(json.dumps({
+                "installation": identity[0],
+                "generation": identity[1],
+                "listen_port": 15432,
+                "upstream_ip": "192.0.2.1",
+                "upstream_port": 5432,
+                "source_ip": "192.0.2.2",
+                "capacity": 2,
+                "journal_device": 1,
+                "journal_inode": 2,
+                "lifetime_seconds": 60,
+                "service_uid": 1001,
+                "witness_host": "localhost",
+                "witness_ip": os.environ["GASHA_TEST_PG_DIRECT_TARGET"],
+                "witness_port": 5432,
+                "witness_database": database,
+                "witness_login": gateway,
+                "witness_ca_sha256": sha256(ca).hexdigest(),
+            }).encode())
+            with connect_witness(pinned, ca, password.encode()) as witness:
+                witness.check(header, 0)
+                with pytest.raises(ValueError, match="witness mismatch"):
+                    witness.check(header.replace(b" 2\n", b" 3\n"), 0)
+            with (
+                pytest.raises(PermissionError, match="trust anchor mismatch"),
+                connect_witness(pinned, b"wrong CA", password.encode()),
+            ):
+                pytest.fail("unexpected witness connection")
+            with (
+                connect_witness(replace(pinned, witness_login=peer), ca, password.encode()) as peer_witness,
+                pytest.raises(psycopg.errors.InsufficientPrivilege),
+            ):
+                peer_witness.check(header, 0)
 
             with psycopg.connect(
                 intents.alerts.DSN, user=gateway, password=password, autocommit=True, **tls,
