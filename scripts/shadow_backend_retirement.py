@@ -29,6 +29,11 @@ class BackendObservation(NamedTuple):
 def _authority(db):
     if not db.autocommit:
         raise ValueError("retirement observer requires fresh autocommit snapshots")
+    # Encryption alone is not authenticated server identity. Inspect the actual
+    # libpq connection options, not an assertion supplied by the materializer.
+    params = db.info.get_parameters()
+    if params.get("sslmode") != "verify-full" or not params.get("sslrootcert"):
+        raise PermissionError("retirement observer requires hostname-verified TLS")
     allowed, tls = db.execute(
         """
         SELECT pg_catalog.pg_has_role(current_user, 'pg_read_all_stats', 'USAGE'),
