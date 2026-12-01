@@ -58,9 +58,9 @@ def test_worker_private_namespace_denies_direct_route_and_relays_through_gateway
     # supplemental groups, and cannot acquire privilege through exec.
     # Real kernel namespace/UID/socket boundary, TCP fixture and recording
     # witness only; this is not installed PostgreSQL or HBA acceptance.
-    for executable in ("unshare", "ip", "setpriv"):
+    for executable in ("unshare", "ip", "setpriv", "iptables", "nsenter"):
         assert shutil.which(executable), f"required namespace tool: {executable}"
-    service_uid, worker_uid, worker_gid = 62001, 62002, 62004
+    service_uid, worker_uid, worker_gid, outsider_uid = 62001, 62002, 62004, 62003
     source = Path(__file__).resolve().parents[1]
     with TemporaryDirectory(prefix="gasha-netns-", dir="/tmp") as scratch:
         root = Path(scratch)
@@ -68,6 +68,7 @@ def test_worker_private_namespace_denies_direct_route_and_relays_through_gateway
         for module in (
             source / "scripts/shadow_physical_admission.py",
             source / "src/gasha/cases/shadow_worker_transport.py",
+            source / "scripts/shadow_worker_namespace.sh",
         ):
             target = root / module.name
             shutil.copyfile(module, target)
@@ -141,19 +142,15 @@ except OSError:
 # Fixture path only; production uses the fixed owner-provisioned /run path.
 transport._GATEWAY_DIR = Path(sys.argv[2])
 with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.argv[3]))) as port:
+    print(port, flush=True)
+    assert sys.stdin.readline().strip() == "continue"
     with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
         connection.sendall(b"fixture")
         assert connection.recv(2) == b"ok"
 """
             worker_args = [
-                "unshare", "--net", "--", "sh", "-eu", "-c",
-                (
-                    'ip link set lo up; uid="$1"; gid="$2"; shift 2; '
-                    'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups '
-                    '--no-new-privs --bounding-set=-all --inh-caps=-all '
-                    '--ambient-caps=-all "$@"'
-                ),
-                "gasha-netns", str(worker_uid), str(worker_gid),
+                "/bin/sh", str(root / "shadow_worker_namespace.sh"),
+                str(worker_uid), str(worker_gid),
             ]
             worker_args += [
                 sys.executable, "-I", "-B", "-c", worker_code, str(root),
@@ -167,8 +164,47 @@ with transport.open_worker_route(transport.WorkerGatewayRoute(15432, int(sys.arg
                 try:
                     assert select.select([gateway.stdout], [], [], 10)[0]
                     assert gateway.stdout.readline().strip() == endpoint
-                    with subprocess.Popen(worker_args) as worker:
+                    with subprocess.Popen(
+                        worker_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                    ) as worker:
                         try:
+                            assert select.select([worker.stdout], [], [], 10)[0]
+                            relay_port = int(worker.stdout.readline().strip())
+                            # The root test harness deliberately places a foreign UID
+                            # (even in the worker group) in the same network namespace.
+                            # Without the owner rule, it can take the one-shot relay.
+                            namespace = os.readlink(f"/proc/{worker.pid}/ns/net")
+                            outsider_code = """
+import os
+import socket
+import sys
+assert os.getuid() == os.geteuid() == int(sys.argv[1])
+assert os.getgid() == os.getegid() == int(sys.argv[2])
+assert os.readlink("/proc/self/ns/net") == sys.argv[3]
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[4])), timeout=1):
+        raise AssertionError("foreign UID reached the worker relay")
+except OSError:
+    pass
+"""
+                            subprocess.run(
+                                [
+                                    "nsenter", f"--net=/proc/{worker.pid}/ns/net", "--",
+                                    "setpriv", f"--reuid={outsider_uid}",
+                                    f"--regid={worker_gid}", "--clear-groups",
+                                    "--no-new-privs", "--bounding-set=-all",
+                                    "--inh-caps=-all", "--ambient-caps=-all",
+                                    sys.executable, "-I", "-B", "-c", outsider_code,
+                                    str(outsider_uid), str(worker_gid), namespace,
+                                    str(relay_port),
+                                ],
+                                check=True, timeout=3,
+                            )
+                            assert journal.read_bytes() == header
+                            assert not evidence.exists()
+                            assert not select.select([upstream], [], [], 0)[0]
+                            worker.stdin.write("continue\n")
+                            worker.stdin.flush()
                             with upstream.accept()[0] as remote:
                                 remote.settimeout(5)
                                 assert remote.recv(7) == b"fixture"
