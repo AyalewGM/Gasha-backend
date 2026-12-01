@@ -82,7 +82,48 @@ CREATE TRIGGER validate_route_seed
     BEFORE INSERT ON gasha_physical_witness.reservations
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_seed();
 
--- Bind the actual authenticated login, not current_user or a caller assertion.
+-- A separately authorized provisioning login receives only this function, not
+-- raw INSERT or owner membership. Binding and canonical seed commit together.
+-- External protected provisioning must first prove physical route drainage.
+CREATE FUNCTION gasha_physical_witness.provision(
+    p_login name, p_installation uuid, p_generation uuid, p_capacity integer,
+    p_upstream_ip inet, p_upstream_port integer, p_source_ip inet
+) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_oid oid;
+    v_digest text;
+BEGIN
+    SELECT r.oid INTO v_oid
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname = p_login AND r.rolcanlogin
+      AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+               OR r.rolreplication OR r.rolbypassrls)
+      AND r.rolname <> session_user
+      AND NOT pg_catalog.pg_has_role(r.oid, current_user, 'MEMBER');
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'invalid witness gateway login' USING ERRCODE = '42501';
+    END IF;
+    INSERT INTO gasha_physical_witness.bindings
+        (login_oid, installation, generation, capacity, upstream_ip, upstream_port, source_ip)
+    VALUES (v_oid, p_installation, p_generation, p_capacity,
+            p_upstream_ip, p_upstream_port, p_source_ip);
+    v_digest := encode(sha256(convert_to(format(
+        'v3 %s %s %s %s %s %s%s',
+        p_installation, p_generation, host(p_upstream_ip), p_upstream_port,
+        host(p_source_ip), p_capacity, chr(10)
+    ), 'UTF8')), 'hex');
+    INSERT INTO gasha_physical_witness.reservations
+        (installation, generation, reservation_count, journal_sha256)
+    VALUES (p_installation, p_generation, 0, v_digest);
+    RETURN v_digest;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.provision(
+    name, uuid, uuid, integer, inet, integer, inet
+) FROM PUBLIC;
+
+
 CREATE FUNCTION gasha_physical_witness.latest(p_installation uuid, p_generation uuid)
 RETURNS TABLE (reservation_count integer, journal_sha256 text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
@@ -143,9 +184,10 @@ END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.latest(uuid, uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION gasha_physical_witness.append(uuid, uuid, integer, text, text) FROM PUBLIC;
--- Protected owner provisions exactly one binding (actual login OID, identity,
--- capacity, numeric upstream endpoint and source address) before inserting the
--- matching count=0 header digest after independently verified drainage.
+-- Grant schema USAGE and EXECUTE on provision only to the restricted trusted
+-- provisioning login, never raw table writes or membership in the non-login
+-- owner role. The atomic operation creates binding and count-zero seed together.
+-- The owner must independently verify drainage before allowing provisioning.
 -- Numeric endpoint uniqueness is not installed network isolation: aliases,
 -- alternate witness databases, or owner DDL must be prevented externally.
 -- Never delete witness history or replace a generation to reclaim capacity.
