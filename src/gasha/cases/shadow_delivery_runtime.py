@@ -11,6 +11,7 @@ import os
 import re
 import stat
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -22,6 +23,7 @@ from gasha.cases.shadow_materializer_checkout import (
     DedicatedConnection,
     DedicatedMaterializerCheckout,
 )
+from gasha.cases.shadow_worker_transport import WorkerGatewayRoute, open_worker_route
 from gasha.postgres_evaluations import AlertIntentPolicy
 from gasha.security.access import TrustedPrincipal
 
@@ -107,12 +109,13 @@ def build_shadow_delivery_runtime(
     binding_id: UUID,
     enabled: bool = False,
     capacity: int = 1,
+    gateway_route: WorkerGatewayRoute | None = None,
 ) -> DedicatedMaterializerCheckout | None:
     """Create a poller with an explicit authenticated endpoint; off by default.
 
-    No arbitrary DSN, service file, request-selected host, shared pool or TLS
-    downgrade is allowed. External credential issuance and installed privilege
-    ownership remain separate activation gates.
+    The existing direct route (gateway_route=None) is diagnostic only. The
+    protected factory below always supplies a gateway route. No arbitrary DSN,
+    service file, request-selected host, shared pool or TLS downgrade is allowed.
     """
     if type(enabled) is not bool:
         raise ValueError("shadow delivery enable flag must be boolean")
@@ -120,6 +123,8 @@ def build_shadow_delivery_runtime(
         return None
     if dsn is not None or type(endpoint) is not MaterializerEndpoint:
         raise ValueError("protected materializer endpoint required; DSN forbidden")
+    if gateway_route is not None and type(gateway_route) is not WorkerGatewayRoute:
+        raise ValueError("invalid protected worker gateway route")
     if endpoint.login != login:
         raise ValueError("protected materializer endpoint login mismatch")
     if type(schema) is not str or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema) is None:
@@ -144,22 +149,29 @@ def build_shadow_delivery_runtime(
                 snapshot = Path(directory) / "root.crt"
                 snapshot.write_bytes(content)
                 snapshot.chmod(0o600)
-                connection = cast(
-                    DedicatedConnection,
-                    psycopg.connect(
-                        host=endpoint.host, port=endpoint.port, dbname=endpoint.database,
-                        user=endpoint.login, password=endpoint.password,
-                        sslmode="verify-full", sslrootcert=str(snapshot),
-                        sslcertmode="disable", require_auth="scram-sha-256",
-                        channel_binding="require", gssencmode="disable",
-                        target_session_attrs="read-write",
-                        autocommit=False, row_factory=dict_row, connect_timeout=5,
-                        options=(
-                            f"-csearch_path={schema} -cstatement_timeout=15000 "
-                            "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
-                        ),
-                    ),
+                route = (
+                    open_worker_route(gateway_route)
+                    if gateway_route is not None else nullcontext(None)
                 )
+                with route as relay_port:
+                    connection = cast(
+                        DedicatedConnection,
+                        psycopg.connect(
+                            host=endpoint.host, hostaddr="127.0.0.1" if relay_port else None,
+                            port=relay_port if relay_port is not None else endpoint.port,
+                            dbname=endpoint.database,
+                            user=endpoint.login, password=endpoint.password,
+                            sslmode="verify-full", sslrootcert=str(snapshot),
+                            sslcertmode="disable", require_auth="scram-sha-256",
+                            channel_binding="require", gssencmode="disable",
+                            target_session_attrs="read-write",
+                            autocommit=False, row_factory=dict_row, connect_timeout=5,
+                            options=(
+                                f"-csearch_path={schema} -cstatement_timeout=15000 "
+                                "-clock_timeout=5000 -cidle_in_transaction_session_timeout=20000"
+                            ),
+                        ),
+                    )
         except BaseException as failure:
             # The caller owns the connection only after snapshot cleanup
             # succeeds. Until then, close it here on any exceptional exit.
@@ -179,3 +191,24 @@ def build_shadow_delivery_runtime(
         binding_id=binding_id, capacity=capacity,
     )
 
+
+
+def build_protected_shadow_delivery_runtime(
+    configuration: AlertIntentPolicy,
+    credential: Callable[[], TrustedPrincipal],
+    *,
+    endpoint: MaterializerEndpoint,
+    gateway_route: WorkerGatewayRoute,
+    login: str,
+    schema: str,
+    binding_id: UUID,
+    enabled: bool = False,
+    capacity: int = 1,
+) -> DedicatedMaterializerCheckout | None:
+    """Protected candidate; no direct fallback when the gateway is unavailable."""
+    if type(gateway_route) is not WorkerGatewayRoute:
+        raise ValueError("protected worker gateway route required")
+    return build_shadow_delivery_runtime(
+        configuration, credential, endpoint=endpoint, login=login, schema=schema,
+        binding_id=binding_id, enabled=enabled, capacity=capacity, gateway_route=gateway_route,
+    )
