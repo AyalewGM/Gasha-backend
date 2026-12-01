@@ -1,0 +1,72 @@
+"""Fixed launch contract tests; no live Bank credentials or deployment."""
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+_PATH = Path(__file__).resolve().parents[1] / "scripts/shadow_worker_service.py"
+_SPEC = importlib.util.spec_from_file_location("shadow_worker_service", _PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+service = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(service)
+
+
+def test_default_off_never_launches_or_loads_adapter(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_MARKER", tmp_path / "absent")
+
+    def forbidden():
+        pytest.fail("disabled worker tried to launch")
+
+    monkeypatch.setattr(service, "_launch", forbidden)
+    monkeypatch.setattr(service, "_run_worker", forbidden)
+    for args in ([], ["--worker"]):
+        monkeypatch.setattr(sys, "argv", ["service", *args])
+        assert service.main() == 0
+    monkeypatch.setattr(sys, "argv", ["service", "--arbitrary-command"])
+    assert service.main() == 78
+
+
+def test_unprotected_activation_is_rejected_before_launch(monkeypatch, tmp_path):
+    marker = tmp_path / "enabled"
+    marker.write_text("synthetic-shadow-v1\n")
+    marker.chmod(0o666)
+    monkeypatch.setattr(service, "_MARKER", marker)
+    monkeypatch.setattr(sys, "argv", ["service"])
+
+    def forbidden():
+        pytest.fail("unsafe marker tried to launch")
+
+    monkeypatch.setattr(service, "_launch", forbidden)
+    assert service.main() == 78
+
+
+def test_occupied_uid_in_any_kernel_identity_slot_is_rejected(tmp_path):
+    process = tmp_path / "123"
+    process.mkdir()
+    status = process / "status"
+    for identities in (
+        "62002 1000 1000 1000", "1000 62002 1000 1000",
+        "1000 1000 62002 1000", "1000 1000 1000 62002",
+    ):
+        status.write_text(f"Uid:\t{identities}\n")
+        with pytest.raises(PermissionError, match="already occupied"):
+            service._assert_unused_uid(62002, tmp_path)
+    status.write_text("Uid:\t1000 1000 1000 1000\n")
+    service._assert_unused_uid(62002, tmp_path)
+    status.write_text("Name:\ttest\n")
+    with pytest.raises(PermissionError, match="inventory incomplete"):
+        service._assert_unused_uid(62002, tmp_path)
+
+
+def test_service_unit_is_fixed_and_not_auto_enabled():
+    unit = (_PATH.parents[1] / "deploy/systemd/gasha-shadow-worker.service").read_text()
+    assert "[Install]" not in unit
+    assert "ConditionPathExists=/etc/gasha/shadow-worker/synthetic-enabled" in unit
+    assert (
+        "ExecStart=/usr/bin/python3 -I -S /opt/gasha-shadow/scripts/shadow_worker_service.py"
+        in unit
+    )
+    assert all(f"Standard{stream}=null" in unit for stream in ("Input", "Output", "Error"))
+    assert "KillMode=control-group" in unit
+    assert "Restart=no" in unit
