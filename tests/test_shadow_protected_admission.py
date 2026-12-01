@@ -36,6 +36,7 @@ def manifest():
         "lifetime_seconds": 60,
         "service_uid": 1001,
         "worker_uid": 1002,
+        "worker_gid": 1003,
         "witness_host": "witness.example.test",
         "witness_ip": "192.0.2.3",
         "witness_port": 5432,
@@ -56,6 +57,8 @@ def manifest():
         ("worker_uid", 0),
         ("worker_uid", True),
         ("worker_uid", 1001),
+        ("worker_gid", 0),
+        ("worker_gid", True),
         ("journal_inode", 0),
         ("upstream_ip", "localhost"),
         ("source_ip", "0.0.0.0"),
@@ -172,6 +175,8 @@ def test_main_requires_witness_and_exact_service_identity(
     monkeypatch.setattr(protected, "run", lambda *a, **kw: captured.append((a, kw)))
     monkeypatch.setattr(os, "getuid", lambda: manifest["service_uid"])
     monkeypatch.setattr(os, "geteuid", lambda: manifest["service_uid"])
+    monkeypatch.setattr(os, "getgid", lambda: manifest["worker_gid"])
+    monkeypatch.setattr(os, "getegid", lambda: manifest["worker_gid"])
     protected.main()
     args, kwargs = captured.pop()
     assert args[:3] == ("/run/fixture/.s.PGSQL.15432", ("192.0.2.1", 5432), 2)
@@ -185,6 +190,10 @@ def test_main_requires_witness_and_exact_service_identity(
     with pytest.raises(SystemExit, match="rejected"):
         protected.main()
     monkeypatch.setattr(os, "geteuid", lambda: manifest["service_uid"])
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    with pytest.raises(SystemExit, match="rejected"):
+        protected.main()
+    monkeypatch.setattr(os, "getegid", lambda: manifest["worker_gid"])
 
     @contextmanager
     def denied(*_args):
@@ -268,3 +277,21 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
             finally:
                 gateway.terminate()
                 gateway.wait(timeout=5)
+
+
+def test_socket_directory_requires_private_group_and_setgid(protected, manifest, tmp_path):
+    manifest["service_uid"] = os.getuid()
+    manifest["worker_gid"] = os.getgid()
+    # Directly instantiate for this filesystem test; parse rejects root in production.
+    config = protected.AdmissionManifest(**manifest)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tmp_path.chmod(0o2750)
+        protected._socket_directory_is_protected(fd, config)
+        for mode in (0o755, 0o750, 0o2770, 0o2755):
+            tmp_path.chmod(mode)
+            with pytest.raises(PermissionError):
+                protected._socket_directory_is_protected(fd, config)
+    finally:
+        tmp_path.chmod(0o700)
+        os.close(fd)
