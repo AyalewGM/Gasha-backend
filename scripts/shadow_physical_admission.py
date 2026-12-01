@@ -11,6 +11,8 @@ journal reset is provided: TCP EOF is not proof of PostgreSQL retirement.
 The owner must protect the journal directory and provision exactly one
 journal for the exclusive upstream route. Network bypass protection and a
 trusted retirement verifier are still required. Scoring uses a separate path.
+Optional witness mode commits an independent append-only digest before local
+journal persistence; a crash between the two writes denies subsequent startup.
 """
 from __future__ import annotations
 
@@ -132,6 +134,7 @@ def run(
     listen: tuple[str, int], target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
     journal_device: int, journal_inode: int, source_ip: str, lifetime: int = 60,
+    *, witness=None,
 ) -> None:
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
@@ -155,6 +158,8 @@ def run(
         # Maximum valid header plus 32 decimal port records is below 512 bytes.
         state = journal.read(513)
         ports = _ports(state, header, capacity)
+        if witness is not None:
+            witness.check(state, len(ports))
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(listen)
             listener.listen(64)
@@ -166,6 +171,8 @@ def run(
                     journal.seek(0)
                     if journal.read(513) != state:
                         raise ValueError("physical admission journal state changed")
+                    if witness is not None:
+                        witness.check(state, len(ports))
                     if len(ports) >= capacity:
                         client.close()
                         continue
@@ -183,6 +190,8 @@ def run(
                             continue
                         record = f"{port}\n".encode("ascii")
                         # Persist the exact route before any upstream connect.
+                        if witness is not None:
+                            witness.append(state, record, len(ports))
                         if journal.write(record) != len(record):
                             raise OSError("physical admission journal write failed")
                         os.fsync(journal.fileno())
@@ -214,16 +223,31 @@ def main() -> None:
     parser.add_argument("--journal-device", type=int, required=True)
     parser.add_argument("--journal-inode", type=int, required=True)
     parser.add_argument("--lifetime-seconds", type=int, default=60)
+    parser.add_argument("--witness", action="store_true",
+                        help="require independently provisioned admission witness")
     args = parser.parse_args()
     # Numeric IPv4 addresses only: no request-supplied target or DNS fan-out.
     socket.inet_pton(socket.AF_INET, args.listen_ip)
     socket.inet_pton(socket.AF_INET, args.upstream_ip)
     if not 0 <= args.listen_port <= 65535 or not 1 <= args.upstream_port <= 65535:
         raise ValueError("invalid physical admission port")
-    run((args.listen_ip, args.listen_port),
-        (args.upstream_ip, args.upstream_port), args.capacity,
-        args.journal, args.installation, args.generation,
-        args.journal_device, args.journal_inode, args.source_ip, args.lifetime_seconds)
+    options = (
+        (args.listen_ip, args.listen_port), (args.upstream_ip, args.upstream_port),
+        args.capacity, args.journal, args.installation, args.generation,
+        args.journal_device, args.journal_inode, args.source_ip, args.lifetime_seconds,
+    )
+    if args.witness:
+        import psycopg
+        from shadow_admission_witness import ReservationWitness
+
+        # Credentials are provisioned by the owner, never by a client or on argv.
+        with psycopg.connect(
+            os.environ["GASHA_PHYSICAL_WITNESS_DSN"], autocommit=True,
+            connect_timeout=3, options="-c statement_timeout=3000 -c lock_timeout=3000",
+        ) as db:
+            run(*options, witness=ReservationWitness(db, args.installation, args.generation))
+    else:
+        run(*options)
 
 
 if __name__ == "__main__":
