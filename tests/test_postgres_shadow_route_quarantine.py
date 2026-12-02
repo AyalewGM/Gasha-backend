@@ -5,7 +5,10 @@ import socket
 import struct
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
+import runpy
 
 import pytest
 import test_postgres_shadow_alert_intents as intents
@@ -83,10 +86,103 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
             assert denied.returncode != 0 and "namespace mismatch" in denied.stderr
             # Existing authenticated query still works after rejected owner input.
             assert authenticated.execute("SELECT 1").fetchone() == (1,)
-            for port in (raw_port, next_port, authenticated_port):
-                table = install(port).stdout.strip()
-                assert table.startswith("gasha_q_") and len(table) == 40
-                tables.append(table)
+            # Compose the real owner intent with the real kernel fence. The
+            # test delegates only the root-only OS call to the existing sudo
+            # runner; the writer/reader are separate live TLS sessions.
+            module = runpy.run_path(str(script))
+            quarantine = module["quarantine_committed_reservation"]
+            gateway = "gasha_q_" + uuid4().hex[:12]
+            identity = (str(uuid4()), str(uuid4()))
+            header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 3\n"
+            prefixes = [
+                header + "".join(f"{p}\n" for p in ports)
+                for ports in (
+                    (raw_port,), (raw_port, next_port),
+                    (raw_port, next_port, authenticated_port),
+                )
+            ]
+            from psycopg import sql
+
+            with psycopg.connect(**params) as writer, psycopg.connect(**params) as reader:
+                owner = writer.execute("SELECT session_user").fetchone()[0]
+                system_id, started = writer.execute(
+                    "SELECT system_identifier::text, pg_postmaster_start_time() "
+                    "FROM pg_control_system()"
+                ).fetchone()
+                boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                incarnation = (system_id, started, boot, device, inode)
+                writer.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER").format(
+                    sql.Identifier(gateway),
+                ))
+                try:
+                    writer.execute(
+                        (script.parents[1] / "db/shadow_physical_admission_witness.sql").read_text()
+                    )
+                    writer.execute(
+                        "INSERT INTO gasha_physical_witness.bindings "
+                        "SELECT oid, %s, %s, 3, %s, 5432, %s FROM pg_roles WHERE rolname = %s",
+                        (*identity, target, source, gateway),
+                    )
+                    for ordinal, prefix in enumerate([header, *prefixes]):
+                        writer.execute(
+                            "INSERT INTO gasha_physical_witness.reservations VALUES (%s,%s,%s,%s)",
+                            (*identity, ordinal, sha256(prefix.encode()).hexdigest()),
+                        )
+                    writer.execute(
+                        "INSERT INTO gasha_physical_witness.route_fence_bindings "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s)", (*identity, *incarnation),
+                    )
+
+                    def fence(pid, ns, dst, dst_port, src, port):
+                        assert (pid, ns, dst, dst_port, src) == (
+                            postmaster, (device, inode), target, 5432, source,
+                        )
+                        # Observe committed intent from a third live connection
+                        # before actually invoking the kernel operation.
+                        with psycopg.connect(**params) as independent:
+                            assert independent.execute(
+                                "SELECT count(*) FROM gasha_physical_witness."
+                                "route_quarantine_intents WHERE installation=%s "
+                                "AND generation=%s AND source_port=%s",
+                                (*identity, port),
+                            ).fetchone() == (1,)
+                        table = install(port).stdout.strip()
+                        tables.append(table)
+                        return table
+
+                    quarantine.__globals__["install_route_quarantine"] = fence
+
+                    def attempt(ordinal, prefix, **overrides):
+                        options = dict(
+                            owner_login=owner, installation=identity[0], generation=identity[1],
+                            ordinal=ordinal, prefix=prefix, server_incarnation=incarnation,
+                            postmaster_pid=postmaster,
+                        )
+                        options.update(overrides)
+                        return quarantine(writer, reader, **options)
+
+                    with writer.transaction(force_rollback=True):
+                        with pytest.raises(ValueError, match="idle autocommit"):
+                            attempt(1, prefixes[0])
+                    with pytest.raises(ValueError, match="incarnation mismatch"):
+                        attempt(1, prefixes[0], server_incarnation=(*incarnation[:-1], inode + 1))
+                    with pytest.raises(PermissionError, match="owner or role isolation"):
+                        attempt(1, prefixes[0], owner_login=gateway)
+                    with pytest.raises(psycopg.errors.InvalidParameterValue):
+                        attempt(1, prefixes[1])
+                    assert tables == []
+                    assert reader.execute(
+                        "SELECT count(*) FROM gasha_physical_witness.route_quarantine_intents"
+                    ).fetchone() == (0,)
+                    for ordinal, prefix in enumerate(prefixes, 1):
+                        table = attempt(ordinal, prefix)
+                        assert table.startswith("gasha_q_") and len(table) == 40
+                    with pytest.raises(psycopg.errors.UniqueViolation):
+                        attempt(1, prefixes[0])
+                    assert len(tables) == 3
+                finally:
+                    writer.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
+                    writer.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(gateway)))
             # Duplicate installation must not replace or remove the prior rule.
             assert install(next_port, check=False).returncode != 0
 
