@@ -781,7 +781,10 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             # Ordinary DML, including owner DML, cannot reset or rebind.
             # A standalone TRUNCATE is rejected by the retirement-history FK
             # before PostgreSQL can invoke the immutable-history trigger.
-            tables = ("bindings", "reservations", "retirement_observers", "retirement_observations")
+            tables = (
+                "bindings", "reservations", "retirement_observers", "retirement_observations",
+                "route_fence_bindings", "route_quarantine_intents",
+            )
 
             def history():
                 return [
@@ -806,7 +809,8 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 "TRUNCATE gasha_physical_witness.reservations CASCADE",
                 (
                     "TRUNCATE gasha_physical_witness.reservations, "
-                    "gasha_physical_witness.retirement_observations"
+                    "gasha_physical_witness.retirement_observations, "
+                    "gasha_physical_witness.route_quarantine_intents"
                 ),
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
@@ -1421,6 +1425,85 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
             ):
                 assert gate.execute(append, (*identity, 0, digest(header), digest(first))).fetchone() == (1,)
                 assert gate.execute(append, (*identity, 1, digest(first), digest(second))).fetchone() == (2,)
+                # A separate owner binds the server incarnation; neither runtime
+                # login can create an intent, even if accidentally granted EXECUTE.
+                boot = str(uuid4())
+                incarnation = ("123456789", started, boot, 1, 2)
+                fence = (
+                    "SELECT gasha_physical_witness.record_quarantine_intent("
+                    "%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                )
+                signature = (
+                    "gasha_physical_witness.record_quarantine_intent("
+                    "uuid,uuid,integer,text,text,timestamptz,uuid,bigint,bigint)"
+                )
+                fence_args = (*identity, 2, second, *incarnation)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    admin.execute(fence, fence_args)
+                admin.execute(
+                    "INSERT INTO gasha_physical_witness.route_fence_bindings "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s)", (*identity, *incarnation),
+                )
+                for connection, login in ((gate, gateway), (witness, observer), (denied, foreign)):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        connection.execute(fence, fence_args)
+                    admin.execute(sql.SQL("GRANT EXECUTE ON FUNCTION " + signature + " TO {}").format(
+                        sql.Identifier(login),
+                    ))
+                    try:
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            connection.execute(fence, fence_args)
+                    finally:
+                        admin.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION " + signature + " FROM {}").format(
+                            sql.Identifier(login),
+                        ))
+                for invalid in (
+                    (str(uuid4()), *fence_args[1:]),
+                    (identity[0], str(uuid4()), *fence_args[2:]),
+                    (*identity, 2, second, "123456788", *incarnation[1:]),
+                    (*identity, 2, second, incarnation[0], "2026-01-02T00:00:00Z", *incarnation[2:]),
+                    (*identity, 2, second, *incarnation[:2], str(uuid4()), 1, 2),
+                    (*fence_args[:-1], 3),
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        admin.execute(fence, invalid)
+                for ordinal, prefix in (
+                    (1, second), (2, first), (2, second.replace("23456", "23457")),
+                    (2, second.replace("12345", "12346")), (0, first),
+                ):
+                    with pytest.raises(psycopg.errors.InvalidParameterValue):
+                        admin.execute(fence, (*identity, ordinal, prefix, *incarnation))
+                with admin.transaction(force_rollback=True):
+                    assert admin.execute(fence, fence_args).fetchone() == (23456,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.route_quarantine_intents"
+                ).fetchone() == (0,)
+                assert admin.execute(fence, fence_args).fetchone() == (23456,)
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    admin.execute(fence, fence_args)
+                # Reopen the owner connection to read the durable attempt; a
+                # recorded intent does not imply that the kernel fence ran.
+                with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls) as restarted:
+                    assert restarted.execute(
+                        "SELECT reservation_count, source_port, reservation_sha256 "
+                        "FROM gasha_physical_witness.route_quarantine_intents"
+                    ).fetchall() == [(2, 23456, digest(second))]
+                    assert restarted.execute(
+                        fence, (*identity, 1, first, *incarnation)
+                    ).fetchone() == (12345,)
+                for connection, login, statement, values in (
+                    (gate, gateway, "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity),
+                    (witness, observer, record, (*identity, 2, second, "123456789", started)),
+                ):
+                    for table in ("route_fence_bindings", "route_quarantine_intents"):
+                        admin.execute(sql.SQL("GRANT SELECT (installation) ON gasha_physical_witness.{} TO {}")
+                                      .format(sql.Identifier(table), sql.Identifier(login)))
+                        try:
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                connection.execute(statement, values)
+                        finally:
+                            admin.execute(sql.SQL("REVOKE SELECT (installation) ON gasha_physical_witness.{} "
+                                                  "FROM {}").format(sql.Identifier(table), sql.Identifier(login)))
                 args = (*identity, 2, second, "123456789", started)
                 for connection in (gate, denied):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1494,11 +1577,12 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                                   .format(sql.Identifier(table))).fetchall()
                     for table in (
                         "bindings", "reservations", "retirement_observers", "retirement_observations",
+                        "route_fence_bindings", "route_quarantine_intents",
                     )
                 ]
 
             before = history()
-            assert [len(rows) for rows in before] == [1, 3, 1, 2]
+            assert [len(rows) for rows in before] == [1, 3, 1, 2, 1, 2]
             with pytest.raises(psycopg.errors.FeatureNotSupported, match="foreign key"):
                 admin.execute("TRUNCATE gasha_physical_witness.reservations")
             assert history() == before
@@ -1507,10 +1591,14 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 "UPDATE gasha_physical_witness.retirement_observations SET source_port = 1",
                 "TRUNCATE gasha_physical_witness.retirement_observations",
                 "DELETE FROM gasha_physical_witness.retirement_observers",
+                "UPDATE gasha_physical_witness.route_fence_bindings SET namespace_inode = 3",
+                "DELETE FROM gasha_physical_witness.route_quarantine_intents",
+                "TRUNCATE gasha_physical_witness.route_quarantine_intents",
                 "TRUNCATE gasha_physical_witness.reservations CASCADE",
                 (
                     "TRUNCATE gasha_physical_witness.reservations, "
-                    "gasha_physical_witness.retirement_observations"
+                    "gasha_physical_witness.retirement_observations, "
+                    "gasha_physical_witness.route_quarantine_intents"
                 ),
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
