@@ -804,8 +804,10 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 "UPDATE gasha_physical_witness.reservations SET journal_sha256 = repeat('a', 64)",
                 "DELETE FROM gasha_physical_witness.reservations",
                 "TRUNCATE gasha_physical_witness.reservations CASCADE",
-                "TRUNCATE gasha_physical_witness.reservations, "
-                "gasha_physical_witness.retirement_observations",
+                (
+                    "TRUNCATE gasha_physical_witness.reservations, "
+                    "gasha_physical_witness.retirement_observations"
+                ),
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
@@ -1131,6 +1133,23 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                     admin.execute(sql.SQL(
                         "REVOKE SELECT (journal_sha256) ON gasha_physical_witness.reservations FROM {}"
                     ).format(sql.Identifier(gateway)))
+                # Accidental table and column INSERT privileges on either
+                # retirement relation must deny both sides of provisioning.
+                for login in (provisioner, gateway):
+                    for table in ("retirement_observers", "retirement_observations"):
+                        for privilege in ("INSERT", "INSERT (installation)"):
+                            grant = sql.SQL("GRANT {} ON gasha_physical_witness.{} TO {}").format(
+                                sql.SQL(privilege), sql.Identifier(table), sql.Identifier(login),
+                            )
+                            revoke = sql.SQL("REVOKE {} ON gasha_physical_witness.{} FROM {}").format(
+                                sql.SQL(privilege), sql.Identifier(table), sql.Identifier(login),
+                            )
+                            admin.execute(grant)
+                            try:
+                                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                    operator.execute(provision, args)
+                            finally:
+                                admin.execute(revoke)
                 # An explicit rollback must remove both the binding and seed.
                 with operator.transaction(force_rollback=True):
                     assert operator.execute(provision, args).fetchone() == (digest,)
@@ -1141,6 +1160,13 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                     "SELECT count(*) FROM gasha_physical_witness.reservations"
                 ).fetchone() == (0,)
                 assert operator.execute(provision, args).fetchone() == (digest,)
+                for login in (gateway, provisioner):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        admin.execute(
+                            "INSERT INTO gasha_physical_witness.retirement_observers "
+                            "SELECT %s, %s, oid FROM pg_roles WHERE rolname = %s",
+                            (*identity, login),
+                        )
                 with pytest.raises(psycopg.errors.UniqueViolation):
                     operator.execute(provision, (peer, *second, *args[3:]))
                 # The existing binding cannot be replaced or seeded again.
@@ -1151,6 +1177,22 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                         "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 32, %s)",
                         (*identity, "a" * 64),
                     )
+
+                for table, columns, values in (
+                    ("retirement_observers", "installation, generation, login_oid",
+                     (*identity, 0)),
+                    (
+                        "retirement_observations",
+                        "installation, generation, observation_sequence, reservation_count, "
+                        "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started",
+                        (*identity, 1, 1, 12345, digest, 0, "123", "2026-01-01T00:00:00+00:00"),
+                    ),
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        operator.execute(sql.SQL("INSERT INTO gasha_physical_witness.{} ({}) VALUES ({})")
+                                           .format(sql.Identifier(table), sql.SQL(columns),
+                                                   sql.SQL(", ").join(sql.Placeholder() for _ in values)),
+                                           values)
 
             # The protected launcher uses a direct, separately pinned witness
             # endpoint instead of a caller-selected DSN. Exercise actual SCRAM,
@@ -1208,6 +1250,40 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                 assert client.execute(
                     "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
                 ).fetchall() == [(0, digest)]
+                for table, columns, values in (
+                    ("retirement_observers", "installation, generation, login_oid",
+                     (*identity, 0)),
+                    (
+                        "retirement_observations",
+                        "installation, generation, observation_sequence, reservation_count, "
+                        "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started",
+                        (*identity, 1, 1, 12345, digest, 0, "123", "2026-01-01T00:00:00+00:00"),
+                    ),
+                ):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        client.execute(sql.SQL("INSERT INTO gasha_physical_witness.{} ({}) VALUES ({})")
+                                           .format(sql.Identifier(table), sql.SQL(columns),
+                                                   sql.SQL(", ").join(sql.Placeholder() for _ in values)),
+                                           values)
+                for table in ("retirement_observers", "retirement_observations"):
+                    for privilege in ("INSERT", "INSERT (installation)"):
+                        admin.execute(sql.SQL("GRANT {} ON gasha_physical_witness.{} TO {}").format(
+                            sql.SQL(privilege), sql.Identifier(table), sql.Identifier(gateway),
+                        ))
+                        try:
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                client.execute(
+                                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                                )
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                client.execute(
+                                    "SELECT gasha_physical_witness.append(%s, %s, 0, %s, %s)",
+                                    (*identity, digest, "b" * 64),
+                                )
+                        finally:
+                            admin.execute(sql.SQL("REVOKE {} ON gasha_physical_witness.{} FROM {}").format(
+                                sql.SQL(privilege), sql.Identifier(table), sql.Identifier(gateway),
+                            ))
                 # Revalidate on the already-authenticated session, not only at provision.
                 grant_membership = sql.SQL("GRANT {} TO {}").format(
                     sql.Identifier(peer), sql.Identifier(gateway),
@@ -1321,11 +1397,12 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
                     sql.Identifier(login),
                 ))
-                # Deliberately overgrant EXECUTE to verify internal scope checks.
-                admin.execute(sql.SQL(
-                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
-                    "record_retirement_observation(uuid,uuid,integer,text,text,timestamptz) TO {}"
-                ).format(sql.Identifier(login)))
+                if login != gateway:
+                    # An unbound login must fail even with EXECUTE.
+                    admin.execute(sql.SQL(
+                        "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                        "record_retirement_observation(uuid,uuid,integer,text,text,timestamptz) TO {}"
+                    ).format(sql.Identifier(login)))
             for signature in ("latest(uuid,uuid)", "append(uuid,uuid,integer,text,text)"):
                 admin.execute(sql.SQL(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
@@ -1344,6 +1421,26 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 for connection in (gate, denied):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         connection.execute(record, args)
+                # Deliberate cross-role EXECUTE overgrant denies gateway
+                # admission as well as unauthorized retirement recording.
+                signature = (
+                    "gasha_physical_witness."
+                    "record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)"
+                )
+                admin.execute(sql.SQL("GRANT EXECUTE ON FUNCTION " + signature + " TO {}").format(
+                    sql.Identifier(gateway),
+                ))
+                try:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        gate.execute(record, args)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        gate.execute("SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        gate.execute(append, (*identity, 2, digest(second), digest(second + "34567\n")))
+                finally:
+                    admin.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION " + signature + " FROM {}").format(
+                        sql.Identifier(gateway),
+                    ))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     witness.execute(record, (str(uuid4()), *args[1:]))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1407,8 +1504,10 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 "TRUNCATE gasha_physical_witness.retirement_observations",
                 "DELETE FROM gasha_physical_witness.retirement_observers",
                 "TRUNCATE gasha_physical_witness.reservations CASCADE",
-                "TRUNCATE gasha_physical_witness.reservations, "
-                "gasha_physical_witness.retirement_observations",
+                (
+                    "TRUNCATE gasha_physical_witness.reservations, "
+                    "gasha_physical_witness.retirement_observations"
+                ),
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
