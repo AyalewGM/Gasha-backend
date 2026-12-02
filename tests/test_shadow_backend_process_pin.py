@@ -47,6 +47,19 @@ def test_pinned_process_exit_is_distinct_from_peer_socket_closure():
                     capture(*args[:-1], source_port % 65535 + 1)
                 with capture(*args) as pin:
                     assert pin.exited() is False
+                    assert pin.route_states() == (1,)
+                    # Missing either kernel table must never imply absence.
+                    with pytest.MonkeyPatch.context() as patch:
+                        read_text = Path.read_text
+
+                        def missing_tcp6(path, *args, **kwargs):
+                            if path == Path(f"/proc/{os.getpid()}/net/tcp6"):
+                                raise FileNotFoundError("missing TCP inventory")
+                            return read_text(path, *args, **kwargs)
+
+                        patch.setattr(Path, "read_text", missing_tcp6)
+                        with pytest.raises(FileNotFoundError, match="missing TCP inventory"):
+                            pin.route_states()
                     client.shutdown(socket.SHUT_RDWR)
                     assert pin.exited() is False
                     child.stdin.write("\n")
@@ -55,6 +68,8 @@ def test_pinned_process_exit_is_distinct_from_peer_socket_closure():
                     assert pin.exited() is True
                 with pytest.raises(ValueError, match="closed"):
                     pin.exited()
+                with pytest.raises(ValueError, match="closed"):
+                    pin.route_states()
         finally:
             if child.poll() is None:
                 child.kill()
