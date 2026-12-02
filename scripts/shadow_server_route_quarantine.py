@@ -13,6 +13,7 @@ import os
 import select
 import stat
 import subprocess
+from datetime import datetime
 from hashlib import sha256
 from ipaddress import IPv4Address
 
@@ -102,9 +103,12 @@ def install_route_quarantine(
 _STORAGE_POLICY_PATH = "/etc/gasha/witness-storage.json"
 
 
-def _read_storage_policy():
+_ROUTE_POLICY_PATH = "/etc/gasha/witness-route.json"
+
+
+def _read_root_policy(path):
     """Read only a bounded regular file below root-owned, non-writable directories."""
-    parts = _STORAGE_POLICY_PATH.split("/")
+    parts = path.split("/")
     if parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:]):
         raise PermissionError("invalid witness storage policy path")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -143,6 +147,10 @@ def _read_storage_policy():
         os.close(fd)
 
 
+def _read_storage_policy():
+    return _read_root_policy(_STORAGE_POLICY_PATH)
+
+
 def _require_witness_durability(db):
     """Check actual server settings against a separately installed storage policy.
 
@@ -179,6 +187,121 @@ def _require_witness_durability(db):
     ):
         raise PermissionError("witness storage policy does not match server")
     return expected
+
+def _require_route_policy(installation, generation, incarnation, pid, route, durability):
+    """Bind the reservation route to a separately installed host declaration.
+
+    The route review reference is an operator assertion, not a proof of
+    exclusive network ownership, topology or in-flight transaction drainage.
+    """
+    policy = _read_root_policy(_ROUTE_POLICY_PATH)
+    if type(policy) is not dict:
+        raise PermissionError("invalid witness route policy")
+    reference = policy.get("route_review_reference")
+    ticks = policy.get("process_start_ticks")
+    target, target_port, source = route
+    expected = {
+        "scope": "synthetic-witness",
+        "route_contract": "exclusive-route-reviewed",
+        "route_review_reference": reference,
+        "installation": str(installation),
+        "generation": str(generation),
+        "system_identifier": incarnation[0],
+        "postmaster_started": incarnation[1].isoformat(),
+        "boot_id": incarnation[2],
+        "namespace_device": incarnation[3],
+        "namespace_inode": incarnation[4],
+        "postmaster_pid": pid,
+        "process_start_ticks": ticks,
+        "target": target,
+        "target_port": target_port,
+        "source": source,
+        "data_directory": durability["data_directory"],
+    }
+    if (
+        type(reference) is not str or not reference.strip() or len(reference) > 512
+        or any(type(policy.get(key)) is not int or policy[key] <= 0 for key in (
+            "namespace_device", "namespace_inode", "postmaster_pid",
+            "process_start_ticks", "target_port",
+        ))
+        or type(pid) is not int or policy != expected
+    ):
+        raise PermissionError("witness route policy does not match reservation")
+    quarantine_table(target, target_port, source, 1)
+    return expected
+
+
+def _verify_live_postmaster(policy):
+    """Check the independently declared process against live Linux and PG evidence."""
+    pid = policy["postmaster_pid"]
+    proc = f"/proc/{pid}"
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+        boot = stream.read().strip()
+    with open(f"{proc}/stat", encoding="utf-8") as stream:
+        # comm may contain spaces or parentheses; fields after its final ')'
+        # start at field 3. Linux field 22 is process start ticks.
+        ticks = int(stream.read().rsplit(")", 1)[1].split()[19])
+    namespace = os.stat(f"{proc}/ns/net")
+    if (
+        boot != policy["boot_id"] or ticks != policy["process_start_ticks"]
+        or (namespace.st_dev, namespace.st_ino)
+        != (policy["namespace_device"], policy["namespace_inode"])
+        or os.path.basename(os.readlink(f"{proc}/exe")) != "postgres"
+    ):
+        raise PermissionError("live postmaster identity mismatch")
+    with open(f"{proc}/status", encoding="utf-8") as stream:
+        namespace_pids = [
+            line.split()[1:] for line in stream if line.startswith("NSpid:")
+        ]
+    directory = policy["data_directory"]
+    if (
+        type(directory) is not str or not directory.startswith("/")
+        or any(part in ("", ".", "..") for part in directory.split("/")[1:])
+        or len(namespace_pids) != 1 or not namespace_pids[0]
+    ):
+        raise PermissionError("live postmaster directory or PID namespace mismatch")
+    with open(f"{proc}/root{directory}/postmaster.pid", encoding="utf-8") as stream:
+        fields = stream.read(4097).splitlines()
+    if (
+        len(fields) < 4 or fields[0] != namespace_pids[0][-1]
+        or fields[1] != directory
+        or int(fields[2]) != int(
+            datetime.fromisoformat(policy["postmaster_started"]).timestamp(),
+        )
+        or int(fields[3]) != policy["target_port"]
+    ):
+        raise PermissionError("live PostgreSQL postmaster file mismatch")
+
+
+def install_attested_route_quarantine(policy, port):
+    """Root-local composition; uncertainty never permits capacity release."""
+    if os.getuid() != 0 or os.geteuid() != 0:
+        raise PermissionError("route quarantine requires server owner authority")
+    if _read_root_policy(_ROUTE_POLICY_PATH) != policy:
+        raise PermissionError("witness route policy changed before fence")
+    pid = policy["postmaster_pid"]
+    pidfd = os.pidfd_open(pid)
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+
+        def verify():
+            if poller.poll(0):
+                raise PermissionError("live postmaster exited")
+            _verify_live_postmaster(policy)
+            if poller.poll(0) or _read_root_policy(_ROUTE_POLICY_PATH) != policy:
+                raise PermissionError("live postmaster or route policy changed")
+
+        verify()
+        table = install_route_quarantine(
+            pid, (policy["namespace_device"], policy["namespace_inode"]),
+            policy["target"], policy["target_port"], policy["source"], port,
+        )
+        verify()
+        return table
+    finally:
+        os.close(pidfd)
+
 
 def _owner_route(db, owner_login, installation, generation):
     """Read the committed owner binding, denying runtime access to owner role."""
@@ -227,8 +350,8 @@ def quarantine_committed_reservation(
 
     Connections and server incarnation come from the protected lifecycle owner,
     not the worker. A distinct committed reader is required. This is a bounded
-    composition, not a restart-safe authority: caller-provisioned incarnation
-    and route ownership still require independent installed verification.
+    composition, not a restart-safe authority: host policy and live process
+    checks do not prove exclusive routing or transaction drainage.
     Any failure (including an ambiguous write or fence) propagates; there is no
     retry, intent deletion, unquarantine, or capacity release.
     """
@@ -242,10 +365,13 @@ def quarantine_committed_reservation(
         raise ValueError("quarantine witness identity mismatch")
     if before[12:17] != server_incarnation:
         raise ValueError("quarantine server incarnation mismatch")
-    target, target_port, source = before[9:12]
+    route = before[9:12]
     durability = _require_witness_durability(writer)
     if _require_witness_durability(reader) != durability:
         raise PermissionError("witness durability policy mismatch")
+    route_policy = _require_route_policy(
+        installation, generation, server_incarnation, postmaster_pid, route, durability,
+    )
     # Autocommit + synchronous_commit ensures the statement's result is not
     # accepted from an uncommitted transaction or an asynchronous commit.
     writer.execute("SET synchronous_commit = on")
@@ -275,7 +401,9 @@ def quarantine_committed_reservation(
         or _require_witness_durability(reader) != durability
     ):
         raise PermissionError("witness durability changed after commit")
-    return install_route_quarantine(
-        postmaster_pid, server_incarnation[3:5], target, target_port, source, port,
-    )
+    if _require_route_policy(
+        installation, generation, server_incarnation, postmaster_pid, route, durability,
+    ) != route_policy:
+        raise PermissionError("witness route policy changed after commit")
+    return install_attested_route_quarantine(route_policy, port)
 
