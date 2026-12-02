@@ -102,9 +102,42 @@ class BackendProcessPin:
     namespace with access to the server's proc entries.
     """
 
-    def __init__(self, backend_fd: int, postmaster_fd: int):
+    def __init__(
+        self, backend_fd: int, postmaster_fd: int, postmaster_pid: int,
+        namespace_identity: tuple[int, int], route: tuple[str, int, str, int],
+    ):
         self._backend_fd = backend_fd
         self._postmaster_fd = postmaster_fd
+        self._postmaster_pid = postmaster_pid
+        self._namespace_identity = namespace_identity
+        self._route = route
+
+    def route_states(self) -> tuple[int, ...]:
+        """Observe the exact pinned route in both server kernel TCP tables.
+
+        Include pre-authentication, closing and TIME_WAIT sockets. Missing
+        files, namespace changes and postmaster death fail closed. This is
+        a snapshot, not an egress fence or a capacity-release authorization.
+        """
+        if min(self._backend_fd, self._postmaster_fd) < 0:
+            raise ValueError("closed backend process pin")
+        parent = self._postmaster_pid
+        target, target_port, source, source_port = self._route
+
+        def verify() -> None:
+            if _exited(self._postmaster_fd):
+                raise ValueError("postmaster incarnation lost")
+            if _namespace_identity(parent) != self._namespace_identity:
+                raise ValueError("postmaster network namespace changed")
+
+        verify()
+        rows = route_inventory(
+            Path(f"/proc/{parent}/net/tcp").read_text(encoding="ascii"),
+            Path(f"/proc/{parent}/net/tcp6").read_text(encoding="ascii"),
+            target, target_port, source,
+        )
+        verify()
+        return tuple(row.state for row in rows if row.remote_port == source_port)
 
     def __enter__(self):
         return self
@@ -142,6 +175,11 @@ def _exited(fd: int) -> bool:
     if not any(flags & select.POLLIN for _, flags in events):
         raise OSError("unknown process handle state")
     return True
+
+
+def _namespace_identity(pid: int) -> tuple[int, int]:
+    info = Path(f"/proc/{pid}/ns/net").stat()
+    return info.st_dev, info.st_ino
 
 
 def _status(pid: int) -> dict[str, str]:
@@ -222,6 +260,7 @@ def pin_backend_process(
     try:
         if _exited(parent_fd):
             raise ValueError("postmaster incarnation lost")
+        namespace_identity = _namespace_identity(postmaster_host_pid)
         matches = [
             pid for pid in _children(postmaster_host_pid)
             if _matches_child(pid, postmaster_host_pid, backend_pid)
@@ -236,10 +275,14 @@ def pin_backend_process(
         if (
             _owned_route_inode(pid, target, target_port, source, source_port) != inode
             or not _matches_child(pid, postmaster_host_pid, backend_pid)
+            or _namespace_identity(postmaster_host_pid) != namespace_identity
             or _exited(backend_fd) or _exited(parent_fd)
         ):
             raise ValueError("backend incarnation lost")
-        result = BackendProcessPin(backend_fd, parent_fd)
+        result = BackendProcessPin(
+            backend_fd, parent_fd, postmaster_host_pid, namespace_identity,
+            (target, target_port, source, source_port),
+        )
         backend_fd = parent_fd = -1
         return result
     finally:
