@@ -8,8 +8,10 @@ unfence operation or retirement authorization is provided.
 """
 from __future__ import annotations
 
+import json
 import os
 import select
+import stat
 import subprocess
 from hashlib import sha256
 from ipaddress import IPv4Address
@@ -94,6 +96,90 @@ def install_route_quarantine(
     finally:
         os.close(pidfd)
 
+
+# Installed by the independent witness/storage operator, not the gateway or a
+# reservation caller. This is an operational prerequisite, not proof of flushes.
+_STORAGE_POLICY_PATH = "/etc/gasha/witness-storage.json"
+
+
+def _read_storage_policy():
+    """Read only a bounded regular file below root-owned, non-writable directories."""
+    parts = _STORAGE_POLICY_PATH.split("/")
+    if parts[0] != "" or any(p in ("", ".", "..") for p in parts[1:]):
+        raise PermissionError("invalid witness storage policy path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts[1:-1]:
+            next_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=fd,
+            )
+            os.close(fd)
+            fd = next_fd
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise PermissionError("unsafe witness storage policy directory")
+        file_fd = os.open(
+            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=fd,
+        )
+        try:
+            info = os.fstat(file_fd)
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or not 0 < info.st_size <= 4096
+            ):
+                raise PermissionError("unsafe witness storage policy file")
+            with os.fdopen(os.dup(file_fd), "rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise PermissionError("oversize witness storage policy")
+            return json.loads(raw)
+        finally:
+            os.close(file_fd)
+    except (OSError, ValueError) as exc:
+        raise PermissionError("witness storage policy unavailable or unsafe") from exc
+    finally:
+        os.close(fd)
+
+
+def _require_witness_durability(db):
+    """Check actual server settings against a separately installed storage policy.
+
+    A matching review reference is only an operator assertion about the storage
+    stack. Neither this check nor fsync=on proves physical flushes or fencing
+    across concurrent administrator changes, power loss or server restart.
+    """
+    policy = _read_storage_policy()
+    row = db.execute(
+        """
+        SELECT current_setting('fsync'), current_setting('full_page_writes'),
+               current_setting('wal_sync_method'), current_setting('data_directory'),
+               system_identifier::text, pg_postmaster_start_time()
+        FROM pg_catalog.pg_control_system()
+        """,
+    ).fetchone()
+    if row is None or row[:2] != ("on", "on"):
+        raise PermissionError("unsafe witness PostgreSQL durability settings")
+    if type(policy) is not dict:
+        raise PermissionError("invalid witness storage policy")
+    reference = policy.get("storage_review_reference")
+    expected = {
+        "scope": "synthetic-witness",
+        "storage_contract": "flush-and-ordering-reviewed",
+        "storage_review_reference": reference,
+        "wal_sync_method": row[2],
+        "data_directory": row[3],
+        "system_identifier": row[4],
+        "postmaster_started": row[5].isoformat(),
+    }
+    if (
+        type(reference) is not str or not reference.strip()
+        or len(reference) > 512 or policy != expected
+    ):
+        raise PermissionError("witness storage policy does not match server")
+    return expected
+
 def _owner_route(db, owner_login, installation, generation):
     """Read the committed owner binding, denying runtime access to owner role."""
     if not db.autocommit or db.info.transaction_status != 0:
@@ -157,6 +243,9 @@ def quarantine_committed_reservation(
     if before[12:17] != server_incarnation:
         raise ValueError("quarantine server incarnation mismatch")
     target, target_port, source = before[9:12]
+    durability = _require_witness_durability(writer)
+    if _require_witness_durability(reader) != durability:
+        raise PermissionError("witness durability policy mismatch")
     # Autocommit + synchronous_commit ensures the statement's result is not
     # accepted from an uncommitted transaction or an asynchronous commit.
     writer.execute("SET synchronous_commit = on")
@@ -181,6 +270,11 @@ def quarantine_committed_reservation(
     ).fetchall()
     if committed != [(port, sha256(prefix.encode("utf-8")).hexdigest())]:
         raise ValueError("quarantine intent not independently visible")
+    if (
+        _require_witness_durability(writer) != durability
+        or _require_witness_durability(reader) != durability
+    ):
+        raise PermissionError("witness durability changed after commit")
     return install_route_quarantine(
         postmaster_pid, server_incarnation[3:5], target, target_port, source, port,
     )
