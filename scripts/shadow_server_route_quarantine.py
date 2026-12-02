@@ -93,3 +93,95 @@ def install_route_quarantine(
             os.close(fd)
     finally:
         os.close(pidfd)
+
+def _owner_route(db, owner_login, installation, generation):
+    """Read the committed owner binding, denying runtime access to owner role."""
+    if not db.autocommit or db.info.transaction_status != 0:
+        raise ValueError("quarantine requires idle autocommit owner connections")
+    options = db.info.get_parameters()
+    if options.get("sslmode") != "verify-full" or not options.get("sslrootcert"):
+        raise PermissionError("quarantine witness requires hostname-verified TLS")
+    row = db.execute(
+        """
+        SELECT session_user, current_user, pg_catalog.pg_get_userbyid(n.nspowner),
+               pg_catalog.pg_backend_pid(), current_database(),
+               host(inet_server_addr()), inet_server_port(), pg_postmaster_start_time(),
+               COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl
+                         WHERE pid = pg_catalog.pg_backend_pid()), false),
+               host(b.upstream_ip), b.upstream_port, host(b.source_ip),
+               f.server_system_id, f.postmaster_started, f.boot_id::text,
+               f.namespace_device, f.namespace_inode,
+               pg_catalog.pg_has_role(b.login_oid, n.nspowner, 'MEMBER')
+               OR EXISTS (
+                   SELECT 1 FROM gasha_physical_witness.retirement_observers o
+                   WHERE o.installation = b.installation AND o.generation = b.generation
+                     AND pg_catalog.pg_has_role(o.login_oid, n.nspowner, 'MEMBER')
+               )
+        FROM gasha_physical_witness.bindings b
+        JOIN gasha_physical_witness.route_fence_bindings f USING (installation, generation)
+        CROSS JOIN pg_catalog.pg_namespace n
+        WHERE n.nspname = 'gasha_physical_witness'
+          AND b.installation = %s AND b.generation = %s
+        """,
+        (installation, generation),
+    ).fetchone()
+    if (
+        row is None or row[0] != owner_login or row[1] != row[2]
+        or row[8] is not True or row[-1] is not False
+    ):
+        raise PermissionError("quarantine witness owner or role isolation unavailable")
+    return row
+
+
+def quarantine_committed_reservation(
+    writer, reader, *, owner_login, installation, generation, ordinal, prefix,
+    server_incarnation, postmaster_pid,
+):
+    """Commit and independently reread the exact intent BEFORE calling the OS fence.
+
+    Connections and server incarnation come from the protected lifecycle owner,
+    not the worker. A distinct committed reader is required. This is a bounded
+    composition, not a restart-safe authority: caller-provisioned incarnation
+    and route ownership still require independent installed verification.
+    Any failure (including an ambiguous write or fence) propagates; there is no
+    retry, intent deletion, unquarantine, or capacity release.
+    """
+    if writer is reader:
+        raise ValueError("quarantine requires distinct owner connections")
+    if type(prefix) is not str or type(ordinal) is not int or not 1 <= ordinal <= 32:
+        raise ValueError("invalid quarantine reservation")
+    before = _owner_route(writer, owner_login, installation, generation)
+    peer = _owner_route(reader, owner_login, installation, generation)
+    if before[3] == peer[3] or before[:3] != peer[:3] or before[4:] != peer[4:]:
+        raise ValueError("quarantine witness identity mismatch")
+    if before[12:17] != server_incarnation:
+        raise ValueError("quarantine server incarnation mismatch")
+    target, target_port, source = before[9:12]
+    # Autocommit + synchronous_commit ensures the statement's result is not
+    # accepted from an uncommitted transaction or an asynchronous commit.
+    writer.execute("SET synchronous_commit = on")
+    row = writer.execute(
+        "SELECT gasha_physical_witness.record_quarantine_intent("
+        "%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (installation, generation, ordinal, prefix, *server_incarnation),
+    ).fetchone()
+    if writer.info.transaction_status != 0 or row is None:
+        raise ValueError("quarantine intent commit not confirmed")
+    port = row[0]
+    current = _owner_route(reader, owner_login, installation, generation)
+    if current != peer:
+        raise ValueError("quarantine witness changed after commit")
+    committed = reader.execute(
+        """
+        SELECT source_port, reservation_sha256
+        FROM gasha_physical_witness.route_quarantine_intents
+        WHERE installation = %s AND generation = %s AND reservation_count = %s
+        """,
+        (installation, generation, ordinal),
+    ).fetchall()
+    if committed != [(port, sha256(prefix.encode("utf-8")).hexdigest())]:
+        raise ValueError("quarantine intent not independently visible")
+    return install_route_quarantine(
+        postmaster_pid, server_incarnation[3:5], target, target_port, source, port,
+    )
+
