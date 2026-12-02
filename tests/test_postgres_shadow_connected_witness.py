@@ -283,7 +283,78 @@ def configuration():
         _root("rm", "-rf", "--", staged)
 
 
-def _exercise_installed_service(repo, scratch, values, uid, gid, outbox, upstream, login):
+@contextmanager
+def _scoped_revocation_operator(outbox, upstream, binding):
+    """Use the existing watchdog API with an independent restricted login."""
+    import psycopg
+    from psycopg import sql
+
+    role = "gasha_connected_watch_" + uuid4().hex[:12]
+    password = uuid4().hex
+    ident = sql.Identifier(role)
+    upstream.execute(sql.SQL(
+        "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+        "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+    ).format(ident, sql.Literal(password)))
+    try:
+        with intents.alerts.connect(outbox) as admin:
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                sql.Identifier(outbox), ident,
+            ))
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION shadow_run_scoped_watchdog(uuid,integer) TO {}"
+            ).format(ident))
+            admin.execute(
+                "INSERT INTO shadow_watchdog_operator_scope "
+                "(operator_oid, binding_id, max_age_seconds) VALUES (%s::regrole::oid, %s, 30)",
+                (role, binding),
+            )
+        with psycopg.connect(
+            intents.alerts.DSN, user=role, password=password, autocommit=True,
+        ) as operator:
+            operator.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(outbox)))
+            yield operator
+    finally:
+        with intents.alerts.connect(outbox) as admin:
+            admin.execute(
+                "DELETE FROM shadow_watchdog_operator_scope WHERE operator_oid = %s::regrole::oid",
+                (role,),
+            )
+        upstream.execute(sql.SQL("DROP OWNED BY {}").format(ident))
+        upstream.execute(sql.SQL("DROP ROLE {}").format(ident))
+
+
+def _revoke_active_worker(upstream, operator, login, binding, foreign_binding, active_pids):
+    """Fence first, then signal through the existing scoped server operation."""
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege
+
+    scoped = "SELECT * FROM shadow_run_scoped_watchdog(%s, %s)"
+    with pytest.raises(InsufficientPrivilege):
+        operator.execute(scoped, (foreign_binding, 30))
+    with pytest.raises(InsufficientPrivilege):
+        operator.execute(scoped, (binding, 1))
+    with pytest.raises(InsufficientPrivilege):
+        operator.execute("SELECT pg_terminate_backend(%s)", (active_pids[0],))
+    started = monotonic()
+    upstream.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(login)))
+    assert upstream.execute(
+        "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (login,),
+    ).fetchone() == (False,)
+    terminated = operator.execute(scoped, (binding, 30)).fetchall()
+    assert set(active_pids) <= {pid for pid, success in terminated if success}
+    while upstream.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+    ).fetchone() != (0,):
+        assert monotonic() - started < 5, "fenced worker sessions did not drain"
+        sleep(0.05)
+    assert monotonic() - started < 5
+    assert operator.execute(scoped, (binding, 30)).fetchall() == []
+
+
+def _exercise_installed_service(
+    repo, scratch, values, uid, gid, outbox, upstream, login, *, revocation=None,
+):
     with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
         deadline = monotonic() + 20
         while True:
@@ -302,15 +373,21 @@ def _exercise_installed_service(repo, scratch, values, uid, gid, outbox, upstrea
                 deadline = monotonic() + 4
                 while True:
                     active = upstream.execute(
-                        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s "
+                        "SELECT pid FROM pg_stat_activity WHERE usename = %s "
                         "AND wait_event_type = 'Lock'", (login,),
-                    ).fetchone()[0]
+                    ).fetchall()
                     if active:
-                        assert active <= 2
+                        assert len(active) <= 2
                         break
                     assert parent.poll() is None and monotonic() < deadline
                     sleep(0.05)
                 assert not select.select([pidfd], [], [], 0)[0]
+                if revocation is not None:
+                    operator, binding, foreign_binding = revocation
+                    _revoke_active_worker(
+                        upstream, operator, login, binding, foreign_binding,
+                        [row[0] for row in active],
+                    )
                 _root("kill", "-KILL", int(owner.read_text()))
                 assert parent.wait(timeout=10) != 0
                 assert select.select([pidfd], [], [], 5)[0], "installed worker survived owner"
@@ -326,13 +403,17 @@ def _exercise_installed_service(repo, scratch, values, uid, gid, outbox, upstrea
             os.close(pidfd)
 
 
-@pytest.mark.parametrize("installed", [False, True], ids=["restricted", "installed-service"])
+@pytest.mark.parametrize(
+    "mode", ["restricted", "installed-service", "installed-revocation"],
+)
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
-    claim_outbox, installed,
+    claim_outbox, mode,
 ):
     import psycopg
     from psycopg import sql
 
+    installed = mode != "restricted"
+    revoked = mode == "installed-revocation"
     outbox, connect, roles = claim_outbox
     delivery_login = roles["work_a"][0]
     principal = intents.alerts.principal()
@@ -570,7 +651,34 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             assert worker.wait(timeout=10) == 0
                         # The same real witness and private namespace now carry
                         # actual restricted materialization, not raw test SQL.
-                        if installed:
+                        if revoked:
+                            with intents.alerts.connect(outbox) as admin:
+                                foreign_binding = admin.execute(
+                                    "SELECT binding_id FROM shadow_outbox_role_bindings "
+                                    "WHERE role_oid = %s::regrole::oid", (roles["work_b"][0],),
+                                ).fetchone()["binding_id"]
+                            with (
+                                _scoped_revocation_operator(outbox, upstream, binding) as operator,
+                                connect("work_b") as foreign,
+                            ):
+                                _exercise_installed_service(
+                                    root, p, delivery_config, uid, gid, outbox, upstream,
+                                    delivery_login, revocation=(operator, binding, foreign_binding),
+                                )
+                                assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                            # Re-attempt the exact old login over the witnessed route.
+                            # Admission must reserve a slot, but PostgreSQL must deny it.
+                            before = journal.read_bytes()
+                            old_args = [*worker_args[:-1], delivery_login, "denied"]
+                            with _process(old_args) as worker:
+                                worker.stdin.write(delivery_config["password"] + "\n")
+                                worker.stdin.flush()
+                                assert _line(worker) == "denied"
+                                assert worker.wait(timeout=10) == 0
+                            after = journal.read_bytes()
+                            assert after.startswith(before)
+                            assert len(after[len(before):].splitlines()) == 1
+                        elif installed:
                             _exercise_installed_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
                                 delivery_login,
