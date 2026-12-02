@@ -82,6 +82,49 @@ CREATE TRIGGER validate_route_seed
     BEFORE INSERT ON gasha_physical_witness.reservations
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_seed();
 
+-- Independent retirement observation journal. This is quarantine evidence,
+-- NOT a release certificate. Existing v3 admission count never decreases.
+-- The protected owner must separately provision a dedicated observer login
+-- and enforce the actual route fence before any future reusable protocol.
+CREATE TABLE gasha_physical_witness.retirement_observers (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    login_oid oid NOT NULL UNIQUE,
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.bindings (installation, generation)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE TABLE gasha_physical_witness.retirement_observations (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    observation_sequence integer NOT NULL CHECK (observation_sequence BETWEEN 1 AND 32),
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
+    source_port integer NOT NULL CHECK (source_port BETWEEN 1 AND 65535),
+    reservation_sha256 text NOT NULL CHECK (reservation_sha256 ~ '^[0-9a-f]{64}$'),
+    observer_oid oid NOT NULL,
+    server_system_id text NOT NULL CHECK (server_system_id ~ '^[0-9]{1,20}$'),
+    postmaster_started timestamptz NOT NULL CHECK (isfinite(postmaster_started)),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation, generation, observation_sequence),
+    UNIQUE (installation, generation, reservation_count),
+    FOREIGN KEY (installation, generation, reservation_count)
+        REFERENCES gasha_physical_witness.reservations
+            (installation, generation, reservation_count)
+        ON DELETE RESTRICT ON UPDATE RESTRICT,
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.retirement_observers (installation, generation)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+REVOKE ALL ON gasha_physical_witness.retirement_observers,
+    gasha_physical_witness.retirement_observations FROM PUBLIC;
+CREATE TRIGGER immutable_retirement_observer
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observers
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+CREATE TRIGGER immutable_retirement_observations
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observations
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Dedicated witness logins have no role memberships or raw witness object
 -- privileges. Deny even NOINHERIT memberships: SET ROLE may still be possible.
 -- This is a point-in-time database check, not a deployment-wide grant manifest
@@ -112,6 +155,20 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
           AND NOT pg_catalog.has_any_column_privilege(
               r.oid, 'gasha_physical_witness.reservations', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observers',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observations',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observers', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
     );
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.restricted_login(oid) FROM PUBLIC;
@@ -136,10 +193,28 @@ BEGIN
           r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
           'EXECUTE'
       )
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+          'EXECUTE'
+      )
       AND EXISTS (
           SELECT 1 FROM pg_catalog.pg_roles caller
           WHERE caller.rolname = session_user
             AND gasha_physical_witness.restricted_login(caller.oid)
+            AND NOT EXISTS (
+                SELECT 1 FROM gasha_physical_witness.bindings b WHERE b.login_oid = caller.oid
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = caller.oid
+            )
+            AND NOT pg_catalog.has_function_privilege(
+                caller.oid,
+                'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+                'EXECUTE'
+            )
             AND NOT pg_catalog.has_function_privilege(
                 caller.oid, 'gasha_physical_witness.latest(uuid,uuid)', 'EXECUTE'
             )
@@ -183,6 +258,13 @@ BEGIN
           r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
           'EXECUTE'
       )
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+          'EXECUTE'
+      )
           AND b.installation = p_installation AND b.generation = p_generation
     ) THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
@@ -215,6 +297,13 @@ BEGIN
       AND gasha_physical_witness.restricted_login(r.oid)
       AND NOT pg_catalog.has_function_privilege(
           r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
+          'EXECUTE'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
           'EXECUTE'
       )
       AND b.installation = p_installation AND b.generation = p_generation
@@ -251,49 +340,6 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.append(uuid, uuid, integer, text, 
 -- Never grant table access, ownership, mutation, reset, or materializer access.
 -- The gateway remains trusted to compute the next journal digest; this is not
 -- retirement authority or proof of independent storage or installed fencing.
-
--- Independent retirement observation journal. This is quarantine evidence,
--- NOT a release certificate. Existing v3 admission count never decreases.
--- The protected owner must separately provision a dedicated observer login
--- and enforce the actual route fence before any future reusable protocol.
-CREATE TABLE gasha_physical_witness.retirement_observers (
-    installation uuid NOT NULL,
-    generation uuid NOT NULL,
-    login_oid oid NOT NULL UNIQUE,
-    PRIMARY KEY (installation, generation),
-    FOREIGN KEY (installation, generation)
-        REFERENCES gasha_physical_witness.bindings (installation, generation)
-        ON DELETE RESTRICT ON UPDATE RESTRICT
-);
-CREATE TABLE gasha_physical_witness.retirement_observations (
-    installation uuid NOT NULL,
-    generation uuid NOT NULL,
-    observation_sequence integer NOT NULL CHECK (observation_sequence BETWEEN 1 AND 32),
-    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
-    source_port integer NOT NULL CHECK (source_port BETWEEN 1 AND 65535),
-    reservation_sha256 text NOT NULL CHECK (reservation_sha256 ~ '^[0-9a-f]{64}$'),
-    observer_oid oid NOT NULL,
-    server_system_id text NOT NULL CHECK (server_system_id ~ '^[0-9]{1,20}$'),
-    postmaster_started timestamptz NOT NULL CHECK (isfinite(postmaster_started)),
-    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (installation, generation, observation_sequence),
-    UNIQUE (installation, generation, reservation_count),
-    FOREIGN KEY (installation, generation, reservation_count)
-        REFERENCES gasha_physical_witness.reservations
-            (installation, generation, reservation_count)
-        ON DELETE RESTRICT ON UPDATE RESTRICT,
-    FOREIGN KEY (installation, generation)
-        REFERENCES gasha_physical_witness.retirement_observers (installation, generation)
-        ON DELETE RESTRICT ON UPDATE RESTRICT
-);
-REVOKE ALL ON gasha_physical_witness.retirement_observers,
-    gasha_physical_witness.retirement_observations FROM PUBLIC;
-CREATE TRIGGER immutable_retirement_observer
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observers
-    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
-CREATE TRIGGER immutable_retirement_observations
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observations
-    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
 -- Accept an observation only from the independently bound login and only
 -- against the exact current witnessed journal. Reconstruct the historical
@@ -340,20 +386,6 @@ BEGIN
       )
       AND NOT pg_catalog.has_function_privilege(
           r.oid, 'gasha_physical_witness.append(uuid,uuid,integer,text,text)', 'EXECUTE'
-      )
-      AND NOT pg_catalog.has_table_privilege(
-          r.oid, 'gasha_physical_witness.retirement_observers',
-          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
-      )
-      AND NOT pg_catalog.has_table_privilege(
-          r.oid, 'gasha_physical_witness.retirement_observations',
-          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
-      )
-      AND NOT pg_catalog.has_any_column_privilege(
-          r.oid, 'gasha_physical_witness.retirement_observers', 'SELECT,INSERT,UPDATE,REFERENCES'
-      )
-      AND NOT pg_catalog.has_any_column_privilege(
-          r.oid, 'gasha_physical_witness.retirement_observations', 'SELECT,INSERT,UPDATE,REFERENCES'
       )
     FOR UPDATE OF b;
     IF NOT FOUND THEN
@@ -422,3 +454,31 @@ $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.record_retirement_observation(
     uuid, uuid, integer, text, text, timestamptz
 ) FROM PUBLIC;
+
+-- Owner provisioning must not bind a gateway or provisioner as observer.
+-- Recheck on each observation as well: later accidental grants fail closed.
+CREATE FUNCTION gasha_physical_witness.validate_observer_binding()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+BEGIN
+    IF NOT gasha_physical_witness.restricted_login(NEW.login_oid)
+       OR EXISTS (
+           SELECT 1 FROM gasha_physical_witness.bindings b WHERE b.login_oid = NEW.login_oid
+       )
+       OR pg_catalog.has_function_privilege(
+           NEW.login_oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)', 'EXECUTE'
+       )
+       OR pg_catalog.has_function_privilege(
+           NEW.login_oid, 'gasha_physical_witness.latest(uuid,uuid)', 'EXECUTE'
+       )
+       OR pg_catalog.has_function_privilege(
+           NEW.login_oid, 'gasha_physical_witness.append(uuid,uuid,integer,text,text)', 'EXECUTE'
+       ) THEN
+        RAISE EXCEPTION 'invalid retirement observer login' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.validate_observer_binding() FROM PUBLIC;
+CREATE TRIGGER validate_retirement_observer
+    BEFORE INSERT ON gasha_physical_witness.retirement_observers
+    FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_observer_binding();
