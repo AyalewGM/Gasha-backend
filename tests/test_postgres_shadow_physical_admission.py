@@ -1183,8 +1183,10 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                      (*identity, 0)),
                     (
                         "retirement_observations",
-                        "installation, generation, observation_sequence, reservation_count, "
-                        "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started",
+                        (
+                            "installation, generation, observation_sequence, reservation_count, "
+                            "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started"
+                        ),
                         (*identity, 1, 1, 12345, digest, 0, "123", "2026-01-01T00:00:00+00:00"),
                     ),
                 ):
@@ -1255,8 +1257,10 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                      (*identity, 0)),
                     (
                         "retirement_observations",
-                        "installation, generation, observation_sequence, reservation_count, "
-                        "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started",
+                        (
+                            "installation, generation, observation_sequence, reservation_count, "
+                            "source_port, reservation_sha256, observer_oid, server_system_id, postmaster_started"
+                        ),
                         (*identity, 1, 1, 12345, digest, 0, "123", "2026-01-01T00:00:00+00:00"),
                     ),
                 ):
