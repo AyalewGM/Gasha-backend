@@ -76,8 +76,20 @@ def capture_reserved_backend(
 
             def observed_exit() -> bool:
                 verify()
-                result = pin.exited() and observed_backend_absent(db, observation)
+                # A missing pg_stat_activity row does not cover raw TCP,
+                # authentication-in-flight or closing server sockets. Require
+                # a pinned server-namespace observation as well. TIME_WAIT
+                # alone is diagnostic process drainage, not route retirement;
+                # even that tuple remains quarantined by the gateway journal.
+                result = (
+                    pin.exited()
+                    and observed_backend_absent(db, observation)
+                    and all(state == 6 for state in pin.route_states())
+                )
                 verify()
-                return result and pin.exited()
+                return (
+                    result and pin.exited()
+                    and all(state == 6 for state in pin.route_states())
+                )
 
             yield observed_exit
