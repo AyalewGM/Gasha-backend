@@ -217,13 +217,18 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     subprocess.run(
                         ["sudo", "-n", "chmod", "0666", policy_path], check=True, timeout=5,
                     )
-                    with pytest.raises(PermissionError, match="storage policy unavailable or unsafe"):
+                    with pytest.raises(
+                        PermissionError, match="storage policy unavailable or unsafe",
+                    ):
                         attempt(1, prefixes[0])
                     write_policy(policy)
 
                     def await_fsync(expected):
                         deadline = monotonic() + 5
-                        while reader.execute("SHOW fsync").fetchone() != (expected,):
+                        while any(
+                            db.execute("SHOW fsync").fetchone() != (expected,)
+                            for db in (writer, reader)
+                        ):
                             assert monotonic() < deadline, "fsync reload did not take effect"
                             sleep(0.05)
 
@@ -297,7 +302,11 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
         finally:
             if policy_dir is not None:
                 subprocess.run(
-                    ["sudo", "-n", "rm", "-rf", "--", policy_dir], check=True, timeout=5,
+                    ["sudo", "-n", "rm", "-f", "--", str(Path(policy_dir) / "storage.json")],
+                    check=True, timeout=5,
+                )
+                subprocess.run(
+                    ["sudo", "-n", "rmdir", "--", policy_dir], check=True, timeout=5,
                 )
             # Test-fixture teardown ONLY, in the disposable CI server namespace.
             # Production candidate exposes no removal operation or release API.
