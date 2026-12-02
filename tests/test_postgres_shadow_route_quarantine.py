@@ -1,4 +1,5 @@
 """Disposable real PostgreSQL test of the server packet quarantine candidate."""
+import json
 import os
 import runpy
 import select
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -45,6 +47,7 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
     ).split(":"))
     script = Path(__file__).resolve().parents[1] / "scripts/shadow_server_route_quarantine.py"
     tables = []
+    policy_dir = None
 
     def install(port, *, namespace_inode=inode, check=True):
         return subprocess.run(
@@ -91,6 +94,24 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
             # runner; the writer/reader are separate live TLS sessions.
             module = runpy.run_path(str(script))
             quarantine = module["quarantine_committed_reservation"]
+            policy_dir = subprocess.check_output(
+                ["sudo", "-n", "mktemp", "-d", "/run/gasha-witness-test.XXXXXXXX"],
+                text=True, timeout=5,
+            ).strip()
+            subprocess.run(
+                ["sudo", "-n", "chmod", "0755", policy_dir], check=True, timeout=5,
+            )
+            policy_path = str(Path(policy_dir) / "storage.json")
+            quarantine.__globals__["_STORAGE_POLICY_PATH"] = policy_path
+
+            def write_policy(policy):
+                subprocess.run(
+                    ["sudo", "-n", "tee", policy_path], input=json.dumps(policy),
+                    text=True, capture_output=True, check=True, timeout=5,
+                )
+                subprocess.run(
+                    ["sudo", "-n", "chmod", "0644", policy_path], check=True, timeout=5,
+                )
             gateway = "gasha_q_" + uuid4().hex[:12]
             identity = (str(uuid4()), str(uuid4()))
             header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 3\n"
@@ -174,6 +195,54 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         attempt(1, prefixes[0], server_incarnation=(*incarnation[:-1], inode + 1))
                     with pytest.raises(PermissionError, match="owner or role isolation"):
                         attempt(1, prefixes[0], owner_login=gateway)
+                    with pytest.raises(PermissionError, match="storage policy unavailable"):
+                        attempt(1, prefixes[0])
+                    wal_method, data_dir = writer.execute(
+                        "SELECT current_setting('wal_sync_method'), "
+                        "current_setting('data_directory')"
+                    ).fetchone()
+                    policy = {
+                        "scope": "synthetic-witness",
+                        "storage_contract": "flush-and-ordering-reviewed",
+                        "storage_review_reference": "synthetic-ci-fixture-not-physical-attestation",
+                        "wal_sync_method": wal_method,
+                        "data_directory": data_dir,
+                        "system_identifier": system_id,
+                        "postmaster_started": started.isoformat(),
+                    }
+                    write_policy({**policy, "system_identifier": "wrong-server"})
+                    with pytest.raises(PermissionError, match="does not match server"):
+                        attempt(1, prefixes[0])
+                    write_policy(policy)
+                    subprocess.run(
+                        ["sudo", "-n", "chmod", "0666", policy_path], check=True, timeout=5,
+                    )
+                    with pytest.raises(PermissionError, match="storage policy unavailable or unsafe"):
+                        attempt(1, prefixes[0])
+                    write_policy(policy)
+
+                    def await_fsync(expected):
+                        deadline = monotonic() + 5
+                        while reader.execute("SHOW fsync").fetchone() != (expected,):
+                            assert monotonic() < deadline, "fsync reload did not take effect"
+                            sleep(0.05)
+
+                    # Actual SIGHUP configuration change, only in disposable CI PG.
+                    assert writer.execute("SHOW fsync").fetchone() == ("on",)
+                    writer.execute("ALTER SYSTEM SET fsync = off")
+                    try:
+                        assert writer.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+                        await_fsync("off")
+                        with pytest.raises(PermissionError, match="unsafe witness PostgreSQL"):
+                            attempt(1, prefixes[0])
+                        assert tables == []
+                        assert reader.execute(
+                            "SELECT count(*) FROM gasha_physical_witness.route_quarantine_intents"
+                        ).fetchone() == (0,)
+                    finally:
+                        writer.execute("ALTER SYSTEM RESET fsync")
+                        assert writer.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+                        await_fsync("on")
                     with pytest.raises(psycopg.errors.InvalidParameterValue):
                         attempt(1, prefixes[1])
                     writer.execute(sql.SQL("GRANT {} TO {}").format(
@@ -226,6 +295,10 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                 for table in ("evaluation_alerts", "analyst_case_events", "security_audit_events"):
                     assert intents.count(check, table) == 0
         finally:
+            if policy_dir is not None:
+                subprocess.run(
+                    ["sudo", "-n", "rm", "-rf", "--", policy_dir], check=True, timeout=5,
+                )
             # Test-fixture teardown ONLY, in the disposable CI server namespace.
             # Production candidate exposes no removal operation or release API.
             for table in reversed(tables):
