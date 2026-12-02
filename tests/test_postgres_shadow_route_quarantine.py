@@ -1,5 +1,6 @@
 """Disposable real PostgreSQL test of the server packet quarantine candidate."""
 import os
+import runpy
 import select
 import socket
 import struct
@@ -8,7 +9,6 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
-import runpy
 
 import pytest
 import test_postgres_shadow_alert_intents as intents
@@ -170,6 +170,16 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         attempt(1, prefixes[0], owner_login=gateway)
                     with pytest.raises(psycopg.errors.InvalidParameterValue):
                         attempt(1, prefixes[1])
+                    writer.execute(sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(owner), sql.Identifier(gateway),
+                    ))
+                    try:
+                        with pytest.raises(PermissionError, match="owner or role isolation"):
+                            attempt(1, prefixes[0])
+                    finally:
+                        writer.execute(sql.SQL("REVOKE {} FROM {}").format(
+                            sql.Identifier(owner), sql.Identifier(gateway),
+                        ))
                     assert tables == []
                     assert reader.execute(
                         "SELECT count(*) FROM gasha_physical_witness.route_quarantine_intents"
