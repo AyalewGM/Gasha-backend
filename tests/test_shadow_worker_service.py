@@ -1,12 +1,15 @@
 """Fixed launch contract tests; no live Bank credentials or deployment."""
 import importlib.util
 import os
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 
 import pytest
 
@@ -110,10 +113,13 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         shutil.copyfile(_PATH, service_source)
         service_source.chmod(0o444)
         entry = root / "entry.py"
+        hold = root / "hold"
         parent_net = os.readlink("/proc/self/ns/net")
         entry.write_text(
             "import os, runpy, stat, sys\n"
             "from pathlib import Path\n"
+            "assert sys.flags.isolated and sys.flags.no_site\n"
+            "assert 'site' not in sys.modules\n"
             f"gate = runpy.run_path({str(service_source)!r})['_require_owner_launch']\n"
             f"gate.__globals__['_RUN'] = Path({str(state)!r})\n"
             "try:\n"
@@ -130,6 +136,11 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
             "    assert stat.S_ISCHR(info.st_mode)\n"
             "    assert (os.major(info.st_rdev), os.minor(info.st_rdev)) == (1, 3)\n"
             f"Path({str(result)!r}).write_text('executed')\n"
+            f"if Path({str(hold)!r}).exists():\n"
+            "    import time\n"
+            f"    Path({str(result)!r}).write_text(str(os.getpid()))\n"
+            "    while True:\n"
+            "        time.sleep(0.1)\n"
         )
         entry.chmod(0o444)
         for name, path in (
@@ -162,7 +173,7 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         )
         direct.chmod(0o444)
         assert subprocess.run(
-            [str(python), "-I", str(direct), "--worker"],
+            [str(python), "-I", "-S", str(direct), "--worker"],
             user=uid, group=gid, extra_groups=[], check=False,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=10,
@@ -179,7 +190,7 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
             listener.listen(1)
             listener.settimeout(10)
             with subprocess.Popen(
-                [str(python), "-I", str(entry), "--worker"],
+                [str(python), "-I", "-S", str(entry), "--worker"],
                 user=uid, group=gid, extra_groups=[],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             ) as outsider:
@@ -204,3 +215,52 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         assert service._launch() == 0
         assert result.read_text() == "executed"
         assert not (state / "admission.sock").exists()
+
+        # Kill the real lock-holding launcher after its child has passed the
+        # admission handshake. Observe the exact child using a kernel pidfd,
+        # rather than interpreting a possibly reused PID as evidence of death.
+        hold.touch()
+        result.write_text("")
+        parent_code = (
+            "import runpy, sys\n"
+            "from pathlib import Path\n"
+            f"launch = runpy.run_path({str(service_source)!r})['_launch']\n"
+            "config = launch.__globals__\n"
+            f"config['_identity'] = lambda: ({uid}, {gid})\n"
+            + "".join(
+                f"config[{name!r}] = Path({str(path)!r})\n"
+                for name, path in (
+                    ("_ENTRY", entry), ("_NAMESPACE", namespace), ("_PYTHON", python),
+                    ("_PROVIDER", provider), ("_RUN", state),
+                )
+            )
+            + "sys.exit(launch())\n"
+        )
+        with subprocess.Popen(
+            [str(python), "-I", "-S", "-c", parent_code],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as parent:
+            pidfd = None
+            try:
+                deadline = monotonic() + 10
+                while True:
+                    value = result.read_text()
+                    if value.isdecimal() and not (state / "admission.sock").exists():
+                        break
+                    assert parent.poll() is None and monotonic() < deadline
+                    sleep(0.02)
+                pidfd = os.pidfd_open(int(value))
+                assert not select.select([pidfd], [], [], 0)[0]
+                parent.kill()
+                assert parent.wait(timeout=5) == -signal.SIGKILL
+                assert select.select([pidfd], [], [], 5)[0], "admitted child survived owner loss"
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+                if pidfd is not None:
+                    try:
+                        if not select.select([pidfd], [], [], 0)[0]:
+                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    finally:
+                        os.close(pidfd)
