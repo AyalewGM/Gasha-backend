@@ -2,7 +2,8 @@
 
 Not an installer or credential issuer. The owner must provision the dedicated
 non-login account, root-owned immutable application/venv and provider, and
-independent gateway/database controls. No activation marker is shipped.
+independent gateway/database controls. The provider source must be root-private
+(mode 0400 or 0600). No activation marker is shipped.
 """
 from __future__ import annotations
 
@@ -11,7 +12,6 @@ import fcntl
 import grp
 import os
 import pwd
-import runpy
 import signal
 import socket
 import stat
@@ -30,6 +30,7 @@ _MARKER = _CONFIG / "synthetic-enabled"
 _PROVIDER = _CONFIG / "provider.py"
 _RUN = Path("/run/gasha-shadow-worker")
 _ACCOUNT = "gasha-shadow-worker"
+_PROVIDER_MAX_BYTES = 1024 * 1024
 
 
 def _protected_path(path: Path, *, directory: bool = False) -> None:
@@ -48,6 +49,35 @@ def _protected_path(path: Path, *, directory: bool = False) -> None:
             ))
         ):
             raise PermissionError("unprotected installed worker path")
+
+
+def _read_provider() -> bytes:
+    # Only the root launcher reads the credential-bearing adapter. It must
+    # not be readable by the dedicated UID (including an unadmitted process).
+    _protected_path(_PROVIDER)
+    fd = os.open(_PROVIDER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as provider:
+        info = os.fstat(provider.fileno())
+        if (
+            info.st_uid != 0 or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
+            or not 0 < info.st_size <= _PROVIDER_MAX_BYTES
+        ):
+            raise PermissionError("provider must be owner-private")
+        content = provider.read(_PROVIDER_MAX_BYTES + 1)
+    if not 0 < len(content) <= _PROVIDER_MAX_BYTES:
+        raise PermissionError("invalid protected provider length")
+    return content
+
+
+def _read_exact(connection: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise PermissionError("incomplete worker admission")
+        data.extend(chunk)
+    return bytes(data)
 
 
 def _enabled() -> bool:
@@ -98,7 +128,9 @@ def _peer_identity(connection: socket.socket) -> tuple[int, int, int]:
     )
 
 
-def _admit_worker(listener: socket.socket, pid: int, uid: int, gid: int) -> None:
+def _admit_worker(
+    listener: socket.socket, pid: int, uid: int, gid: int, provider: bytes,
+) -> None:
     # The namespace primitive execs in place (no fork). Only the exact
     # child of this lock-holding root launcher may receive admission.
     with listener.accept()[0] as connection:
@@ -111,10 +143,14 @@ def _admit_worker(listener: socket.socket, pid: int, uid: int, gid: int) -> None
             or (proc / "user").stat().st_ino != Path("/proc/self/ns/user").stat().st_ino
         ):
             raise PermissionError("worker namespace provenance mismatch")
-        connection.sendall(b"1")
+        if not 0 < len(provider) <= _PROVIDER_MAX_BYTES:
+            raise PermissionError("invalid protected provider length")
+        # No provider bytes are sent until both PID/UID/GID and namespace
+        # checks pass. The owner never imports or executes the adapter.
+        connection.sendall(b"1" + struct.pack("!I", len(provider)) + provider)
 
 
-def _require_owner_launch(uid: int, gid: int) -> None:
+def _require_owner_launch(uid: int, gid: int) -> bytes:
     # Authenticate the listening root process before loading any provider
     # or application imports. A claimed UID or private namespace alone
     # cannot establish that this process is the selected service child.
@@ -139,15 +175,22 @@ def _require_owner_launch(uid: int, gid: int) -> None:
         connection.connect(str(address))
         if _peer_identity(connection) != (parent, 0, 0):
             raise PermissionError("worker launcher identity mismatch")
-        if connection.recv(1) != b"1" or os.getppid() != parent:
+        if _read_exact(connection, 1) != b"1" or os.getppid() != parent:
             raise PermissionError("worker launch not admitted")
+        (size,) = struct.unpack("!I", _read_exact(connection, 4))
+        if not 0 < size <= _PROVIDER_MAX_BYTES:
+            raise PermissionError("invalid protected provider length")
+        provider = _read_exact(connection, size)
+        if os.getppid() != parent:
+            raise PermissionError("worker launcher lifetime lost")
+        return provider
 
 
 def _launch() -> int:
     if os.getuid() != 0 or os.geteuid() != 0:
         raise PermissionError("owner service required")
     uid, gid = _identity()
-    for path in (_ENTRY, _NAMESPACE, _PYTHON, _PROVIDER):
+    for path in (_ENTRY, _NAMESPACE, _PYTHON):
         _protected_path(path)
     _protected_path(_RUN, directory=True)
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -161,6 +204,7 @@ def _launch() -> int:
             raise PermissionError("unprotected worker service lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _assert_unused_uid(uid)
+        provider = _read_provider()
         # Fixed argv, no caller-selected code or ambient environment. The
         # child gets only controlled null stdio, not service-manager sockets.
         address = _RUN / "admission.sock"
@@ -181,7 +225,7 @@ def _launch() -> int:
                     env={"PATH": "/usr/bin:/bin"}, cwd="/",
                 )
                 try:
-                    _admit_worker(listener, child.pid, uid, gid)
+                    _admit_worker(listener, child.pid, uid, gid, provider)
                     # No other caller can receive a launch admission.
                     listener.close()
                     address.unlink()
@@ -208,14 +252,13 @@ def _run_worker() -> int:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:
         raise PermissionError("worker dumpability restriction failed")
-    _require_owner_launch(uid, gid)
+    provider = _require_owner_launch(uid, gid)
     # -S suppresses site startup hooks before admission. Only the admitted
     # worker initializes the separately owner-protected virtualenv/import tree.
     # Isolated mode disables user site and ambient Python configuration.
     import site
 
     site.main()
-    _protected_path(_PROVIDER)
     from gasha.cases.shadow_delivery_supervisor import (
         build_protected_shadow_delivery_supervisor,
     )
@@ -224,7 +267,11 @@ def _run_worker() -> int:
     # Fixed, separately provisioned trusted owner adapter. It supplies typed
     # policy, endpoint and a live verifier callback; no local identity fallback.
     # Missing adapter/keys/route abort rather than constructing a principal.
-    values = runpy.run_path(str(_PROVIDER))["configuration"]()
+    # Execute the root-selected snapshot only in the admitted, non-dumpable
+    # worker. No readable provider path or caller-selected module is used.
+    namespace = {"__name__": "__gasha_shadow_provider__", "__file__": str(_PROVIDER)}
+    exec(compile(provider, str(_PROVIDER), "exec"), namespace)
+    values = namespace["configuration"]()
     route = values["gateway_route"]
     if route.worker_uid != uid:
         raise PermissionError("worker gateway identity mismatch")
