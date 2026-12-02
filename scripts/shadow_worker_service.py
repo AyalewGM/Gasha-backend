@@ -270,7 +270,7 @@ def _run_worker() -> int:
     # Execute the root-selected snapshot only in the admitted, non-dumpable
     # worker. No readable provider path or caller-selected module is used.
     namespace = {"__name__": "__gasha_shadow_provider__", "__file__": str(_PROVIDER)}
-    exec(compile(provider, str(_PROVIDER), "exec"), namespace)
+    exec(compile(provider, str(_PROVIDER), "exec"), namespace)  # noqa: S102 - owner adapter
     values = namespace["configuration"]()
     route = values["gateway_route"]
     if route.worker_uid != uid:
