@@ -1252,3 +1252,129 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
             ))
             for login in (provisioner, gateway, peer, owner):
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login)))
+
+
+def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity():
+    """Real independent witness SQL: evidence is not an admission reset."""
+    from hashlib import sha256
+
+    import psycopg
+    from psycopg import sql
+
+    root = Path(__file__).resolve().parents[1]
+    tls = {"sslmode": "verify-full", "sslrootcert": os.environ["GASHA_TEST_POSTGRES_TLS_CA"]}
+    gateway, observer, foreign = ("gasha_ro_" + uuid4().hex[:12] for _ in range(3))
+    password = uuid4().hex
+    identity = (str(uuid4()), str(uuid4()))
+    header = f"v3 {identity[0]} {identity[1]} 192.0.2.1 5432 192.0.2.2 2\n"
+    first = header + "12345\n"
+    second = first + "23456\n"
+    def digest(state):
+        return sha256(state.encode()).hexdigest()
+
+    append = "SELECT gasha_physical_witness.append(%s, %s, %s, %s, %s)"
+    record = (
+        "SELECT gasha_physical_witness.record_retirement_observation(%s, %s, %s, %s, %s, %s)"
+    )
+    started = "2026-01-01T00:00:00+00:00"
+    with psycopg.connect(intents.alerts.DSN, autocommit=True, **tls) as admin:
+        try:
+            for login in (gateway, observer, foreign):
+                admin.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD {}").format(
+                    sql.Identifier(login), sql.Literal(password),
+                ))
+            admin.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.bindings "
+                "SELECT oid, %s, %s, 2, '192.0.2.1', 5432, '192.0.2.2' "
+                "FROM pg_roles WHERE rolname = %s",
+                (*identity, gateway),
+            )
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 0, %s)",
+                (*identity, digest(header)),
+            )
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.retirement_observers "
+                "SELECT %s, %s, oid FROM pg_roles WHERE rolname = %s",
+                (*identity, observer),
+            )
+            for login in (gateway, observer, foreign):
+                admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                    sql.Identifier(login),
+                ))
+                # Deliberately overgrant EXECUTE to verify internal scope checks.
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                    "record_retirement_observation(uuid,uuid,integer,text,text,timestamptz) TO {}"
+                ).format(sql.Identifier(login)))
+            for signature in ("latest(uuid,uuid)", "append(uuid,uuid,integer,text,text)"):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
+                ).format(sql.Identifier(gateway)))
+            with (
+                psycopg.connect(intents.alerts.DSN, user=gateway, password=password,
+                                autocommit=True, **tls) as gate,
+                psycopg.connect(intents.alerts.DSN, user=observer, password=password,
+                                autocommit=True, **tls) as witness,
+                psycopg.connect(intents.alerts.DSN, user=foreign, password=password,
+                                autocommit=True, **tls) as denied,
+            ):
+                assert gate.execute(append, (*identity, 0, digest(header), digest(first))).fetchone() == (1,)
+                assert gate.execute(append, (*identity, 1, digest(first), digest(second))).fetchone() == (2,)
+                args = (*identity, 2, second, "123456789", started)
+                for connection in (gate, denied):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        connection.execute(record, args)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    witness.execute(record, (str(uuid4()), *args[1:]))
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    witness.execute("SELECT * FROM gasha_physical_witness.retirement_observations")
+                for journal, ordinal in ((first, 1), (second.replace("23456", "23457"), 2),
+                                         (second, 0), (second, 3)):
+                    with pytest.raises(psycopg.errors.InvalidParameterValue):
+                        witness.execute(record, (*identity, ordinal, journal, "123456789", started))
+                # Accidental column grants make the observer ineligible.
+                admin.execute(sql.SQL(
+                    "GRANT SELECT (source_port) ON gasha_physical_witness.retirement_observations TO {}"
+                ).format(sql.Identifier(observer)))
+                try:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        witness.execute(record, args)
+                finally:
+                    admin.execute(sql.SQL(
+                        "REVOKE SELECT (source_port) ON gasha_physical_witness.retirement_observations FROM {}"
+                    ).format(sql.Identifier(observer)))
+                with witness.transaction(force_rollback=True):
+                    assert witness.execute(record, args).fetchone() == (1,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.retirement_observations"
+                ).fetchone() == (0,)
+                assert witness.execute(record, args).fetchone() == (1,)
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    witness.execute(record, args)
+                assert witness.execute(
+                    record, (*identity, 1, second, "123456789", started)
+                ).fetchone() == (2,)
+                assert admin.execute(
+                    "SELECT observation_sequence, reservation_count, source_port, reservation_sha256 "
+                    "FROM gasha_physical_witness.retirement_observations ORDER BY observation_sequence"
+                ).fetchall() == [(1, 2, 23456, digest(second)), (2, 1, 12345, digest(first))]
+                # Even both committed observations cannot restore a single slot.
+                assert gate.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity
+                ).fetchall() == [(2, digest(second))]
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    gate.execute(append, (*identity, 2, digest(second), digest(second + "34567\n")))
+            for statement in (
+                "DELETE FROM gasha_physical_witness.retirement_observations",
+                "UPDATE gasha_physical_witness.retirement_observations SET source_port = 1",
+                "TRUNCATE gasha_physical_witness.retirement_observations",
+                "DELETE FROM gasha_physical_witness.retirement_observers",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    admin.execute(statement)
+        finally:
+            admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
+            for login in (gateway, observer, foreign):
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login)))
