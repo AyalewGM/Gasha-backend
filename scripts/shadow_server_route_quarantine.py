@@ -13,6 +13,7 @@ import os
 import select
 import stat
 import subprocess
+import sys
 from datetime import datetime
 from hashlib import sha256
 from ipaddress import IPv4Address
@@ -273,6 +274,61 @@ def _verify_live_postmaster(policy):
         raise PermissionError("live PostgreSQL postmaster file mismatch")
 
 
+def _verify_local_listener(policy):
+    """Require a local IPv4 target and postmaster-owned listening sockets.
+
+    This is a point-in-time kernel check, not proof of exclusive upstream
+    routing, absence of NAT/proxying, or independent lifecycle custody.
+    """
+    proc = f"/proc/{policy['postmaster_pid']}"
+    namespace = os.open(f"{proc}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        info = os.fstat(namespace)
+        if (info.st_dev, info.st_ino) != (
+            policy["namespace_device"], policy["namespace_inode"],
+        ):
+            raise PermissionError("listener namespace mismatch")
+        addresses = json.loads(subprocess.check_output(
+            ["/usr/bin/nsenter", f"--net=/proc/self/fd/{namespace}",
+             "/usr/sbin/ip", "-j", "-4", "address", "show"],
+            text=True, timeout=5, pass_fds=(namespace,),
+            env={"PATH": "/usr/sbin:/usr/bin"},
+        ))
+        if sum(
+            address.get("local") == policy["target"]
+            for interface in addresses for address in interface["addr_info"]
+        ) != 1:
+            raise PermissionError("target is not uniquely assigned in server namespace")
+        owned = set()
+        for entry in os.listdir(f"{proc}/fd"):
+            try:
+                link = os.readlink(f"{proc}/fd/{entry}")
+            except FileNotFoundError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                owned.add(link[8:-1])
+        target = f"{int.from_bytes(IPv4Address(policy['target']).packed, sys.byteorder):08X}"
+        found = False
+        for family in ("tcp", "tcp6"):
+            with open(f"{proc}/net/{family}", encoding="ascii") as stream:
+                next(stream)
+                for line in stream:
+                    fields = line.split()
+                    address, port = fields[1].split(":")
+                    if fields[3] != "0A" or int(port, 16) != policy["target_port"]:
+                        continue
+                    # Conservatively reject any other listener on this port,
+                    # including IPv6 and SO_REUSEPORT peers.
+                    if fields[9] not in owned:
+                        raise PermissionError("listener is not exclusively postmaster-owned")
+                    if family == "tcp" and address in (target, "00000000"):
+                        found = True
+        if not found:
+            raise PermissionError("no postmaster IPv4 listener for target")
+    finally:
+        os.close(namespace)
+
+
 def install_attested_route_quarantine(policy, port):
     """Root-local composition; uncertainty never permits capacity release."""
     if os.getuid() != 0 or os.geteuid() != 0:
@@ -289,6 +345,7 @@ def install_attested_route_quarantine(policy, port):
             if poller.poll(0):
                 raise PermissionError("live postmaster exited")
             _verify_live_postmaster(policy)
+            _verify_local_listener(policy)
             if poller.poll(0) or _read_root_policy(_ROUTE_POLICY_PATH) != policy:
                 raise PermissionError("live postmaster or route policy changed")
 
@@ -366,6 +423,8 @@ def quarantine_committed_reservation(
     if before[12:17] != server_incarnation:
         raise ValueError("quarantine server incarnation mismatch")
     route = before[9:12]
+    if before[5:7] != route[:2] or before[7] != server_incarnation[1]:
+        raise PermissionError("live TLS endpoint does not match bound route or incarnation")
     durability = _require_witness_durability(writer)
     if _require_witness_durability(reader) != durability:
         raise PermissionError("witness durability policy mismatch")
