@@ -350,6 +350,7 @@ with psycopg.connect(dsn, sslmode="verify-full", sslrootcert=ca,
         capture_reserved_backend(db, **settings)
     ) as observed_exit:
         assert not pin.exited()
+        assert pin.route_states() == (1,)
         assert not observed_exit()
         print("live", flush=True)
         sys.stdin.readline()
@@ -358,8 +359,11 @@ with psycopg.connect(dsn, sslmode="verify-full", sslrootcert=ca,
             assert time.monotonic() < deadline, "bound backend has not retired"
             time.sleep(0.02)
         assert pin.exited()
+        # No live server socket on the exact reserved tuple. TIME_WAIT is
+        # still quarantined; the gateway must not reclaim this reservation.
+        assert all(state == 6 for state in pin.route_states())
         print("exited", flush=True)
-    for closed in (pin.exited, observed_exit):
+    for closed in (pin.exited, pin.route_states, observed_exit):
         try:
             closed()
         except (ValueError, OSError):
