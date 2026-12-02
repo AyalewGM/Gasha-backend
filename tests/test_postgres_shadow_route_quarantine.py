@@ -153,17 +153,23 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     quarantine.__globals__["install_route_quarantine"] = fence
 
                     def attempt(ordinal, prefix, **overrides):
-                        options = dict(
-                            owner_login=owner, installation=identity[0], generation=identity[1],
-                            ordinal=ordinal, prefix=prefix, server_incarnation=incarnation,
-                            postmaster_pid=postmaster,
-                        )
+                        options = {
+                            "owner_login": owner,
+                            "installation": identity[0],
+                            "generation": identity[1],
+                            "ordinal": ordinal,
+                            "prefix": prefix,
+                            "server_incarnation": incarnation,
+                            "postmaster_pid": postmaster,
+                        }
                         options.update(overrides)
                         return quarantine(writer, reader, **options)
 
-                    with writer.transaction(force_rollback=True):
-                        with pytest.raises(ValueError, match="idle autocommit"):
-                            attempt(1, prefixes[0])
+                    with (
+                        writer.transaction(force_rollback=True),
+                        pytest.raises(ValueError, match="idle autocommit"),
+                    ):
+                        attempt(1, prefixes[0])
                     with pytest.raises(ValueError, match="incarnation mismatch"):
                         attempt(1, prefixes[0], server_incarnation=(*incarnation[:-1], inode + 1))
                     with pytest.raises(PermissionError, match="owner or role isolation"):
