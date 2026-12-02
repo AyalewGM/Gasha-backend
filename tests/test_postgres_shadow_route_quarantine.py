@@ -419,7 +419,7 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     absent = subprocess.run(
                         ["sudo", "-n", "/usr/bin/nsenter", "-t", str(postmaster), "-n",
                          "/usr/sbin/nft", "list", "table", "inet", spare_table],
-                        capture_output=True, text=True, timeout=5,
+                        capture_output=True, text=True, timeout=5, check=False,
                     )
                     assert absent.returncode != 0 and "No such file" in absent.stderr
                 finally:
