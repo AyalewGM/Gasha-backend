@@ -7,12 +7,15 @@ retirement authority.
 """
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
+import sysconfig
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -133,8 +136,187 @@ print("deduplicated", flush=True)
 """
 
 
+def _root(*args):
+    return subprocess.check_output(["sudo", "-n", *map(str, args)], timeout=90)
+
+
+@contextmanager
+def _installed_service(repo, scratch, values, uid, gid):
+    """Disposable owner-staged paths; exercise real launcher, worker and supervisor.
+
+    The CI operator remains the fixture identity issuer. The base interpreter
+    and OS are runner supplied, not a separately attested production install.
+    """
+    staged = Path(_root("mktemp", "-d", "/run/gasha-connected-service-XXXXXX").decode().strip())
+    child = None
+    owner_pid = staged / "owner.pid"
+    worker_pid = staged / "worker.pid"
+    try:
+        _root("chmod", "0755", staged)
+        _root("install", "-d", "-m", "0711", staged / "run")
+        _root("install", "-m", "0444", repo / "scripts/shadow_worker_service.py",
+              staged / "service.py")
+        _root("install", "-m", "0444", repo / "scripts/shadow_worker_namespace.sh",
+              staged / "namespace.sh")
+        _root(sys.executable, "-m", "venv", "--copies", "--without-pip", staged / "venv")
+        interpreter = staged / "venv/bin/python"
+        packages = staged / "venv/lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        packages = packages / "site-packages"
+        _root("cp", "-a", str(Path(sysconfig.get_paths()["purelib"])) + "/.", packages)
+        # Do not import the runner-writable editable checkout through a .pth.
+        _root("find", packages, "-maxdepth", "1", "-name", "*.pth", "-delete")
+        _root("cp", "-a", repo / "src/gasha", packages)
+        _root("chown", "-R", "0:0", staged)
+        _root("chmod", "-R", "go-w", staged)
+        _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", worker_pid)
+
+        entry = staged / "entry.py"
+        marker = staged / "enabled"
+        provider = staged / "provider.py"
+        ca = scratch / "upstream.crt"
+        config = {
+            "_ENTRY": entry, "_NAMESPACE": staged / "namespace.sh",
+            "_PYTHON": interpreter, "_RUN": staged / "run",
+            "_MARKER": marker, "_PROVIDER": provider,
+        }
+        # Same real service main in both parent and child. Only disposable
+        # path and numeric identity configuration are replaced, not admission.
+        wrapper = (
+            "import os, runpy, sys\nfrom pathlib import Path\n"
+            f"main = runpy.run_path({str(staged / 'service.py')!r})['main']\n"
+            "config = main.__globals__\n"
+            + "".join(f"config[{key!r}] = Path({str(value)!r})\n"
+                      for key, value in config.items())
+            + f"config['_identity'] = lambda: ({uid}, {gid})\n"
+            + f"if not sys.argv[1:] and Path({str(marker)!r}).exists():\n"
+            + f"    Path({str(owner_pid)!r}).write_text(str(os.getpid()))\n"
+            + "sys.exit(main())\n"
+        )
+        # Generated fictional credentials exist only in a private temporary
+        # source and the root-private installed provider, never argv or logs.
+        adapter = """
+import os
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID
+from gasha.cases import shadow_worker_transport as transport
+from gasha.cases.evaluation_alerts import AlertPolicy
+from gasha.cases.shadow_delivery_runtime import MaterializerEndpoint
+from gasha.postgres_evaluations import AlertIntentPolicy
+from gasha.security.access import Capability, TrustedPrincipal
+
+def configuration():
+    principal = TrustedPrincipal(
+        subject=values["subject"], issuer=values["issuer"],
+        credential_ref=values["credential_ref"], tenant_ids=frozenset({"tenant-a"}),
+        capabilities=frozenset(Capability(v) for v in values["capabilities"]),
+        expires_at=datetime.fromisoformat(values["expires_at"]),
+    )
+    transport._GATEWAY_DIR = Path(socket_dir)
+    endpoint = MaterializerEndpoint(
+        host="localhost", port=5432, database=values["database"],
+        login=values["login"], ca_file=ca_file, ca_sha256=ca_digest,
+        password=values["password"],
+    )
+    policy = AlertIntentPolicy("tenant-a", AlertPolicy(
+        "synthetic-alerts-v1", 0.7, (("HIGH_DEVICE_SESSION_RISK", "ATO-02"),),
+    ))
+    Path(pid_file).write_text(str(os.getpid()))
+    return dict(policy=policy, credential=lambda: principal, endpoint=endpoint,
+                gateway_route=transport.WorkerGatewayRoute(15432, os.getuid()),
+                login=values["login"], schema=values["schema"],
+                binding_id=UUID(values["binding"]))
+"""
+        adapter += (
+            f"\nvalues = {values!r}\n"
+            f"socket_dir = {str(scratch / 'socket')!r}\n"
+            f"ca_file = {str(ca)!r}\nca_digest = {sha256(ca.read_bytes()).hexdigest()!r}\n"
+            f"pid_file = {str(worker_pid)!r}\n"
+        )
+        for destination, contents, mode in (
+            (entry, wrapper, "0444"), (provider, adapter, "0400"),
+        ):
+            with NamedTemporaryFile(mode="w", dir=scratch) as source:
+                source.write(contents)
+                source.flush()
+                _root("install", "-m", mode, source.name, destination)
+
+        command = [str(interpreter), "-I", "-S", str(entry)]
+        _root(*command)  # Default off even with a provisioned private adapter.
+        assert worker_pid.read_text() == ""
+        with NamedTemporaryFile(mode="w", dir=scratch) as activation:
+            activation.write("synthetic-shadow-v1\n")
+            activation.flush()
+            _root("install", "-m", "0444", activation.name, marker)
+        unauthorized = subprocess.run(
+            ["sudo", "-n", "setpriv", f"--reuid={uid}", f"--regid={gid}",
+             "--clear-groups", "--no-new-privs", *command, "--worker"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        )
+        assert unauthorized.returncode == 78
+        assert worker_pid.read_text() == ""
+        child = subprocess.Popen(
+            ["sudo", "-n", *command], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        yield child, owner_pid, worker_pid
+    finally:
+        if child is not None and child.poll() is None:
+            if owner_pid.exists():
+                _root("kill", "-KILL", int(owner_pid.read_text()))
+            else:
+                child.terminate()
+            child.wait(timeout=10)
+        _root("rm", "-rf", "--", staged)
+
+
+def _exercise_installed_service(repo, scratch, values, uid, gid, outbox, upstream, login):
+    with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
+        deadline = monotonic() + 20
+        while True:
+            with intents.alerts.connect(outbox) as check:
+                if intents.count(check, "shadow_delivery_receipts") == 2:
+                    break
+            assert parent.poll() is None and monotonic() < deadline, "installed delivery failed"
+            sleep(0.05)
+        assert owner.read_text().isdecimal() and worker.read_text().isdecimal()
+        pidfd = os.pidfd_open(int(worker.read_text()))
+        try:
+            # Hold a real DB lock to observe an in-flight supervisor session,
+            # then kill the actual owner launcher, not the sudo wrapper.
+            with intents.alerts.connect(outbox) as blocker:
+                blocker.execute("LOCK TABLE shadow_alert_delivery IN ACCESS EXCLUSIVE MODE")
+                deadline = monotonic() + 4
+                while True:
+                    active = upstream.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s "
+                        "AND wait_event_type = 'Lock'", (login,),
+                    ).fetchone()[0]
+                    if active:
+                        assert active <= 2
+                        break
+                    assert parent.poll() is None and monotonic() < deadline
+                    sleep(0.05)
+                assert not select.select([pidfd], [], [], 0)[0]
+                _root("kill", "-KILL", int(owner.read_text()))
+                assert parent.wait(timeout=10) != 0
+                assert select.select([pidfd], [], [], 5)[0], "installed worker survived owner"
+            # Actual server sessions must disappear; this is NOT authority to
+            # recycle the journal slots or a bound on credential revocation.
+            deadline = monotonic() + 10
+            while upstream.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+            ).fetchone() != (0,):
+                assert monotonic() < deadline
+                sleep(0.05)
+        finally:
+            os.close(pidfd)
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["restricted", "installed-service"])
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
-    claim_outbox,
+    claim_outbox, installed,
 ):
     import psycopg
     from psycopg import sql
@@ -187,6 +369,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
         uuid4().hex for _ in range(4)
     )
     worker_login = "gasha_connected_" + token
+    capacity = 32 if installed else 4
     uid, gid = 62002, os.getgid()
     assert os.getuid() != uid
     with TemporaryDirectory(prefix="gasha-connected-", dir="/tmp") as scratch:
@@ -279,13 +462,13 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     observer.execute("GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                                      + signature + " TO witness_gateway")
                 identity = str(uuid4()), str(uuid4())
-                header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 4\n".encode()
+                header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} {capacity}\n".encode()
                 with psycopg.connect(
                     **witness_options, user="witness_provisioner", password=provision_password,
                 ) as provisioner:
                     assert provisioner.execute(
                         "SELECT gasha_physical_witness.provision(%s,%s,%s,%s,%s,%s,%s)",
-                        ("witness_gateway", *identity, 4, target, 5432, source),
+                        ("witness_gateway", *identity, capacity, target, 5432, source),
                     ).fetchone() == (sha256(header).hexdigest(),)
                 with pytest.raises(psycopg.OperationalError):
                     psycopg.connect(
@@ -304,7 +487,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 (p / "manifest.json").write_text(json.dumps({
                     "installation": identity[0], "generation": identity[1],
                     "listen_port": 15432, "upstream_ip": target, "upstream_port": 5432,
-                    "source_ip": source, "capacity": 4, "journal_device": inode.st_dev,
+                    "source_ip": source, "capacity": capacity, "journal_device": inode.st_dev,
                     "journal_inode": inode.st_ino, "lifetime_seconds": 30,
                     "service_uid": os.getuid(), "worker_uid": uid, "worker_gid": gid,
                     "witness_host": "localhost", "witness_ip": witness_ip, "witness_port": 5432,
@@ -373,27 +556,49 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             assert worker.wait(timeout=10) == 0
                         # The same real witness and private namespace now carry
                         # actual restricted materialization, not raw test SQL.
-                        delivery_args = [
-                            *worker_args[:10], _DELIVERY, str(p), str(uid),
-                        ]
-                        result = subprocess.run(
-                            delivery_args, input=json.dumps(delivery_config) + "\n",
-                            text=True, capture_output=True, timeout=45, check=False,
-                        )
-                        assert result.returncode == 0, "restricted delivery child failed"
-                        assert result.stdout.strip() == "deduplicated"
+                        if installed:
+                            _exercise_installed_service(
+                                root, p, delivery_config, uid, gid, outbox, upstream, delivery_login,
+                            )
+                        else:
+                            delivery_args = [
+                                *worker_args[:10], _DELIVERY, str(p), str(uid),
+                            ]
+                            result = subprocess.run(
+                                delivery_args, input=json.dumps(delivery_config) + "\n",
+                                text=True, capture_output=True, timeout=45, check=False,
+                            )
+                            assert result.returncode == 0, "restricted delivery child failed"
+                            assert result.stdout.strip() == "deduplicated"
                         state = journal.read_bytes()
+                        reserved = len(state[len(header):].splitlines())
+                        if installed:
+                            assert 3 <= reserved < capacity
+                        else:
+                            assert reserved == 3
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
-                        ).fetchone() == (3,)
+                        ).fetchone() == (reserved,)
                         assert observer.execute(
                             "SELECT journal_sha256 FROM gasha_physical_witness.reservations "
-                            "WHERE reservation_count = 3"
+                            "WHERE reservation_count = %s", (reserved,),
                         ).fetchone() == (sha256(state).hexdigest(),)
                         with intents.alerts.connect(outbox) as check:
                             assert intents.count(check, "evaluation_alerts") == 2
                             assert intents.count(check, "analyst_case_events") == 1
                             assert intents.count(check, "shadow_delivery_receipts") == 2
+                            assert check.execute(
+                                "SELECT count(*) AS n FROM shadow_delivery_receipts r "
+                                "JOIN evaluation_alerts a USING (tenant_id, event_id) "
+                                "JOIN shadow_alert_delivery d USING (tenant_id, event_id) "
+                                "JOIN security_audit_events s ON s.event_ref = r.event_ref "
+                                "AND s.attempt_ref = r.attempt_ref AND s.actor_ref = r.actor_ref "
+                                "AND s.delivery_effect_xid = r.effect_xid "
+                                "WHERE r.tenant_id = 'tenant-a' AND r.binding_id = %s "
+                                "AND d.state = 'delivered' AND s.action = 'alert.generate' "
+                                "AND s.result = 'allowed' AND a.delivery_effect_xid = r.effect_xid",
+                                (binding,),
+                            ).fetchone()["n"] == 2
                             assert check.execute(
                                 "SELECT state, attempts FROM shadow_alert_delivery "
                                 "WHERE tenant_id = 'tenant-b'"
@@ -423,7 +628,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         assert journal.read_bytes() == state
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
-                        ).fetchone() == (3,)
+                        ).fetchone() == (reserved,)
                     # The independent scoring connection must still commit.
                     intents.score(outbox, intents.alerts.event())
                     with intents.alerts.connect(outbox) as check:
