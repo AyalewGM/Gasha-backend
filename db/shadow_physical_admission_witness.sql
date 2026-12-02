@@ -251,3 +251,174 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.append(uuid, uuid, integer, text, 
 -- Never grant table access, ownership, mutation, reset, or materializer access.
 -- The gateway remains trusted to compute the next journal digest; this is not
 -- retirement authority or proof of independent storage or installed fencing.
+
+-- Independent retirement observation journal. This is quarantine evidence,
+-- NOT a release certificate. Existing v3 admission count never decreases.
+-- The protected owner must separately provision a dedicated observer login
+-- and enforce the actual route fence before any future reusable protocol.
+CREATE TABLE gasha_physical_witness.retirement_observers (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    login_oid oid NOT NULL UNIQUE,
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.bindings (installation, generation)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE TABLE gasha_physical_witness.retirement_observations (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    observation_sequence integer NOT NULL CHECK (observation_sequence BETWEEN 1 AND 32),
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
+    source_port integer NOT NULL CHECK (source_port BETWEEN 1 AND 65535),
+    reservation_sha256 text NOT NULL CHECK (reservation_sha256 ~ '^[0-9a-f]{64}$'),
+    observer_oid oid NOT NULL,
+    server_system_id text NOT NULL CHECK (server_system_id ~ '^[0-9]{1,20}$'),
+    postmaster_started timestamptz NOT NULL CHECK (isfinite(postmaster_started)),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation, generation, observation_sequence),
+    UNIQUE (installation, generation, reservation_count),
+    FOREIGN KEY (installation, generation, reservation_count)
+        REFERENCES gasha_physical_witness.reservations
+            (installation, generation, reservation_count)
+        ON DELETE RESTRICT ON UPDATE RESTRICT,
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.retirement_observers (installation, generation)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+REVOKE ALL ON gasha_physical_witness.retirement_observers,
+    gasha_physical_witness.retirement_observations FROM PUBLIC;
+CREATE TRIGGER immutable_retirement_observer
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observers
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+CREATE TRIGGER immutable_retirement_observations
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.retirement_observations
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
+-- Accept an observation only from the independently bound login and only
+-- against the exact current witnessed journal. Reconstruct the historical
+-- reservation prefix and check its committed digest, rather than trusting
+-- caller-supplied port, sequence or digest. A duplicate is not a new event.
+-- Observed server identity is evidence metadata, not independently attested
+-- fencing; this function intentionally has no effect on admission capacity.
+CREATE FUNCTION gasha_physical_witness.record_retirement_observation(
+    p_installation uuid, p_generation uuid, p_ordinal integer,
+    p_journal text, p_system_id text, p_started timestamptz
+) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+    v_caller oid;
+    v_count integer;
+    v_digest text;
+    v_header text;
+    v_records text[];
+    v_record text;
+    v_port integer;
+    v_ports integer[] := ARRAY[]::integer[];
+    v_prefix text;
+    v_prefix_digest text;
+    v_sequence integer;
+BEGIN
+    SELECT b.* INTO v_binding
+    FROM gasha_physical_witness.bindings b
+    JOIN gasha_physical_witness.retirement_observers o
+        USING (installation, generation)
+    JOIN pg_catalog.pg_roles r ON r.oid = o.login_oid
+    WHERE b.installation = p_installation AND b.generation = p_generation
+      AND r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.bindings other WHERE other.login_oid = r.oid
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)',
+          'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.latest(uuid,uuid)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.append(uuid,uuid,integer,text,text)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.retirement_observers',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+      )
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.retirement_observations',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+      )
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.retirement_observers', 'SELECT,INSERT,UPDATE,REFERENCES'
+      )
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.retirement_observations', 'SELECT,INSERT,UPDATE,REFERENCES'
+      )
+    FOR UPDATE OF b;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unbound retirement observer' USING ERRCODE = '42501';
+    END IF;
+    SELECT oid INTO STRICT v_caller FROM pg_catalog.pg_roles WHERE rolname = session_user;
+    SELECT reservation_count, journal_sha256 INTO STRICT v_count, v_digest
+    FROM gasha_physical_witness.reservations
+    WHERE installation = p_installation AND generation = p_generation
+    ORDER BY reservation_count DESC LIMIT 1;
+    IF p_journal IS NULL OR octet_length(p_journal) > 512
+        OR p_ordinal IS NULL OR p_ordinal NOT BETWEEN 1 AND v_count
+        OR p_system_id IS NULL OR p_system_id !~ '^[0-9]{1,20}$'
+        OR p_started IS NULL OR NOT isfinite(p_started)
+        OR encode(sha256(convert_to(p_journal, 'UTF8')), 'hex') <> v_digest THEN
+        RAISE EXCEPTION 'invalid retirement observation' USING ERRCODE = '22023';
+    END IF;
+    v_header := format('v3 %s %s %s %s %s %s%s',
+        v_binding.installation, v_binding.generation,
+        host(v_binding.upstream_ip), v_binding.upstream_port,
+        host(v_binding.source_ip), v_binding.capacity, chr(10));
+    IF left(p_journal, length(v_header)) <> v_header OR right(p_journal, 1) <> chr(10) THEN
+        RAISE EXCEPTION 'invalid retirement journal header' USING ERRCODE = '22023';
+    END IF;
+    v_records := string_to_array(
+        substr(p_journal, length(v_header) + 1, length(p_journal) - length(v_header) - 1),
+        chr(10));
+    IF cardinality(v_records) <> v_count THEN
+        RAISE EXCEPTION 'invalid retirement journal count' USING ERRCODE = '22023';
+    END IF;
+    v_prefix := v_header;
+    FOR i IN 1..v_count LOOP
+        v_record := v_records[i];
+        IF v_record !~ '^[1-9][0-9]{0,4}$' THEN
+            RAISE EXCEPTION 'invalid retirement journal port' USING ERRCODE = '22023';
+        END IF;
+        v_port := v_record::integer;
+        IF v_port > 65535 OR v_port = ANY(v_ports) THEN
+            RAISE EXCEPTION 'invalid retirement journal port' USING ERRCODE = '22023';
+        END IF;
+        v_ports := array_append(v_ports, v_port);
+        v_prefix := v_prefix || v_record || chr(10);
+        SELECT journal_sha256 INTO STRICT v_prefix_digest
+        FROM gasha_physical_witness.reservations
+        WHERE installation = p_installation AND generation = p_generation
+          AND reservation_count = i;
+        IF encode(sha256(convert_to(v_prefix, 'UTF8')), 'hex') <> v_prefix_digest THEN
+            RAISE EXCEPTION 'invalid retirement journal prefix' USING ERRCODE = '22023';
+        END IF;
+    END LOOP;
+    SELECT journal_sha256 INTO STRICT v_prefix_digest
+    FROM gasha_physical_witness.reservations
+    WHERE installation = p_installation AND generation = p_generation
+      AND reservation_count = p_ordinal;
+    SELECT coalesce(max(observation_sequence), 0) + 1 INTO v_sequence
+    FROM gasha_physical_witness.retirement_observations
+    WHERE installation = p_installation AND generation = p_generation;
+    INSERT INTO gasha_physical_witness.retirement_observations
+        (installation, generation, observation_sequence, reservation_count, source_port,
+         reservation_sha256, observer_oid, server_system_id, postmaster_started)
+    VALUES (p_installation, p_generation, v_sequence, p_ordinal, v_ports[p_ordinal],
+            v_prefix_digest, v_caller, p_system_id, p_started);
+    RETURN v_sequence;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.record_retirement_observation(
+    uuid, uuid, integer, text, text, timestamptz
+) FROM PUBLIC;
