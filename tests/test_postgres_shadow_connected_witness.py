@@ -160,6 +160,15 @@ def _installed_service(repo, scratch, values, uid, gid):
               staged / "namespace.sh")
         _root(sys.executable, "-m", "venv", "--copies", "--without-pip", staged / "venv")
         interpreter = staged / "venv/bin/python"
+        # setup-python can supply a shared libpython relative to its binary.
+        # The copied interpreter must work with the namespace-cleared env.
+        if sysconfig.get_config_var("Py_ENABLE_SHARED"):
+            library = Path(sysconfig.get_config_var("LIBDIR"))
+            soname = sysconfig.get_config_var("INSTSONAME")
+            source = library / soname
+            if not source.is_file():
+                source = library / sysconfig.get_config_var("LDLIBRARY")
+            _root("cp", "-L", source, staged / "venv/lib" / soname)
         packages = staged / "venv/lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
         packages = packages / "site-packages"
         _root("cp", "-a", str(Path(sysconfig.get_paths()["purelib"])) + "/.", packages)
@@ -169,6 +178,7 @@ def _installed_service(repo, scratch, values, uid, gid):
         _root("chown", "-R", "0:0", staged)
         _root("chmod", "-R", "go-w", staged)
         _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", worker_pid)
+        _root("install", "-m", "0644", "/dev/null", owner_pid)
 
         entry = staged / "entry.py"
         marker = staged / "enabled"
@@ -242,6 +252,7 @@ def configuration():
                 _root("install", "-m", mode, source.name, destination)
 
         command = [str(interpreter), "-I", "-S", str(entry)]
+        before = (scratch / "journal").read_bytes()
         _root(*command)  # Default off even with a provisioned private adapter.
         assert worker_pid.read_text() == ""
         with NamedTemporaryFile(mode="w", dir=scratch) as activation:
@@ -256,6 +267,7 @@ def configuration():
         )
         assert unauthorized.returncode == 78
         assert worker_pid.read_text() == ""
+        assert (scratch / "journal").read_bytes() == before
         child = subprocess.Popen(
             ["sudo", "-n", *command], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -263,7 +275,7 @@ def configuration():
         yield child, owner_pid, worker_pid
     finally:
         if child is not None and child.poll() is None:
-            if owner_pid.exists():
+            if owner_pid.read_text().isdecimal():
                 _root("kill", "-KILL", int(owner_pid.read_text()))
             else:
                 child.terminate()
@@ -462,7 +474,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     observer.execute("GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                                      + signature + " TO witness_gateway")
                 identity = str(uuid4()), str(uuid4())
-                header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} {capacity}\n".encode()
+                header = (
+                    f"v3 {identity[0]} {identity[1]} {target} 5432 {source} {capacity}\n"
+                ).encode()
                 with psycopg.connect(
                     **witness_options, user="witness_provisioner", password=provision_password,
                 ) as provisioner:
@@ -558,7 +572,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         # actual restricted materialization, not raw test SQL.
                         if installed:
                             _exercise_installed_service(
-                                root, p, delivery_config, uid, gid, outbox, upstream, delivery_login,
+                                root, p, delivery_config, uid, gid, outbox, upstream,
+                                delivery_login,
                             )
                         else:
                             delivery_args = [
