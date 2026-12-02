@@ -30,6 +30,15 @@ print(module["install_route_quarantine"](
 """
 
 
+_INSTALL_ATTESTED = """
+import json, runpy, sys
+module = runpy.run_path(sys.argv[1])
+install = module["install_attested_route_quarantine"]
+install.__globals__["_ROUTE_POLICY_PATH"] = sys.argv[2]
+print(install(json.loads(sys.argv[3]), int(sys.argv[4])))
+"""
+
+
 def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
     import psycopg
     from psycopg.conninfo import conninfo_to_dict
@@ -103,14 +112,16 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
             )
             policy_path = str(Path(policy_dir) / "storage.json")
             quarantine.__globals__["_STORAGE_POLICY_PATH"] = policy_path
+            route_path = str(Path(policy_dir) / "route.json")
+            quarantine.__globals__["_ROUTE_POLICY_PATH"] = route_path
 
-            def write_policy(policy):
+            def write_policy(policy, path=policy_path):
                 subprocess.run(
-                    ["sudo", "-n", "tee", policy_path], input=json.dumps(policy),
+                    ["sudo", "-n", "tee", path], input=json.dumps(policy),
                     text=True, capture_output=True, check=True, timeout=5,
                 )
                 subprocess.run(
-                    ["sudo", "-n", "chmod", "0644", policy_path], check=True, timeout=5,
+                    ["sudo", "-n", "chmod", "0644", path], check=True, timeout=5,
                 )
             gateway = "gasha_q_" + uuid4().hex[:12]
             identity = (str(uuid4()), str(uuid4()))
@@ -154,10 +165,15 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         "VALUES (%s,%s,%s,%s,%s,%s,%s)", (*identity, *incarnation),
                     )
 
-                    def fence(pid, ns, dst, dst_port, src, port):
-                        assert (pid, ns, dst, dst_port, src) == (
-                            postmaster, (device, inode), target, 5432, source,
+                    def install_attested(route_policy, port, *, check=True):
+                        return subprocess.run(
+                            ["sudo", "-n", sys.executable, "-I", "-c", _INSTALL_ATTESTED,
+                             str(script), route_path, json.dumps(route_policy), str(port)],
+                            check=check, capture_output=True, text=True, timeout=10,
                         )
+
+                    def fence(route_policy, port):
+                        assert route_policy == attestation
                         # Observe committed intent from a third live connection
                         # before actually invoking the kernel operation.
                         with psycopg.connect(**params) as independent:
@@ -167,11 +183,11 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                                 "AND generation=%s AND source_port=%s",
                                 (*identity, port),
                             ).fetchone() == (1,)
-                        table = install(port).stdout.strip()
+                        table = install_attested(route_policy, port).stdout.strip()
                         tables.append(table)
                         return table
 
-                    quarantine.__globals__["install_route_quarantine"] = fence
+                    quarantine.__globals__["install_attested_route_quarantine"] = fence
 
                     def attempt(ordinal, prefix, **overrides):
                         options = {
@@ -248,6 +264,53 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         writer.execute("ALTER SYSTEM RESET fsync")
                         assert writer.execute("SELECT pg_reload_conf()").fetchone() == (True,)
                         await_fsync("on")
+                    # Route declarations are independently installed, not supplied
+                    # by the reservation caller. The actual root operation checks
+                    # the live kernel process and PG lockfile in its namespace.
+                    with pytest.raises(PermissionError, match="policy unavailable"):
+                        attempt(1, prefixes[0])
+                    proc_stat = subprocess.check_output(
+                        ["sudo", "-n", "cat", f"/proc/{postmaster}/stat"],
+                        text=True, timeout=5,
+                    )
+                    start_ticks = int(proc_stat.rsplit(")", 1)[1].split()[19])
+                    attestation = {
+                        "scope": "synthetic-witness",
+                        "route_contract": "exclusive-route-reviewed",
+                        "route_review_reference": "synthetic-ci-route-not-installed-proof",
+                        "installation": identity[0],
+                        "generation": identity[1],
+                        "system_identifier": system_id,
+                        "postmaster_started": started.isoformat(),
+                        "boot_id": boot,
+                        "namespace_device": device,
+                        "namespace_inode": inode,
+                        "postmaster_pid": postmaster,
+                        "process_start_ticks": start_ticks,
+                        "target": target,
+                        "target_port": 5432,
+                        "source": source,
+                        "data_directory": data_dir,
+                    }
+                    write_policy(attestation, route_path)
+                    with pytest.raises(PermissionError, match="route policy does not match"):
+                        attempt(1, prefixes[0], postmaster_pid=postmaster + 1)
+                    for mismatch in (
+                        {"generation": str(uuid4())},
+                        {"source": target},
+                        {"boot_id": str(uuid4())},
+                    ):
+                        write_policy({**attestation, **mismatch}, route_path)
+                        with pytest.raises(PermissionError, match="route policy does not match"):
+                            attempt(1, prefixes[0])
+                    stale = {**attestation, "process_start_ticks": start_ticks + 1}
+                    write_policy(stale, route_path)
+                    denied = install_attested(stale, raw_port, check=False)
+                    assert denied.returncode != 0 and "live postmaster identity mismatch" in (
+                        denied.stderr
+                    )
+                    write_policy(attestation, route_path)
+                    assert authenticated.execute("SELECT 1").fetchone() == (1,)
                     with pytest.raises(psycopg.errors.InvalidParameterValue):
                         attempt(1, prefixes[1])
                     writer.execute(sql.SQL("GRANT {} TO {}").format(
@@ -302,7 +365,8 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
         finally:
             if policy_dir is not None:
                 subprocess.run(
-                    ["sudo", "-n", "rm", "-f", "--", str(Path(policy_dir) / "storage.json")],
+                    ["sudo", "-n", "rm", "-f", "--", str(Path(policy_dir) / "storage.json"),
+                     str(Path(policy_dir) / "route.json")],
                     check=True, timeout=5,
                 )
                 subprocess.run(
