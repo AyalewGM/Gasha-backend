@@ -1302,7 +1302,8 @@ BEGIN
         v_binding.installation, v_binding.generation,
         host(v_binding.upstream_ip), v_binding.upstream_port,
         host(v_binding.source_ip), v_binding.capacity, chr(10));
-    IF left(p_prefix, length(v_header)) <> v_header OR right(p_prefix, 1) <> chr(10) THEN
+    IF length(p_prefix) <= length(v_header)
+        OR left(p_prefix, length(v_header)) <> v_header OR right(p_prefix, 1) <> chr(10) THEN
         RAISE EXCEPTION 'invalid quarantine journal header' USING ERRCODE = '22023';
     END IF;
     v_records := string_to_array(
