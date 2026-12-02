@@ -76,6 +76,7 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
         socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw,
         socket.socket(socket.AF_INET, socket.SOCK_STREAM) as prospective,
         psycopg.connect(**params) as authenticated,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as spare,
     ):
         raw.bind((source, 0))
         raw.settimeout(3)
@@ -92,7 +93,9 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
             "SELECT host(inet_client_addr()), inet_client_port()",
         ).fetchone()
         assert address == source
-        assert len({raw_port, next_port, authenticated_port}) == 3
+        spare.bind((source, 0))
+        spare_port = spare.getsockname()[1]
+        assert len({raw_port, next_port, authenticated_port, spare_port}) == 4
         try:
             denied = install(raw_port, namespace_inode=inode + 1, check=False)
             assert denied.returncode != 0 and "namespace mismatch" in denied.stderr
@@ -125,12 +128,13 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                 )
             gateway = "gasha_q_" + uuid4().hex[:12]
             identity = (str(uuid4()), str(uuid4()))
-            header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 3\n"
+            header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 4\n"
             prefixes = [
                 header + "".join(f"{p}\n" for p in ports)
                 for ports in (
                     (raw_port,), (raw_port, next_port),
                     (raw_port, next_port, authenticated_port),
+                    (raw_port, next_port, authenticated_port, spare_port),
                 )
             ]
             from psycopg import sql
@@ -146,13 +150,17 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                 writer.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER").format(
                     sql.Identifier(gateway),
                 ))
+                wrong_gateway = gateway + "_wrong"
+                writer.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER").format(
+                    sql.Identifier(wrong_gateway),
+                ))
                 try:
                     writer.execute(
                         (script.parents[1] / "db/shadow_physical_admission_witness.sql").read_text()
                     )
                     writer.execute(
                         "INSERT INTO gasha_physical_witness.bindings "
-                        "SELECT oid, %s, %s, 3, %s, 5432, %s FROM pg_roles WHERE rolname = %s",
+                        "SELECT oid, %s, %s, 4, %s, 5432, %s FROM pg_roles WHERE rolname = %s",
                         (*identity, target, source, gateway),
                     )
                     for ordinal, prefix in enumerate([header, *prefixes]):
@@ -163,6 +171,22 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     writer.execute(
                         "INSERT INTO gasha_physical_witness.route_fence_bindings "
                         "VALUES (%s,%s,%s,%s,%s,%s,%s)", (*identity, *incarnation),
+                    )
+
+                    # A separately persisted but incorrect endpoint must not
+                    # be accepted merely because both TLS sessions agree.
+                    wrong_identity = (str(uuid4()), str(uuid4()))
+                    wrong_target = "192.0.2.1"
+                    if target == wrong_target:
+                        wrong_target = "192.0.2.2"
+                    writer.execute(
+                        "INSERT INTO gasha_physical_witness.bindings "
+                        "SELECT oid, %s, %s, 1, %s, 5432, %s FROM pg_roles WHERE rolname = %s",
+                        (*wrong_identity, wrong_target, source, wrong_gateway),
+                    )
+                    writer.execute(
+                        "INSERT INTO gasha_physical_witness.route_fence_bindings "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s)", (*wrong_identity, *incarnation),
                     )
 
                     def install_attested(route_policy, port, *, check=True):
@@ -201,6 +225,12 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         }
                         options.update(overrides)
                         return quarantine(writer, reader, **options)
+
+                    with pytest.raises(PermissionError, match="live TLS endpoint"):
+                        attempt(
+                            1, prefixes[0], installation=wrong_identity[0],
+                            generation=wrong_identity[1],
+                        )
 
                     with (
                         writer.transaction(force_rollback=True),
@@ -309,6 +339,10 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     assert denied.returncode != 0 and "live postmaster identity mismatch" in (
                         denied.stderr
                     )
+                    wrong_local = {**attestation, "target": wrong_target}
+                    write_policy(wrong_local, route_path)
+                    denied = install_attested(wrong_local, raw_port, check=False)
+                    assert denied.returncode != 0 and "not uniquely assigned" in denied.stderr
                     write_policy(attestation, route_path)
                     assert authenticated.execute("SELECT 1").fetchone() == (1,)
                     with pytest.raises(psycopg.errors.InvalidParameterValue):
@@ -327,15 +361,71 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     assert reader.execute(
                         "SELECT count(*) FROM gasha_physical_witness.route_quarantine_intents"
                     ).fetchone() == (0,)
-                    for ordinal, prefix in enumerate(prefixes, 1):
+                    for ordinal, prefix in enumerate(prefixes[:3], 1):
                         table = attempt(ordinal, prefix)
                         assert table.startswith("gasha_q_") and len(table) == 40
                     with pytest.raises(psycopg.errors.UniqueViolation):
                         attempt(1, prefixes[0])
                     assert len(tables) == 3
+
+                    # Inject a real configuration reload after the fourth
+                    # intent commits but before the physical fence. Preserve
+                    # the consumed reservation and never undo prior fences.
+                    original_owner_route = quarantine.__globals__["_owner_route"]
+                    calls = 0
+
+                    def await_full_page_writes(expected):
+                        deadline = monotonic() + 5
+                        while any(
+                            db.execute("SHOW full_page_writes").fetchone() != (expected,)
+                            for db in (writer, reader)
+                        ):
+                            assert monotonic() < deadline, "full_page_writes reload timed out"
+                            sleep(0.05)
+
+                    def mutate_after_commit(*args):
+                        nonlocal calls
+                        calls += 1
+                        result = original_owner_route(*args)
+                        if calls == 3:
+                            assert reader.execute(
+                                "SELECT count(*) FROM gasha_physical_witness."
+                                "route_quarantine_intents WHERE installation=%s "
+                                "AND generation=%s AND source_port=%s",
+                                (*identity, spare_port),
+                            ).fetchone() == (1,)
+                            writer.execute("ALTER SYSTEM SET full_page_writes = off")
+                            assert writer.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+                            await_full_page_writes("off")
+                        return result
+
+                    assert writer.execute("SHOW full_page_writes").fetchone() == ("on",)
+                    quarantine.__globals__["_owner_route"] = mutate_after_commit
+                    try:
+                        with pytest.raises(PermissionError, match="unsafe witness PostgreSQL"):
+                            attempt(4, prefixes[3])
+                    finally:
+                        quarantine.__globals__["_owner_route"] = original_owner_route
+                        writer.execute("ALTER SYSTEM RESET full_page_writes")
+                        assert writer.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+                        await_full_page_writes("on")
+                    assert calls == 3 and len(tables) == 3
+                    assert reader.execute(
+                        "SELECT source_port, reservation_sha256 FROM gasha_physical_witness."
+                        "route_quarantine_intents WHERE installation=%s "
+                        "AND generation=%s AND reservation_count=4", identity,
+                    ).fetchone() == (spare_port, sha256(prefixes[3].encode()).hexdigest())
+                    spare_table = module["quarantine_table"](target, 5432, source, spare_port)
+                    absent = subprocess.run(
+                        ["sudo", "-n", "/usr/bin/nsenter", "-t", str(postmaster), "-n",
+                         "/usr/sbin/nft", "list", "table", "inet", spare_table],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    assert absent.returncode != 0 and "No such file" in absent.stderr
                 finally:
                     writer.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
                     writer.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(gateway)))
+                    writer.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(wrong_gateway)))
             # Duplicate installation must not replace or remove the prior rule.
             assert install(next_port, check=False).returncode != 0
 
