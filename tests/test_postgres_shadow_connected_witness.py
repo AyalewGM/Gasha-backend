@@ -82,8 +82,11 @@ try:
             assert row == (sys.argv[6], True)
             print(db.info.backend_pid, flush=True)
             sys.stdin.readline()
-except psycopg.OperationalError:
-    if sys.argv[7] != "denied":
+except psycopg.OperationalError as exc:
+    if sys.argv[7] == "revoked":
+        # A broken relay or exhausted journal cannot satisfy this assertion.
+        assert "is not permitted to log in" in str(exc)
+    elif sys.argv[7] != "denied":
         raise
     print("denied", flush=True)
 """
@@ -669,7 +672,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             # Re-attempt the exact old login over the witnessed route.
                             # Admission must reserve a slot, but PostgreSQL must deny it.
                             before = journal.read_bytes()
-                            old_args = [*worker_args[:-1], delivery_login, "denied"]
+                            old_args = [*worker_args[:-1], delivery_login, "revoked"]
                             with _process(old_args) as worker:
                                 worker.stdin.write(delivery_config["password"] + "\n")
                                 worker.stdin.flush()
