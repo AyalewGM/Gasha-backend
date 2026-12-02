@@ -2,7 +2,8 @@
 
 CI only: two separate PostgreSQL instances, independently owned witness objects,
 real TLS/SCRAM and a real private worker network namespace. This exercises the
-transport composition, not systemd installation or delivery/retirement authority.
+transport and restricted delivery composition, not systemd installation or
+retirement authority.
 """
 import json
 import os
@@ -17,12 +18,15 @@ from uuid import uuid4
 
 import pytest
 import test_postgres_shadow_alert_intents as intents
+import test_postgres_shadow_outbox_roles as roles_fixture
 from test_postgres_shadow_physical_admission import _line, _process
 
 pytestmark = pytest.mark.skipif(not intents.alerts.DSN, reason="GASHA_TEST_POSTGRES_DSN not set")
 schema = intents.schema
 installation = intents.installation
 outbox = intents.outbox
+restricted_outbox = roles_fixture.restricted_outbox
+claim_outbox = roles_fixture.claim_outbox
 
 
 def _docker(*args):
@@ -82,10 +86,94 @@ except psycopg.OperationalError:
 """
 
 
-def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(outbox):
+_DELIVERY = """
+import json, sys
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+
+p = Path(sys.argv[1])
+sys.path.insert(0, str(p / "src"))
+from gasha.cases import shadow_worker_transport as transport
+from gasha.cases.evaluation_alerts import AlertPolicy
+from gasha.cases.shadow_delivery_runtime import (
+    MaterializerEndpoint, build_protected_shadow_delivery_runtime,
+)
+from gasha.postgres_evaluations import AlertIntentPolicy
+from gasha.security.access import Capability, TrustedPrincipal
+
+values = json.loads(sys.stdin.readline())
+principal = TrustedPrincipal(
+    subject=values["subject"], issuer=values["issuer"],
+    credential_ref=values["credential_ref"], tenant_ids=frozenset({"tenant-a"}),
+    capabilities=frozenset(Capability(v) for v in values["capabilities"]),
+    expires_at=datetime.fromisoformat(values["expires_at"]),
+)
+transport._GATEWAY_DIR = p / "socket"
+ca = p / "upstream.crt"
+endpoint = MaterializerEndpoint(
+    host="localhost", port=5432, database=values["database"],
+    login=values["login"], ca_file=str(ca),
+    ca_sha256=sha256(ca.read_bytes()).hexdigest(), password=values["password"],
+)
+policy = AlertIntentPolicy("tenant-a", AlertPolicy(
+    "synthetic-alerts-v1", 0.7, (("HIGH_DEVICE_SESSION_RISK", "ATO-02"),),
+))
+checkout = build_protected_shadow_delivery_runtime(
+    policy, lambda: principal, endpoint=endpoint,
+    gateway_route=transport.WorkerGatewayRoute(15432, int(sys.argv[2])),
+    login=values["login"], schema=values["schema"],
+    binding_id=UUID(values["binding"]), enabled=True,
+)
+assert checkout is not None
+first = checkout.poll_once()
+assert first is not None and checkout.poll_once() == first
+print("deduplicated", flush=True)
+"""
+
+
+def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
+    claim_outbox,
+):
     import psycopg
     from psycopg import sql
 
+    outbox, connect, roles = claim_outbox
+    delivery_login = roles["work_a"][0]
+    principal = intents.alerts.principal()
+    with intents.alerts.connect(outbox) as admin:
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        admin.execute(
+            """INSERT INTO shadow_materializer_authority
+               (binding_id, actor_ref, credential_digest, expires_at)
+               SELECT binding_id, %s, %s, %s FROM shadow_outbox_role_bindings
+               WHERE role_oid = %s::regrole::oid""",
+            (principal.audit_actor, sha256(principal.credential_ref.encode()).hexdigest(),
+             principal.expires_at, delivery_login),
+        )
+        for function in ("shadow_read_claimed_alert", "shadow_read_claimed_case_history"):
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION {}(uuid,uuid,text,text,text) TO {}"
+            ).format(sql.Identifier(function), sql.Identifier(delivery_login)))
+        for function in ("shadow_complete_claimed_alert", "shadow_recover_delivery"):
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION {}(uuid,uuid,text,text,text,text,text) TO {}"
+            ).format(sql.Identifier(function), sql.Identifier(delivery_login)))
+    roles_fixture.grant_claim(outbox, delivery_login)
+    binding = roles_fixture._grant_session_registration(outbox, delivery_login)
+    with connect("work_a") as probe:
+        delivery_config = {
+            "subject": principal.subject, "issuer": principal.issuer,
+            "credential_ref": principal.credential_ref,
+            "capabilities": sorted(cap.value for cap in principal.capabilities),
+            "expires_at": principal.expires_at.isoformat(),
+            "database": probe.info.dbname, "login": delivery_login,
+            "password": probe.info.password, "schema": outbox, "binding": str(binding),
+        }
+    second = intents.alerts.event()
+    intents.score(outbox, second)
     source = os.environ["GASHA_TEST_PG_DIRECT_SOURCE"]
     target = os.environ["GASHA_TEST_PG_DIRECT_TARGET"]
     upstream_container = os.environ["GASHA_TEST_PG_CONTAINER"]
@@ -191,13 +279,13 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     observer.execute("GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                                      + signature + " TO witness_gateway")
                 identity = str(uuid4()), str(uuid4())
-                header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 2\n".encode()
+                header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 4\n".encode()
                 with psycopg.connect(
                     **witness_options, user="witness_provisioner", password=provision_password,
                 ) as provisioner:
                     assert provisioner.execute(
                         "SELECT gasha_physical_witness.provision(%s,%s,%s,%s,%s,%s,%s)",
-                        ("witness_gateway", *identity, 2, target, 5432, source),
+                        ("witness_gateway", *identity, 4, target, 5432, source),
                     ).fetchone() == (sha256(header).hexdigest(),)
                 with pytest.raises(psycopg.OperationalError):
                     psycopg.connect(
@@ -216,7 +304,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 (p / "manifest.json").write_text(json.dumps({
                     "installation": identity[0], "generation": identity[1],
                     "listen_port": 15432, "upstream_ip": target, "upstream_port": 5432,
-                    "source_ip": source, "capacity": 2, "journal_device": inode.st_dev,
+                    "source_ip": source, "capacity": 4, "journal_device": inode.st_dev,
                     "journal_inode": inode.st_ino, "lifetime_seconds": 30,
                     "service_uid": os.getuid(), "worker_uid": uid, "worker_gid": gid,
                     "witness_host": "localhost", "witness_ip": witness_ip, "witness_port": 5432,
@@ -231,6 +319,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 upstream_ca = p / "upstream.crt"
                 shutil.copyfile(os.environ["GASHA_TEST_POSTGRES_TLS_CA"], upstream_ca)
                 upstream_ca.chmod(0o444)
+                subprocess.run(["sudo", "-n", "chown", "0:0", str(upstream_ca)],
+                               check=True, timeout=10)
+                shutil.copytree(root / "src" / "gasha", p / "src" / "gasha",
+                                ignore=shutil.ignore_patterns("__pycache__"))
                 upstream.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                     sql.Identifier(worker_login), sql.Literal(worker_password),
                 ))
@@ -279,6 +371,47 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             worker.stdin.write("\n")
                             worker.stdin.flush()
                             assert worker.wait(timeout=10) == 0
+                        # The same real witness and private namespace now carry
+                        # actual restricted materialization, not raw test SQL.
+                        delivery_args = [
+                            *worker_args[:10], _DELIVERY, str(p), str(uid),
+                        ]
+                        result = subprocess.run(
+                            delivery_args, input=json.dumps(delivery_config) + "\n",
+                            text=True, capture_output=True, timeout=45, check=False,
+                        )
+                        assert result.returncode == 0, "restricted delivery child failed"
+                        assert result.stdout.strip() == "deduplicated"
+                        state = journal.read_bytes()
+                        assert observer.execute(
+                            "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
+                        ).fetchone() == (3,)
+                        assert observer.execute(
+                            "SELECT journal_sha256 FROM gasha_physical_witness.reservations "
+                            "WHERE reservation_count = 3"
+                        ).fetchone() == (sha256(state).hexdigest(),)
+                        with intents.alerts.connect(outbox) as check:
+                            assert intents.count(check, "evaluation_alerts") == 2
+                            assert intents.count(check, "analyst_case_events") == 1
+                            assert intents.count(check, "shadow_delivery_receipts") == 2
+                            assert check.execute(
+                                "SELECT state, attempts FROM shadow_alert_delivery "
+                                "WHERE tenant_id = 'tenant-b'"
+                            ).fetchone() == {"state": "pending", "attempts": 0}
+                            assert check.execute(
+                                "SELECT count(*) AS n FROM security_audit_events "
+                                "WHERE action = 'alert.generate'"
+                            ).fetchone()["n"] == 2
+                        # Closing clients is not release authority, but verify
+                        # the actual server sees both diagnostic and delivery
+                        # sessions gone before testing witness loss.
+                        deadline = monotonic() + 10
+                        while upstream.execute(
+                            "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+                            (worker_login, delivery_login),
+                        ).fetchone() != (0,):
+                            assert monotonic() < deadline, "server sessions failed to drain"
+                            sleep(0.05)
                         observer.execute("REVOKE EXECUTE ON FUNCTION gasha_physical_witness."
                                          "append(uuid,uuid,integer,text,text) FROM witness_gateway")
                         with _process([*worker_args, "denied"]) as worker:
@@ -290,14 +423,17 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         assert journal.read_bytes() == state
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
-                        ).fetchone() == (1,)
+                        ).fetchone() == (3,)
                     # The independent scoring connection must still commit.
                     intents.score(outbox, intents.alerts.event())
                     with intents.alerts.connect(outbox) as check:
-                        assert intents.count(check, "shadow_alert_delivery") == 1
-                        for table in ("evaluation_alerts", "analyst_case_events",
-                                      "security_audit_events"):
-                            assert intents.count(check, table) == 0
+                        assert intents.count(check, "shadow_alert_delivery") == 4
+                        assert intents.count(check, "evaluation_alerts") == 2
+                        assert intents.count(check, "analyst_case_events") == 1
+                        assert intents.count(check, "shadow_delivery_receipts") == 2
+                        assert check.execute(
+                            "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'pending'"
+                        ).fetchone()["n"] == 2
                 finally:
                     upstream.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(worker_login)))
         finally:
