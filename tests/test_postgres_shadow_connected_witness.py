@@ -30,7 +30,7 @@ def _docker(*args):
 
 
 _GATE = """
-import json, sys
+import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from shadow_protected_admission import AdmissionManifest, connect_witness
@@ -95,7 +95,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     root = Path(__file__).resolve().parents[1]
     token = uuid4().hex[:12]
     container = "gasha-witness-ci-" + token
-    admin_password, worker_password, witness_password = (uuid4().hex for _ in range(3))
+    admin_password, worker_password, witness_password, provision_password = (
+        uuid4().hex for _ in range(4)
+    )
     worker_login = "gasha_connected_" + token
     uid, gid = 62002, os.getgid()
     assert os.getuid() != uid
@@ -168,9 +170,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 intents.alerts.DSN, autocommit=True,
             ) as upstream:
                 observer.execute("CREATE ROLE witness_owner NOLOGIN")
-                for login in ("witness_gateway", "witness_provisioner"):
+                for login, password in (
+                    ("witness_gateway", witness_password),
+                    ("witness_provisioner", provision_password),
+                ):
                     observer.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                        sql.Identifier(login), sql.Literal(witness_password),
+                        sql.Identifier(login), sql.Literal(password),
                     ))
                 observer.execute("GRANT CREATE ON DATABASE witness_test TO witness_owner")
                 observer.execute("SET ROLE witness_owner")
@@ -188,7 +193,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 identity = str(uuid4()), str(uuid4())
                 header = f"v3 {identity[0]} {identity[1]} {target} 5432 {source} 2\n".encode()
                 with psycopg.connect(
-                    **witness_options, user="witness_provisioner", password=witness_password,
+                    **witness_options, user="witness_provisioner", password=provision_password,
                 ) as provisioner:
                     assert provisioner.execute(
                         "SELECT gasha_physical_witness.provision(%s,%s,%s,%s,%s,%s,%s)",
@@ -240,6 +245,22 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     ]
                     with _process(command, env) as gate:
                         assert _line(gate) == str(p / "socket" / ".s.PGSQL.15432")
+                        # Group reachability alone must not allocate a slot.
+                        outsider = (
+                            "import socket, sys; "
+                            "s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
+                            "s.connect(sys.argv[1]); assert s.recv(1) == b''"
+                        )
+                        subprocess.run(
+                            ["sudo", "-n", "setpriv", "--reuid=62003", f"--regid={gid}",
+                             "--clear-groups", "--no-new-privs", sys.executable, "-I", "-c",
+                             outsider, str(p / "socket" / ".s.PGSQL.15432")],
+                            check=True, timeout=10,
+                        )
+                        assert journal.read_bytes() == header
+                        assert observer.execute(
+                            "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
+                        ).fetchone() == (0,)
                         with _process([*worker_args, "allowed"]) as worker:
                             worker.stdin.write(worker_password + "\n")
                             worker.stdin.flush()
