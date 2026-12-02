@@ -779,6 +779,21 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                     (str(uuid4()), str(uuid4()), upstream_port, other_login),
                 )
             # Ordinary DML, including owner DML, cannot reset or rebind.
+            # A standalone TRUNCATE is rejected by the retirement-history FK
+            # before PostgreSQL can invoke the immutable-history trigger.
+            tables = ("bindings", "reservations", "retirement_observers", "retirement_observations")
+
+            def history():
+                return [
+                    admin.execute(sql.SQL("SELECT * FROM gasha_physical_witness.{} ORDER BY 1, 2, 3")
+                                  .format(sql.Identifier(table))).fetchall()
+                    for table in tables
+                ]
+
+            before = history()
+            with pytest.raises(psycopg.errors.FeatureNotSupported, match="foreign key"):
+                admin.execute("TRUNCATE gasha_physical_witness.reservations")
+            assert history() == before
             for statement in (
                 "DELETE FROM gasha_physical_witness.bindings",
                 "UPDATE gasha_physical_witness.bindings SET generation = gen_random_uuid()",
@@ -788,11 +803,14 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 "UPDATE gasha_physical_witness.bindings SET source_ip = '192.0.2.2'",
                 "UPDATE gasha_physical_witness.reservations SET journal_sha256 = repeat('a', 64)",
                 "DELETE FROM gasha_physical_witness.reservations",
-                "TRUNCATE gasha_physical_witness.reservations",
+                "TRUNCATE gasha_physical_witness.reservations CASCADE",
+                "TRUNCATE gasha_physical_witness.reservations, "
+                "gasha_physical_witness.retirement_observations",
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
                     admin.execute(statement)
+                assert history() == before
             for signature in ("latest(uuid, uuid)", "append(uuid, uuid, integer, text, text)"):
                 admin.execute(sql.SQL(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness." + signature + " TO {}"
@@ -1366,14 +1384,36 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 ).fetchall() == [(2, digest(second))]
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     gate.execute(append, (*identity, 2, digest(second), digest(second + "34567\n")))
+            # Repeat with populated retirement history, including its durable
+            # observation sequence. Neither FK rejection nor trigger rejection
+            # may erase any relation's contents.
+            def history():
+                return [
+                    admin.execute(sql.SQL("SELECT * FROM gasha_physical_witness.{} ORDER BY 1, 2, 3")
+                                  .format(sql.Identifier(table))).fetchall()
+                    for table in (
+                        "bindings", "reservations", "retirement_observers", "retirement_observations",
+                    )
+                ]
+
+            before = history()
+            assert [len(rows) for rows in before] == [1, 3, 1, 2]
+            with pytest.raises(psycopg.errors.FeatureNotSupported, match="foreign key"):
+                admin.execute("TRUNCATE gasha_physical_witness.reservations")
+            assert history() == before
             for statement in (
                 "DELETE FROM gasha_physical_witness.retirement_observations",
                 "UPDATE gasha_physical_witness.retirement_observations SET source_port = 1",
                 "TRUNCATE gasha_physical_witness.retirement_observations",
                 "DELETE FROM gasha_physical_witness.retirement_observers",
+                "TRUNCATE gasha_physical_witness.reservations CASCADE",
+                "TRUNCATE gasha_physical_witness.reservations, "
+                "gasha_physical_witness.retirement_observations",
+                "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
                     admin.execute(statement)
+                assert history() == before
         finally:
             admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
             for login in (gateway, observer, foreign):
