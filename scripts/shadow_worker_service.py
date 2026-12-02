@@ -174,7 +174,7 @@ def _launch() -> int:
                 child = subprocess.Popen(
                     [
                         "/bin/sh", str(_NAMESPACE), str(uid), str(gid),
-                        str(_PYTHON), "-I", str(_ENTRY), "--worker",
+                        str(_PYTHON), "-I", "-S", str(_ENTRY), "--worker",
                     ],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, close_fds=True,
@@ -209,6 +209,12 @@ def _run_worker() -> int:
     if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:
         raise PermissionError("worker dumpability restriction failed")
     _require_owner_launch(uid, gid)
+    # -S suppresses site startup hooks before admission. Only the admitted
+    # worker initializes the separately owner-protected virtualenv/import tree.
+    # Isolated mode disables user site and ambient Python configuration.
+    import site
+
+    site.main()
     _protected_path(_PROVIDER)
     from gasha.cases.shadow_delivery_supervisor import (
         build_protected_shadow_delivery_supervisor,
