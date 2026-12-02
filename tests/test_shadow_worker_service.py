@@ -102,8 +102,9 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         shutil.copyfile(Path("/usr/bin/python3").resolve(), python)
         python.chmod(0o555)
         provider = root / "provider.py"
-        provider.write_text("# disposable, never imported by sentinel\n")
-        provider.chmod(0o444)
+        provider_source = b"sentinel_value = 'fictional-provider-snapshot'\n"
+        provider.write_bytes(provider_source)
+        provider.chmod(0o400)
         state = root / "state"
         state.mkdir(mode=0o711)
         result = root / "result"
@@ -123,9 +124,10 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
             f"gate = runpy.run_path({str(service_source)!r})['_require_owner_launch']\n"
             f"gate.__globals__['_RUN'] = Path({str(state)!r})\n"
             "try:\n"
-            f"    gate({uid}, {gid})\n"
+            f"    payload = gate({uid}, {gid})\n"
             "except OSError:\n"
             "    sys.exit(78)\n"
+            f"assert payload == {provider_source!r}\n"
             f"assert os.getuid() == os.geteuid() == {uid}\n"
             f"assert os.getgid() == os.getegid() == {gid}\n"
             "assert not os.getgroups()\n"
@@ -149,6 +151,24 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
         ):
             monkeypatch.setattr(service, name, path)
         monkeypatch.setattr(service, "_identity", lambda: (uid, gid))
+        # The actual dedicated identity cannot read the private provider
+        # from disk, irrespective of whether it attempts the service entry.
+        assert subprocess.run(
+            ["/usr/bin/cat", str(provider)], user=uid, group=gid, extra_groups=[],
+            capture_output=True, timeout=5, check=False,
+        ).returncode != 0
+        assert service._read_provider() == provider_source
+        for mode in (0o444, 0o640, 0o604, 0o700):
+            provider.chmod(mode)
+            with pytest.raises(PermissionError, match="owner-private"):
+                service._read_provider()
+        provider.chmod(0o600)
+        provider.write_bytes(b"")
+        with pytest.raises(PermissionError, match="owner-private"):
+            service._read_provider()
+        provider.write_bytes(provider_source)
+        provider.chmod(0o400)
+
         # Direct entry as the dedicated account, with no owner launch,
         # must fail in the actual worker before touching the provider.
         direct = root / "direct.py"
@@ -195,7 +215,7 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             ) as outsider:
                 with pytest.raises(PermissionError, match="unexpected worker launch peer"):
-                    service._admit_worker(listener, outsider.pid + 1, uid, gid)
+                    service._admit_worker(listener, outsider.pid + 1, uid, gid, provider_source)
                 assert outsider.wait(timeout=10) == 78
         address.unlink()
         assert result.read_text() == ""
