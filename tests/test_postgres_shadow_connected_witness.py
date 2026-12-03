@@ -51,8 +51,10 @@ m = AdmissionManifest.parse((p / "manifest.json").read_bytes())
 original_serve = admission._serve
 original_peer_allowed = admission._peer_allowed
 original_relay = admission._relay
+original_disconnected = admission._peer_disconnected
 pending_pid = None
 forced_attempt = None
+cancel_attempt = None
 accept_sequence = 0
 
 def record(event, pid, port, **details):
@@ -71,15 +73,6 @@ def traced_peer_allowed(client, uid):
             "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
         )
         record("accepted", pending_pid, 0)
-        # CI-only fault barrier: delay after kernel identity is established
-        # but before any witness reservation. Never changes the verdict.
-        if (p / "delay-admission").exists():
-            record("paused", pending_pid, 0)
-            deadline = monotonic() + 10
-            while (p / "delay-admission").exists():
-                if monotonic() >= deadline:
-                    raise TimeoutError("test admission barrier expired")
-                sleep(0.01)
     elif (p / "abort-before-connect").exists():
         pid, _, _ = struct.unpack(
             "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
@@ -95,31 +88,58 @@ class TracedClient(socket.socket):
         if self.fileno() == -1:
             return
         super().close()
-        record("forced-peer-closed", self.peer_pid, 0, attempt=self.attempt)
+        record(self.trace_kind + "-peer-closed", self.peer_pid, 0, attempt=self.attempt)
 
 class TracedListener(socket.socket):
     def accept(self):
-        global forced_attempt, accept_sequence
+        global forced_attempt, cancel_attempt, accept_sequence
         client, address = super().accept()
         accept_sequence += 1
         forced_attempt = None
-        if (p / "force-retained-port").exists():
+        cancel_attempt = None
+        forced = (p / "force-retained-port").exists()
+        cancelling = (p / "cancel-before-reservation").exists()
+        if forced or cancelling:
             pid, uid, gid = struct.unpack(
                 "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
             )
             tracked = TracedClient(fileno=client.detach())
             tracked.peer_pid = pid
             tracked.attempt = accept_sequence
-            forced_attempt = (pid, accept_sequence)
-            record("forced-peer-accepted", pid, 0, attempt=accept_sequence, uid=uid, gid=gid)
+            tracked.trace_kind = "forced" if forced else "cancel"
+            if forced:
+                forced_attempt = (pid, accept_sequence)
+            else:
+                cancel_attempt = (pid, accept_sequence)
+            record(tracked.trace_kind + "-peer-accepted", pid, 0,
+                   attempt=accept_sequence, uid=uid, gid=gid)
             client = tracked
         return client, address
+
+def traced_disconnected(client):
+    if getattr(client, "trace_kind", None) != "cancel":
+        return original_disconnected(client)
+    record("cancel-check-paused", client.peer_pid, 0, attempt=client.attempt)
+    deadline = monotonic() + 10
+    while ((p / "cancel-before-reservation").exists()
+           and not (p / "release-cancellation").exists()):
+        if monotonic() >= deadline:
+            raise TimeoutError("test cancellation barrier expired")
+        sleep(0.01)
+    result = original_disconnected(client)
+    record("cancelled-before-reservation" if result else "cancel-check-live",
+           client.peer_pid, 0, attempt=client.attempt)
+    return result
 
 # Ordinary cases only observe bind; port selection is injected exclusively
 # for the separate retained-port denial case.
 class TracedUpstream(socket.socket):
     def bind(self, address):
         self.forced_attempt = forced_attempt
+        self.cancel_attempt = cancel_attempt
+        if self.cancel_attempt is not None:
+            pid, attempt = self.cancel_attempt
+            record("cancel-upstream-bind", pid, 0, attempt=attempt)
         if self.forced_attempt is not None:
             port = int((p / "force-retained-port").read_text())
             super().bind((address[0], port))
@@ -135,6 +155,9 @@ class TracedUpstream(socket.socket):
                    pending_pid, 0, candidate_port=port)
 
     def connect(self, address):
+        if self.cancel_attempt is not None:
+            pid, attempt = self.cancel_attempt
+            record("cancel-upstream-connect", pid, 0, attempt=attempt)
         if self.forced_attempt is not None:
             pid, attempt = self.forced_attempt
             record("forced-upstream-connect", pid, 0, attempt=attempt)
@@ -179,6 +202,7 @@ def traced_serve(client, upstream, target, lifetime):
 admission._serve = traced_serve
 admission._peer_allowed = traced_peer_allowed
 admission._relay = traced_relay
+admission._peer_disconnected = traced_disconnected
 run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
                      (p / "witness.password").read_bytes()) as w:
@@ -186,6 +210,15 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
 
     def traced_append(state, reservation, count):
         port = int(reservation)
+        # Retain the deliberate late-disconnect case on the reserved path:
+        # the cancellation observation has already returned live.
+        if (p / "delay-admission").exists():
+            record("paused", pending_pid, 0)
+            deadline = monotonic() + 10
+            while (p / "delay-admission").exists():
+                if monotonic() >= deadline:
+                    raise TimeoutError("test admission barrier expired")
+                sleep(0.01)
         # Pause after the kernel bind and duplicate-port check, before the
         # actual witness append. A peer-identity pause alone cannot guarantee
         # a unique source port will be selected.
@@ -568,8 +601,9 @@ def _exercise_installed_service(
 def _exercise_retiring_service(
     repo, scratch, values, uid, gid, outbox, upstream, login, operator, binding,
     *, journal, header, observer, read_trace, drain_accept_queue,
+    cancel_before_reservation=False,
 ):
-    """Pause the actual installed worker after unique bind, before witness append.
+    """Pause the actual installed worker at a selected admission boundary.
 
     This is the real owner/worker composition with CI-only gateway fault
     injection, not a systemd retirement attestation or permission to reuse slots.
@@ -589,11 +623,22 @@ def _exercise_retiring_service(
                 ),
                 (
                     "SELECT to_jsonb(s) AS row FROM security_audit_events s "
-                    "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text"
+                    "ORDER BY to_jsonb(s)::text"
+                ),
+                (
+                    "SELECT to_jsonb(a) AS row FROM evaluation_alerts a "
+                    "ORDER BY to_jsonb(a)::text"
+                ),
+                (
+                    "SELECT to_jsonb(c) AS row FROM analyst_case_events c "
+                    "ORDER BY to_jsonb(c)::text"
                 ),
             ))
 
-    marker = scratch / "delay-reservation"
+    marker = scratch / (
+        "cancel-before-reservation" if cancel_before_reservation else "delay-reservation"
+    )
+    release = scratch / "release-cancellation"
     abort = scratch / "abort-before-connect"
     with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
         deadline = monotonic() + 20
@@ -610,12 +655,15 @@ def _exercise_retiring_service(
             snapshot = effects()
             marker.touch()
             try:
+                pause_event = (
+                    "cancel-check-paused" if cancel_before_reservation else "reservation-paused"
+                )
                 deadline = monotonic() + 5
                 while True:
                     trace = read_trace()
                     paused = [
                         i for i, row in enumerate(trace)
-                        if row["event"] == "reservation-paused" and row["pid"] == installed_pid
+                        if row["event"] == pause_event and row["pid"] == installed_pid
                     ]
                     if paused:
                         break
@@ -623,13 +671,17 @@ def _exercise_retiring_service(
                     sleep(0.02)
                 assert len(paused) == 1
                 pause_index = paused[0]
-                candidate = trace[pause_index]["candidate_port"]
                 before = journal.read_bytes()
-                assert candidate not in {
-                    int(line) for line in before[len(header):].splitlines()
-                }, trace
-                # The actual service child is alive; the unique kernel-bound
-                # port is held open but has not reached the witness append.
+                witness_before = observer.execute(
+                    "SELECT reservation_count, journal_sha256 "
+                    "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                ).fetchall()
+                if not cancel_before_reservation:
+                    candidate = trace[pause_index]["candidate_port"]
+                    assert candidate not in {
+                        int(line) for line in before[len(header):].splitlines()
+                    }, trace
+                # The actual service child is alive; no new witness append has occurred.
                 assert not select.select([pidfd], [], [], 0)[0]
                 upstream.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(
                     sql.Identifier(login),
@@ -641,6 +693,67 @@ def _exercise_retiring_service(
                 assert parent.wait(timeout=5) != 0
                 assert select.select([pidfd], [], [], 3)[0]
                 assert journal.read_bytes() == before
+                if cancel_before_reservation:
+                    # Release the real poll only after both producers have exited.
+                    # Keep the marker through the FIFO drain so queued peers
+                    # receive their own kernel identity and terminal event.
+                    release.touch()
+                    drain_accept_queue()
+                    tail = read_trace()
+                    accepted = [row for row in tail if row["event"] == "cancel-peer-accepted"]
+                    workers = [row for row in accepted if row["uid"] == uid]
+                    outsiders = [row for row in accepted if row["uid"] != uid]
+                    assert workers and len(workers) <= 2, tail
+                    assert len(outsiders) == 1 and outsiders[0]["uid"] == 62003, tail
+                    assert workers[-1]["attempt"] < outsiders[0]["attempt"], tail
+                    for row in workers:
+                        assert row["pid"] == installed_pid and row["gid"] == gid, tail
+                        events = [e for e in tail if e.get("attempt") == row["attempt"]]
+                        assert [e["event"] for e in events] == [
+                            "cancel-peer-accepted", "cancel-check-paused",
+                            "cancelled-before-reservation", "cancel-peer-closed",
+                        ], events
+                        assert all(e["pid"] == installed_pid for e in events), events
+                    denied = [
+                        e["event"] for e in tail
+                        if e.get("attempt") == outsiders[0]["attempt"]
+                    ]
+                    assert denied == ["cancel-peer-accepted", "cancel-peer-closed"], tail
+                    assert not any(
+                        e["event"] in {"reserve-start", "reserve-committed", "start"}
+                        for e in tail[pause_index + 1:]
+                    ), tail
+                    assert journal.read_bytes() == before
+                    assert observer.execute(
+                        "SELECT reservation_count, journal_sha256 "
+                        "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                    ).fetchall() == witness_before
+                    operator.execute(
+                        "SELECT * FROM shadow_run_scoped_watchdog(%s, %s)", (binding, 30),
+                    ).fetchall()
+                    prior_ports = {
+                        int(line) for line in before[len(header):].splitlines()
+                    }
+                    deadline = monotonic() + 5
+                    while True:
+                        ends = {
+                            row["port"] for row in read_trace() if row["event"] == "end"
+                        }
+                        sessions = upstream.execute(
+                            "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+                        ).fetchone()
+                        if prior_ports <= ends and sessions == (0,):
+                            break
+                        assert monotonic() < deadline, read_trace()
+                        sleep(0.05)
+                    assert effects() == snapshot
+                    assert journal.read_bytes() == before
+                    assert observer.execute(
+                        "SELECT reservation_count, journal_sha256 "
+                        "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                    ).fetchall() == witness_before
+                    print("synthetic pre-reservation cancellation:", accepted)
+                    return installed_pid
                 # Release only after owner and worker exit, with each queued
                 # attempt forced to abort after reservation but before TCP SYN.
                 abort.touch()
@@ -768,6 +881,7 @@ def _exercise_retiring_service(
                 assert attempts[0] < attempts[1]
             finally:
                 marker.unlink(missing_ok=True)
+                release.unlink(missing_ok=True)
                 abort.unlink(missing_ok=True)
         finally:
             os.close(pidfd)
@@ -776,7 +890,8 @@ def _exercise_retiring_service(
 
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "installed-service", "installed-revocation",
-             "installed-revocation-delayed", "installed-revocation-retiring"],
+             "installed-revocation-delayed", "installed-revocation-retiring",
+             "installed-revocation-cancelled", "installed-revocation-cancelled-repeat"],
 )
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
     claim_outbox, mode,
@@ -1047,12 +1162,14 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 _scoped_revocation_operator(outbox, upstream, binding) as operator,
                                 connect("work_b") as foreign,
                             ):
-                                if mode == "installed-revocation-retiring":
+                                cancelled = mode.startswith("installed-revocation-cancelled")
+                                if mode == "installed-revocation-retiring" or cancelled:
                                     installed_pid = _exercise_retiring_service(
                                         root, p, delivery_config, uid, gid, outbox, upstream,
                                         delivery_login, operator, binding, journal=journal,
                                         header=header, observer=observer, read_trace=read_trace,
                                         drain_accept_queue=drain_accept_queue,
+                                        cancel_before_reservation=cancelled,
                                     )
                                 else:
                                     installed_pid = _exercise_installed_service(
