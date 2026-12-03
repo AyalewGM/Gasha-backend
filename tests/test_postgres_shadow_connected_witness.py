@@ -39,6 +39,7 @@ def _docker(*args):
 _GATE = """
 import json, os, socket, struct, sys
 from pathlib import Path
+from time import monotonic, sleep
 sys.path.insert(0, sys.argv[1])
 from shadow_protected_admission import AdmissionManifest, connect_witness
 import shadow_physical_admission as admission
@@ -48,6 +49,9 @@ m = AdmissionManifest.parse((p / "manifest.json").read_bytes())
 # Test-only observation at the admitted socket boundary: no startup bytes,
 # credentials or admission-policy changes.
 original_serve = admission._serve
+original_peer_allowed = admission._peer_allowed
+original_relay = admission._relay
+pending_pid = None
 
 def record(event, pid, port):
     data = (json.dumps({"event": event, "pid": pid, "port": port}) + "\\n").encode()
@@ -56,6 +60,32 @@ def record(event, pid, port):
         assert os.write(fd, data) == len(data)
     finally:
         os.close(fd)
+
+def traced_peer_allowed(client, uid):
+    global pending_pid
+    allowed = original_peer_allowed(client, uid)
+    if allowed:
+        pending_pid, _, _ = struct.unpack(
+            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+        )
+        record("accepted", pending_pid, 0)
+        # CI-only fault barrier: delay after kernel identity is established
+        # but before any witness reservation. Never changes the verdict.
+        if (p / "delay-admission").exists():
+            record("paused", pending_pid, 0)
+            deadline = monotonic() + 10
+            while (p / "delay-admission").exists():
+                if monotonic() >= deadline:
+                    raise TimeoutError("test admission barrier expired")
+                sleep(0.01)
+    return allowed
+
+def traced_relay(client, upstream, deadline):
+    pid, _, _ = struct.unpack(
+        "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+    )
+    record("connected", pid, upstream.getsockname()[1])
+    return original_relay(client, upstream, deadline)
 
 def traced_serve(client, upstream, target, lifetime):
     pid, _, _ = struct.unpack(
@@ -69,9 +99,20 @@ def traced_serve(client, upstream, target, lifetime):
         record("end", pid, port)
 
 admission._serve = traced_serve
+admission._peer_allowed = traced_peer_allowed
+admission._relay = traced_relay
 run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
                      (p / "witness.password").read_bytes()) as w:
+    original_append = w.append
+
+    def traced_append(state, reservation, count):
+        port = int(reservation)
+        record("reserve-start", pending_pid, port)
+        original_append(state, reservation, count)
+        record("reserve-committed", pending_pid, port)
+
+    w.append = traced_append
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
         m.capacity, p / "journal", m.installation, m.generation,
         m.journal_device, m.journal_inode, m.source_ip, 30,
@@ -437,7 +478,8 @@ def _exercise_installed_service(
 
 
 @pytest.mark.parametrize(
-    "mode", ["restricted", "installed-service", "installed-revocation"],
+    "mode", ["restricted", "installed-service", "installed-revocation",
+             "installed-revocation-delayed"],
 )
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
     claim_outbox, mode,
@@ -446,7 +488,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     from psycopg import sql
 
     installed = mode != "restricted"
-    revoked = mode == "installed-revocation"
+    revoked = mode.startswith("installed-revocation")
+    delayed = mode == "installed-revocation-delayed"
     outbox, connect, roles = claim_outbox
     delivery_login = roles["work_a"][0]
     principal = intents.alerts.principal()
@@ -654,12 +697,24 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             "s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
                             "s.connect(sys.argv[1]); assert s.recv(1) == b''"
                         )
-                        subprocess.run(
-                            ["sudo", "-n", "setpriv", "--reuid=62003", f"--regid={gid}",
-                             "--clear-groups", "--no-new-privs", sys.executable, "-I", "-c",
-                             outsider, str(p / "socket" / ".s.PGSQL.15432")],
-                            check=True, timeout=10,
-                        )
+                        def drain_accept_queue():
+                            # A denied peer behind exited producers is a FIFO
+                            # accept-loop barrier; it must never reserve a slot.
+                            subprocess.run(
+                                ["sudo", "-n", "setpriv", "--reuid=62003", f"--regid={gid}",
+                                 "--clear-groups", "--no-new-privs", sys.executable, "-I", "-c",
+                                 outsider, str(p / "socket" / ".s.PGSQL.15432")],
+                                check=True, timeout=10,
+                            )
+
+                        def read_trace():
+                            return [
+                                json.loads(line)
+                                for line in (p / "admission-trace").read_text().splitlines()
+                                if line
+                            ]
+
+                        drain_accept_queue()
                         assert journal.read_bytes() == header
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
@@ -703,12 +758,48 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             # Admission must reserve a slot, but PostgreSQL must deny it.
                             before = journal.read_bytes()
                             old_args = [*worker_args[:-1], delivery_login, "revoked"]
+                            abandoned_pid = None
+                            if delayed:
+                                # Separate deterministic fault case, not an
+                                # excuse for extra reservations in ordinary reconnect.
+                                drain_accept_queue()
+                                assert journal.read_bytes() == before, read_trace()
+                                marker = p / "delay-admission"
+                                marker.touch()
+                                abandoned = (
+                                    "import os, socket, sys; "
+                                    "s = socket.socket(socket.AF_UNIX); "
+                                    "s.connect(sys.argv[1]); "
+                                    "print(os.getpid(), flush=True); sys.stdin.readline(); "
+                                    "s.close()"
+                                )
+                                try:
+                                    with _process([
+                                        *worker_args[:10], abandoned,
+                                        str(p / "socket" / ".s.PGSQL.15432"),
+                                    ]) as client:
+                                        abandoned_pid = int(_line(client))
+                                        deadline = monotonic() + 5
+                                        while not any(
+                                            row["event"] == "paused"
+                                            and row["pid"] == abandoned_pid
+                                            for row in read_trace()
+                                        ):
+                                            assert monotonic() < deadline, read_trace()
+                                            sleep(0.05)
+                                        assert journal.read_bytes() == before
+                                        client.stdin.write("\n")
+                                        client.stdin.flush()
+                                        assert client.wait(timeout=10) == 0
+                                finally:
+                                    marker.unlink()
                             with _process(old_args) as worker:
                                 worker.stdin.write(delivery_config["password"] + "\n")
                                 worker.stdin.flush()
                                 result, reconnect_pid = _line(worker).split()
                                 assert result == "denied" and reconnect_pid.isdecimal()
                                 assert worker.wait(timeout=10) == 0
+                            drain_accept_queue()
                             after = journal.read_bytes()
                             assert after.startswith(before)
                             new_ports = [int(line) for line in after[len(before):].splitlines()]
@@ -716,11 +807,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             # different journal baseline. Preserve exact accounting.
                             deadline = monotonic() + 5
                             while True:
-                                trace = [
-                                    json.loads(line)
-                                    for line in (p / "admission-trace").read_text().splitlines()
-                                    if line
-                                ]
+                                trace = read_trace()
                                 ended = {row["port"] for row in trace if row["event"] == "end"}
                                 if set(new_ports) <= ended or monotonic() >= deadline:
                                     break
@@ -736,6 +823,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             ).fetchall()
                             diagnostic = {
                                 "installed_pid": installed_pid,
+                                "abandoned_pid": abandoned_pid,
                                 "reconnect_pid": int(reconnect_pid),
                                 "before_count": len(before[len(header):].splitlines()),
                                 "new_ports": new_ports,
@@ -745,15 +833,31 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 "revoked_active_sessions": active,
                             }
                             print("synthetic revoked reconnect accounting:", diagnostic)
-                            assert len(new_ports) == 1, diagnostic
-                            assert [
-                                row["pid"] for row in trace
-                                if row["event"] == "start" and row["port"] in new_ports
-                            ] == [int(reconnect_pid)], diagnostic
+                            expected_pids = (
+                                [abandoned_pid, int(reconnect_pid)] if delayed
+                                else [int(reconnect_pid)]
+                            )
+                            # Preserve one reservation for the ordinary case.
+                            # The delayed case explicitly introduces one extra
+                            # kernel-authenticated attempt and accounts for both.
+                            assert len(new_ports) == len(expected_pids), diagnostic
+                            for port, pid in zip(new_ports, expected_pids, strict=True):
+                                assert [
+                                    (row["event"], row["pid"]) for row in trace
+                                    if row["port"] == port
+                                ] == [
+                                    ("reserve-start", pid), ("reserve-committed", pid),
+                                    ("start", pid), ("connected", pid), ("end", pid),
+                                ], diagnostic
                             assert set(new_ports) <= ended and not active, diagnostic
-                            assert witness_rows[-1] == (
-                                len(after[len(header):].splitlines()), sha256(after).hexdigest(),
-                            ), diagnostic
+                            assert journal.read_bytes() == after, diagnostic
+                            prefixes = [header]
+                            for line in after[len(header):].splitlines(keepends=True):
+                                prefixes.append(prefixes[-1] + line)
+                            assert witness_rows == [
+                                (count, sha256(prefix).hexdigest())
+                                for count, prefix in enumerate(prefixes)
+                            ], diagnostic
                         elif installed:
                             _exercise_installed_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
