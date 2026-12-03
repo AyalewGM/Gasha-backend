@@ -152,28 +152,43 @@ def test_case_colliding_logins_read_insert_and_reuse(restricted_outbox):
             "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
         ).fetchall()
         audit_before = intents.count(admin, "security_audit_events")
-    for lane in ("score", "work"):
-        for suffix, other in (("a", "b"), ("b", "a")):
-            key, foreign_key = f"{lane}_{suffix}", f"{lane}_{other}"
-            role, tenant, _ = roles[key]
-            foreign_role, foreign, _ = roles[foreign_key]
-            with connect(key) as db:
-                assert db.execute("SELECT session_user AS login").fetchone()["login"] == role
-                for table in (
-                    "shadow_outbox_role_bindings", "shadow_alert_intents", "shadow_alert_delivery",
-                ):
-                    query = sql.SQL("SELECT tenant_id FROM {}").format(sql.Identifier(table))
-                    assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
-                    db.execute("SELECT set_config('gasha.tenant_id', %s, false)", (foreign,))
-                    assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
-                with pytest.raises(InsufficientPrivilege):
-                    db.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(foreign_role)))
-                with pytest.raises(InsufficientPrivilege):
-                    db.execute(
-                        "INSERT INTO shadow_alert_delivery (tenant_id, event_id, state) "
-                        "VALUES (%s, %s, 'pending')",
-                        (foreign, parents[foreign]),
-                    )
+    # Isolate the RLS insert policy from the earlier same-transaction
+    # guard, using only the disposable schema owner (as in the existing
+    # qualification-policy regression). Restore even on assertion failure.
+    with intents.alerts.connect(schema_name) as admin:
+        admin.execute(
+            "ALTER TABLE shadow_alert_delivery DISABLE TRIGGER "
+            "shadow_alert_delivery_initial_only"
+        )
+    try:
+        for lane in ("score", "work"):
+            for suffix, other in (("a", "b"), ("b", "a")):
+                key, foreign_key = f"{lane}_{suffix}", f"{lane}_{other}"
+                role, tenant, _ = roles[key]
+                foreign_role, foreign, _ = roles[foreign_key]
+                with connect(key) as db:
+                    assert db.execute("SELECT session_user AS login").fetchone()["login"] == role
+                    for table in (
+                        "shadow_outbox_role_bindings", "shadow_alert_intents", "shadow_alert_delivery",
+                    ):
+                        query = sql.SQL("SELECT tenant_id FROM {}").format(sql.Identifier(table))
+                        assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
+                        db.execute("SELECT set_config('gasha.tenant_id', %s, false)", (foreign,))
+                        assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
+                    with pytest.raises(InsufficientPrivilege):
+                        db.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(foreign_role)))
+                    with pytest.raises(InsufficientPrivilege):
+                        db.execute(
+                            "INSERT INTO shadow_alert_delivery (tenant_id, event_id, state) "
+                            "VALUES (%s, %s, 'pending')",
+                            (foreign, parents[foreign]),
+                        )
+    finally:
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "ALTER TABLE shadow_alert_delivery ENABLE TRIGGER "
+                "shadow_alert_delivery_initial_only"
+            )
     with connect("work_a") as worker:
         with intents.alerts.connect(schema_name) as admin:
             admin.execute(
