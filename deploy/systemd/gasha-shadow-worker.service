@@ -21,7 +21,9 @@ ProtectHome=yes
 ProtectSystem=full
 ReadOnlyPaths=/opt/gasha-shadow
 NoNewPrivileges=yes
-KillMode=control-group
+# SIGTERM goes to the lock-holding launcher; SIGKILL at the hard deadline
+# still applies to the entire control group.
+KillMode=mixed
 Restart=no
 TimeoutStopSec=45
 UMask=0077
