@@ -496,12 +496,18 @@ def _exercise_retiring_service(
     def effects():
         with intents.alerts.connect(outbox) as check:
             return tuple(check.execute(query).fetchall() for query in (
-                "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
-                "ORDER BY to_jsonb(d)::text",
-                "SELECT to_jsonb(r) AS row FROM shadow_delivery_receipts r "
-                "ORDER BY to_jsonb(r)::text",
-                "SELECT to_jsonb(s) AS row FROM security_audit_events s "
-                "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text",
+                (
+                    "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                    "ORDER BY to_jsonb(d)::text"
+                ),
+                (
+                    "SELECT to_jsonb(r) AS row FROM shadow_delivery_receipts r "
+                    "ORDER BY to_jsonb(r)::text"
+                ),
+                (
+                    "SELECT to_jsonb(s) AS row FROM security_audit_events s "
+                    "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text"
+                ),
             ))
 
     marker = scratch / "delay-admission"
