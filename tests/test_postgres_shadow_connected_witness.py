@@ -94,6 +94,11 @@ def traced_serve(client, upstream, target, lifetime):
     port = upstream.getsockname()[1]
     record("start", pid, port)
     try:
+        # Test-only injection after durable reservation, before upstream SYN.
+        if (p / "abort-before-connect").exists():
+            with client, upstream:
+                record("aborted-before-connect", pid, port)
+            return
         original_serve(client, upstream, target, lifetime)
     finally:
         record("end", pid, port)
@@ -478,7 +483,7 @@ def _exercise_installed_service(
 
 
 @pytest.mark.parametrize(
-    "mode", ["restricted", "installed-service", "installed-revocation",
+    "mode", ["restricted", "restricted-exhaustion", "installed-service", "installed-revocation",
              "installed-revocation-delayed"],
 )
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
@@ -487,7 +492,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     import psycopg
     from psycopg import sql
 
-    installed = mode != "restricted"
+    exhaustion = mode == "restricted-exhaustion"
+    installed = not mode.startswith("restricted")
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
     outbox, connect, roles = claim_outbox
@@ -920,18 +926,96 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         ).fetchone() != (0,):
                             assert monotonic() < deadline, "server sessions failed to drain"
                             sleep(0.05)
-                        observer.execute("REVOKE EXECUTE ON FUNCTION gasha_physical_witness."
-                                         "append(uuid,uuid,integer,text,text) FROM witness_gateway")
-                        with _process([*worker_args, "denied"]) as worker:
-                            worker.stdin.write(worker_password + "\n")
-                            worker.stdin.flush()
-                            assert _line(worker) == "denied"
-                            assert worker.wait(timeout=10) == 0
-                        assert gate.wait(timeout=10) != 0
-                        assert journal.read_bytes() == state
-                        assert observer.execute(
-                            "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
-                        ).fetchone() == (reserved,)
+                        if exhaustion:
+                            # The fourth slot is durably consumed even when the
+                            # relay aborts before connecting. No reset on EOF.
+                            assert reserved == capacity - 1
+                            raw_peer = (
+                                "import os, socket, sys; "
+                                "s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
+                                "s.connect(sys.argv[1]); assert s.recv(1) == b''; "
+                                "print(os.getpid(), flush=True); s.close()"
+                            )
+                            args = [
+                                *worker_args[:10], raw_peer,
+                                str(p / "socket" / ".s.PGSQL.15432"),
+                            ]
+                            drain_accept_queue()
+                            assert journal.read_bytes() == state
+                            marker = p / "abort-before-connect"
+                            marker.touch()
+                            try:
+                                with _process(args) as client:
+                                    aborted_pid = int(_line(client))
+                                    assert client.wait(timeout=10) == 0
+                            finally:
+                                marker.unlink()
+                            drain_accept_queue()
+                            full = journal.read_bytes()
+                            assert full.startswith(state)
+                            new_port = int(full[len(state):].strip())
+                            deadline = monotonic() + 5
+                            while True:
+                                events = [
+                                    row for row in read_trace() if row["port"] == new_port
+                                ]
+                                if any(row["event"] == "end" for row in events):
+                                    break
+                                assert monotonic() < deadline, events
+                                sleep(0.05)
+                            assert [(row["event"], row["pid"]) for row in events] == [
+                                ("reserve-start", aborted_pid), ("reserve-committed", aborted_pid),
+                                ("start", aborted_pid), ("aborted-before-connect", aborted_pid),
+                                ("end", aborted_pid),
+                            ]
+                            prefixes = [header]
+                            for line in full[len(header):].splitlines(keepends=True):
+                                prefixes.append(prefixes[-1] + line)
+                            assert len(prefixes) == capacity + 1
+                            rows = observer.execute(
+                                "SELECT reservation_count, journal_sha256 "
+                                "FROM gasha_physical_witness.reservations "
+                                "ORDER BY reservation_count"
+                            ).fetchall()
+                            assert rows == [
+                                (count, sha256(prefix).hexdigest())
+                                for count, prefix in enumerate(prefixes)
+                            ]
+                            # Another authenticated OS peer receives EOF at
+                            # exhaustion; no witness append or upstream connect.
+                            before_trace = len(read_trace())
+                            with _process(args) as client:
+                                denied_pid = int(_line(client))
+                                assert client.wait(timeout=10) == 0
+                            drain_accept_queue()
+                            assert read_trace()[before_trace:] == [
+                                {"event": "accepted", "pid": denied_pid, "port": 0},
+                            ]
+                            assert gate.poll() is None and journal.read_bytes() == full
+                            assert observer.execute(
+                                "SELECT reservation_count, journal_sha256 "
+                                "FROM gasha_physical_witness.reservations "
+                                "ORDER BY reservation_count"
+                            ).fetchall() == rows
+                            assert upstream.execute(
+                                "SELECT count(*) FROM pg_stat_activity "
+                                "WHERE usename IN (%s, %s)", (worker_login, delivery_login),
+                            ).fetchone() == (0,)
+                            with connect("work_b") as foreign:
+                                assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                        else:
+                            observer.execute("REVOKE EXECUTE ON FUNCTION gasha_physical_witness."
+                                             "append(uuid,uuid,integer,text,text) FROM witness_gateway")
+                            with _process([*worker_args, "denied"]) as worker:
+                                worker.stdin.write(worker_password + "\n")
+                                worker.stdin.flush()
+                                assert _line(worker) == "denied"
+                                assert worker.wait(timeout=10) == 0
+                            assert gate.wait(timeout=10) != 0
+                            assert journal.read_bytes() == state
+                            assert observer.execute(
+                                "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
+                            ).fetchone() == (reserved,)
                     # The independent scoring connection must still commit.
                     intents.score(outbox, intents.alerts.event())
                     with intents.alerts.connect(outbox) as check:
