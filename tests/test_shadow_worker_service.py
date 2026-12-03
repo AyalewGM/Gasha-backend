@@ -77,8 +77,38 @@ def test_service_unit_is_fixed_and_not_auto_enabled():
     )
     assert all(f"Standard{stream}=null" in unit for stream in ("Input", "Output", "Error"))
     assert "RuntimeDirectoryMode=0711" in unit
-    assert "KillMode=control-group" in unit
+    assert "KillMode=mixed" in unit
+    assert "TimeoutStopSec=45" in unit
     assert "Restart=no" in unit
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+def test_wait_for_worker_drains_after_sigterm():
+    # A real subprocess must finish its stop handler before the launcher returns.
+    code = (
+        "import signal, threading, time\n"
+        "stop = threading.Event()\n"
+        "signal.signal(signal.SIGTERM, lambda *_: stop.set())\n"
+        "print('ready', flush=True)\n"
+        "assert stop.wait(5)\n"
+        "time.sleep(0.3)\n"
+        "print('drained', flush=True)\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            assert select.select([child.stdout], [], [], 5)[0]
+            assert child.stdout.readline().strip() == "ready"
+            stop = service.Event()
+            stop.set()
+            assert service._wait_for_worker(child, stop) == 0
+            assert child.stdout.read().strip() == "drained"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
 
 
 @pytest.mark.skipif(
