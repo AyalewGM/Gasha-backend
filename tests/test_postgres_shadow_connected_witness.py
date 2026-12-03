@@ -52,6 +52,8 @@ original_serve = admission._serve
 original_peer_allowed = admission._peer_allowed
 original_relay = admission._relay
 pending_pid = None
+forced_attempt = None
+accept_sequence = 0
 
 def record(event, pid, port, **details):
     data = (json.dumps({"event": event, "pid": pid, "port": port, **details}) + "\\n").encode()
@@ -85,10 +87,45 @@ def traced_peer_allowed(client, uid):
         record("drain-denied", pid, 0)
     return allowed
 
-# Observe the real bind without selecting a port or altering admission policy.
-# Only the retiring-worker case uses this extra candidate-port telemetry.
+# The retained-port fault case forces a real bind to a previously reserved,
+# never-connected port. The production duplicate check and close are untouched.
+# Observe the actual accepted socket's terminal close, not just its bind.
+class TracedClient(socket.socket):
+    def close(self):
+        if self.fileno() == -1:
+            return
+        super().close()
+        record("forced-peer-closed", self.peer_pid, 0, attempt=self.attempt)
+
+class TracedListener(socket.socket):
+    def accept(self):
+        global forced_attempt, accept_sequence
+        client, address = super().accept()
+        accept_sequence += 1
+        forced_attempt = None
+        if (p / "force-retained-port").exists():
+            pid, uid, gid = struct.unpack(
+                "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+            )
+            tracked = TracedClient(fileno=client.detach())
+            tracked.peer_pid = pid
+            tracked.attempt = accept_sequence
+            forced_attempt = (pid, accept_sequence)
+            record("forced-peer-accepted", pid, 0, attempt=accept_sequence, uid=uid, gid=gid)
+            client = tracked
+        return client, address
+
+# Ordinary cases only observe bind; port selection is injected exclusively
+# for the separate retained-port denial case.
 class TracedUpstream(socket.socket):
     def bind(self, address):
+        self.forced_attempt = forced_attempt
+        if self.forced_attempt is not None:
+            port = int((p / "force-retained-port").read_text())
+            super().bind((address[0], port))
+            pid, attempt = self.forced_attempt
+            record("forced-bound", pid, 0, attempt=attempt, candidate_port=self.getsockname()[1])
+            return
         super().bind(address)
         if ((p / "delay-reservation").exists()
                 or (p / "abort-before-connect").exists()):
@@ -97,6 +134,12 @@ class TracedUpstream(socket.socket):
             record("bound-reused" if port in reserved else "bound-new",
                    pending_pid, 0, candidate_port=port)
 
+    def connect(self, address):
+        if self.forced_attempt is not None:
+            pid, attempt = self.forced_attempt
+            record("forced-upstream-connect", pid, 0, attempt=attempt)
+        return super().connect(address)
+
 class AdmissionSocketView:
     def __getattr__(self, name):
         return getattr(socket, name)
@@ -104,6 +147,8 @@ class AdmissionSocketView:
     def socket(self, family, kind):
         if family == socket.AF_INET and kind == socket.SOCK_STREAM:
             return TracedUpstream(family, kind)
+        if family == socket.AF_UNIX and kind == socket.SOCK_STREAM:
+            return TracedListener(family, kind)
         return socket.socket(family, kind)
 
 admission.socket = AdmissionSocketView()
@@ -669,6 +714,58 @@ def _exercise_retiring_service(
                     assert monotonic() < deadline
                     sleep(0.05)
                 assert effects() == snapshot
+
+                # Deliberately exercise retained-port denial twice after the
+                # reserved relay has ended. This port never sent an upstream
+                # SYN, so the real kernel bind is not dependent on TIME_WAIT.
+                abort.unlink()
+                forced = scratch / "force-retained-port"
+                witness_before = observer.execute(
+                    "SELECT reservation_count, journal_sha256 "
+                    "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                ).fetchall()
+                raw_peer = (
+                    "import os, socket, sys; "
+                    "s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
+                    "s.connect(sys.argv[1]); assert s.recv(1) == b''; "
+                    "print(os.getpid(), flush=True); s.close()"
+                )
+                attempts = []
+                for _ in range(2):
+                    start = len(read_trace())
+                    forced.write_text(str(candidate))
+                    try:
+                        result = subprocess.run(
+                            ["sudo", "-n", "setpriv", f"--reuid={uid}", f"--regid={gid}",
+                             "--clear-groups", "--no-new-privs", sys.executable, "-I", "-c",
+                             raw_peer, str(scratch / "socket" / ".s.PGSQL.15432")],
+                            check=True, capture_output=True, text=True, timeout=10,
+                        )
+                    finally:
+                        forced.unlink(missing_ok=True)
+                    drain_accept_queue()
+                    events = read_trace()[start:]
+                    pid = int(result.stdout.strip())
+                    assert [row["event"] for row in events] == [
+                        "forced-peer-accepted", "accepted", "forced-bound", "forced-peer-closed",
+                    ], events
+                    attempt = events[0]["attempt"]
+                    assert all(row["pid"] == pid for row in events), events
+                    assert events[0]["uid"] == uid and events[0]["gid"] == gid
+                    assert events[2]["attempt"] == events[3]["attempt"] == attempt
+                    assert events[2]["candidate_port"] == candidate
+                    attempts.append(attempt)
+                    assert journal.read_bytes() == after
+                    assert observer.execute(
+                        "SELECT reservation_count, journal_sha256 "
+                        "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                    ).fetchall() == witness_before
+                    assert upstream.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+                    ).fetchone() == (0,)
+                    assert effects() == snapshot
+                    print("synthetic retained-port denial:", events)
+                assert attempts[0] < attempts[1]
             finally:
                 marker.unlink(missing_ok=True)
                 abort.unlink(missing_ok=True)
