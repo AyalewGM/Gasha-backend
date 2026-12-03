@@ -295,23 +295,15 @@ def _verify_canonical_replay(
     return canonical
 
 
-def _persist_alert_intent(
-    cursor: Cursor,
-    canonical: ShadowEvaluationRecord,
-    configuration: AlertIntentPolicy,
-    *,
-    inserted: bool,
-) -> None:
-    """Derive immutable intent from canonical evidence, never caller JSON.
-
-    Read delivery state without a row lock: future worker activity must
-    not hold a lock needed by the scorer, including on exact replay.
-    """
+def canonical_alert_intent(
+    canonical: ShadowEvaluationRecord, configuration: AlertIntentPolicy,
+) -> tuple[dict[str, object], bool]:
+    """Shared scorer/materializer derivation; no database or authority side effects."""
     tenant = canonical.event.tenant_id
     event_id = str(canonical.event.event_id)
     policy = configuration.policy
     qualified = alert_evidence(configuration.tenant_id, canonical, policy)
-    payload = {
+    payload: dict[str, object] = {
         "schema": "gasha-shadow-alert-intent-v1",
         "tenant_id": tenant,
         "event_id": event_id,
@@ -326,16 +318,34 @@ def _persist_alert_intent(
         "scenario_ids": list(qualified[1]) if qualified is not None else [],
         "enforcement_activated": False,
     }
+    return payload, qualified is not None
+
+
+def _persist_alert_intent(
+    cursor: Cursor,
+    canonical: ShadowEvaluationRecord,
+    configuration: AlertIntentPolicy,
+    *,
+    inserted: bool,
+) -> None:
+    """Derive immutable intent from canonical evidence, never caller JSON.
+
+    Read delivery state without a row lock: future worker activity must
+    not hold a lock needed by the scorer, including on exact replay.
+    """
+    tenant = canonical.event.tenant_id
+    event_id = str(canonical.event.event_id)
+    payload, qualified = canonical_alert_intent(canonical, configuration)
     if inserted:
         cursor.execute(
             """INSERT INTO shadow_alert_intents (tenant_id, event_id, intent_json, qualified)
                VALUES (%s, %s, %s::jsonb, %s)""",
-            (tenant, event_id, json.dumps(payload), qualified is not None),
+            (tenant, event_id, json.dumps(payload), qualified),
         )
         cursor.execute(
             """INSERT INTO shadow_alert_delivery (tenant_id, event_id, state)
                VALUES (%s, %s, %s)""",
-            (tenant, event_id, "pending" if qualified is not None else "no_alert"),
+            (tenant, event_id, "pending" if qualified else "no_alert"),
         )
     cursor.execute(
         """SELECT i.intent_json, i.qualified, d.state
@@ -346,11 +356,11 @@ def _persist_alert_intent(
     )
     saved = cursor.fetchone()
     allowed_states = (
-        ("pending", "delivered", "dead_letter") if qualified is not None else ("no_alert",)
+        ("pending", "delivered", "dead_letter") if qualified else ("no_alert",)
     )
     if (
         saved is None or saved["intent_json"] != payload
-        or saved["qualified"] is not (qualified is not None)
+        or saved["qualified"] is not qualified
         or saved["state"] not in allowed_states
     ):
         raise ValueError("conflicting evaluation replay: invalid or missing alert intent")

@@ -1,0 +1,411 @@
+"""Protected gateway launch negatives, without activating a runtime."""
+import json
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import pytest
+
+
+@pytest.fixture
+def protected(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import shadow_protected_admission
+
+    return shadow_protected_admission
+
+
+@pytest.fixture
+def manifest():
+    return {
+        "installation": str(uuid4()),
+        "generation": str(uuid4()),
+        "listen_port": 15432,
+        "upstream_ip": "192.0.2.1",
+        "upstream_port": 5432,
+        "source_ip": "192.0.2.2",
+        "capacity": 2,
+        "journal_device": 1,
+        "journal_inode": 2,
+        "lifetime_seconds": 60,
+        "service_uid": 1001,
+        "worker_uid": 1002,
+        "worker_gid": 1003,
+        "witness_host": "witness.example.test",
+        "witness_ip": "192.0.2.3",
+        "witness_port": 5432,
+        "witness_database": "witness",
+        "witness_login": "gateway",
+        "witness_ca_sha256": sha256(b"fixture ca").hexdigest(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("capacity", True),
+        ("capacity", 33),
+        ("listen_port", 0),
+        ("lifetime_seconds", 301),
+        ("service_uid", 0),
+        ("worker_uid", 0),
+        ("worker_uid", True),
+        ("worker_uid", 1001),
+        ("worker_gid", 0),
+        ("worker_gid", True),
+        ("journal_inode", 0),
+        ("upstream_ip", "localhost"),
+        ("source_ip", "0.0.0.0"),
+        ("witness_ip", "192.0.2.1"),
+        ("witness_ip", "192.0.2.2"),
+        ("witness_ip", "127.0.0.1"),
+        ("witness_host", "one.example,two.example"),
+        ("witness_login", "gateway other"),
+        ("witness_database", "host=other"),
+        ("witness_ca_sha256", "0" * 63),
+        ("installation", "not-a-uuid"),
+        ("generation", None),
+    ],
+)
+def test_manifest_rejects_invalid_route_or_identity(protected, manifest, field, value):
+    manifest[field] = value
+    with pytest.raises(ValueError):
+        protected.AdmissionManifest.parse(json.dumps(manifest).encode())
+
+
+def test_manifest_is_exact_and_rejects_downgrade(protected, manifest):
+    valid = json.dumps(manifest).encode()
+    parsed = protected.AdmissionManifest.parse(valid)
+    assert parsed.capacity == 2
+    assert parsed.witness_ip == "192.0.2.3"
+    for malformed in (
+        valid[:-1] + b', "capacity": 32}',
+        valid[:-1] + b', "witness": false}',
+        valid[:-1] + b', "dsn": "host=other"}',
+        json.dumps({k: v for k, v in manifest.items() if k != "witness_ip"}).encode(),
+    ):
+        with pytest.raises(ValueError):
+            protected.AdmissionManifest.parse(malformed)
+
+
+def test_configuration_rejects_untrusted_files(protected, monkeypatch, tmp_path):
+    # Substitute the test runner as the authority for this private fixture
+    # only; production fixes the authority to root and the directory to /etc.
+    monkeypatch.setattr(protected, "_TRUSTED_UID", os.getuid())
+    tmp_path.chmod(0o700)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        protected._directory_is_protected(fd)
+        path = tmp_path / "manifest.json"
+        path.write_bytes(b"fixture")
+        path.chmod(0o600)
+        assert protected._read_protected(fd, "manifest.json", 10) == b"fixture"
+        path.chmod(0o666)
+        with pytest.raises(PermissionError):
+            protected._read_protected(fd, "manifest.json", 10)
+        path.chmod(0o644)
+        with pytest.raises(PermissionError):
+            protected._read_protected(fd, "manifest.json", 10, secret=True)
+        path.chmod(0o600)
+        with pytest.raises(PermissionError):
+            protected._read_protected(fd, "manifest.json", 2)
+        (tmp_path / "alias").symlink_to(path)
+        with pytest.raises(OSError):
+            protected._read_protected(fd, "alias", 10)
+        os.link(path, tmp_path / "hardlink")
+        with pytest.raises(PermissionError):
+            protected._read_protected(fd, "manifest.json", 10)
+        tmp_path.chmod(0o777)
+        with pytest.raises(PermissionError):
+            protected._directory_is_protected(fd)
+    finally:
+        tmp_path.chmod(0o700)
+        os.close(fd)
+
+
+@pytest.fixture
+def clean_environment(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("PG") or key == "GASHA_PHYSICAL_WITNESS_DSN":
+            monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.parametrize("key", ["PGHOSTADDR", "PGSERVICE", "GASHA_PHYSICAL_WITNESS_DSN"])
+def test_ambient_connection_configuration_rejected(protected, monkeypatch, key, clean_environment):
+    monkeypatch.setenv(key, "unexpected")
+    with pytest.raises(PermissionError):
+        protected._reject_ambient_configuration()
+
+
+def test_main_requires_witness_and_exact_service_identity(
+    protected, manifest, monkeypatch, clean_environment,
+):
+    data = json.dumps(manifest).encode()
+    files = {
+        "manifest.json": data,
+        "witness-ca.pem": b"fixture ca",
+        "witness-password": b"fixture password",
+    }
+    captured = []
+    witness = object()
+
+    @contextmanager
+    def directory():
+        yield 7
+
+    @contextmanager
+    def connect(config, ca, password):
+        assert config == protected.AdmissionManifest.parse(data)
+        assert ca == files["witness-ca.pem"] and password == files["witness-password"]
+        yield witness
+
+    monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py"])
+    monkeypatch.setattr(protected, "_configuration_directory", directory)
+    monkeypatch.setattr(
+        protected, "_read_protected", lambda _fd, name, _limit, **_kw: files[name],
+    )
+    monkeypatch.setattr(protected, "connect_witness", connect)
+    monkeypatch.setattr(protected, "_listener_path", lambda _m: "/run/fixture/.s.PGSQL.15432")
+    monkeypatch.setattr(protected, "run", lambda *a, **kw: captured.append((a, kw)))
+    monkeypatch.setattr(os, "getuid", lambda: manifest["service_uid"])
+    monkeypatch.setattr(os, "geteuid", lambda: manifest["service_uid"])
+    monkeypatch.setattr(os, "getgid", lambda: manifest["worker_gid"])
+    monkeypatch.setattr(os, "getegid", lambda: manifest["worker_gid"])
+    protected.main()
+    args, kwargs = captured.pop()
+    assert args[:3] == ("/run/fixture/.s.PGSQL.15432", ("192.0.2.1", 5432), 2)
+    assert kwargs == {"witness": witness, "worker_uid": manifest["worker_uid"]}
+
+    monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py", "--no-witness"])
+    with pytest.raises(SystemExit, match="no arguments"):
+        protected.main()
+    monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py"])
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    with pytest.raises(SystemExit, match="rejected"):
+        protected.main()
+    monkeypatch.setattr(os, "geteuid", lambda: manifest["service_uid"])
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    with pytest.raises(SystemExit, match="rejected"):
+        protected.main()
+    monkeypatch.setattr(os, "getegid", lambda: manifest["worker_gid"])
+
+    @contextmanager
+    def denied(*_args):
+        raise PermissionError("unavailable witness")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(protected, "connect_witness", denied)
+    with pytest.raises(SystemExit, match="rejected"):
+        protected.main()
+    assert captured == []
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or os.getuid() == 0,
+    reason="requires Linux unprivileged test runner",
+)
+@pytest.mark.parametrize("authorized", [False, True])
+def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized):
+    # Use a real kernel Unix socket peer and a real TCP upstream listener.
+    # The two cases intentionally vary the trusted UID, not client assertions.
+    # The witness is a recording double; actual PG witness is tested separately.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        upstream.settimeout(2)
+        port = upstream.getsockname()[1]
+        installation, generation = str(uuid4()), str(uuid4())
+        journal = tmp_path / "state"
+        header = f"v3 {installation} {generation} 127.0.0.1 {port} 127.0.0.1 1\n".encode()
+        journal.write_bytes(header)
+        journal.chmod(0o600)
+        info = journal.stat()
+        endpoint = str(tmp_path / "sock")
+        evidence = tmp_path / "witness"
+        worker_uid = os.getuid() if authorized else (1 if os.getuid() != 1 else 2)
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import run
+
+class Witness:
+    def check(self, state, count):
+        pass
+    def append(self, state, record, count):
+        Path(sys.argv[2]).write_bytes(record)
+
+run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
+    Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+"""
+        args = [
+            sys.executable, "-c", script,
+            str(Path(__file__).resolve().parents[1] / "scripts"),
+            str(evidence), endpoint, str(port), str(journal), installation, generation,
+            str(info.st_dev), str(info.st_ino), str(worker_uid),
+        ]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as gateway:
+            try:
+                assert select.select([gateway.stdout], [], [], 10)[0]
+                assert gateway.stdout.readline().strip() == endpoint
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(5)
+                    client.connect(endpoint)
+                    if authorized:
+                        with upstream.accept()[0] as remote:
+                            remote.settimeout(5)
+                            client.sendall(b"fixture")
+                            assert remote.recv(7) == b"fixture"
+                            remote.sendall(b"ok")
+                            assert client.recv(2) == b"ok"
+                        assert evidence.read_bytes()
+                        assert journal.read_bytes() == header + evidence.read_bytes()
+                    else:
+                        assert client.recv(1) == b""
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert not evidence.exists()
+                        assert journal.read_bytes() == header
+                        assert gateway.poll() is None
+            finally:
+                gateway.terminate()
+                gateway.wait(timeout=5)
+
+
+def test_socket_directory_requires_private_group_and_setgid(protected, manifest, tmp_path):
+    manifest["service_uid"] = os.getuid()
+    manifest["worker_gid"] = tmp_path.stat().st_gid
+    # Directly instantiate for this filesystem test; parse rejects root in production.
+    config = protected.AdmissionManifest(**manifest)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tmp_path.chmod(0o2750)
+        protected._socket_directory_is_protected(fd, config)
+        for mode in (0o755, 0o750, 0o2770, 0o2755):
+            tmp_path.chmod(mode)
+            with pytest.raises(PermissionError):
+                protected._socket_directory_is_protected(fd, config)
+    finally:
+        tmp_path.chmod(0o700)
+        os.close(fd)
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED") or os.getuid() != 0,
+    reason="requires disposable root-capable Linux test runner",
+)
+def test_distinct_uid_group_socket_admission():
+    # Actual OS identities, not mocked UID values. A recording witness and
+    # TCP fixture do not establish installed namespace/HBA or PG authority.
+    service_uid, worker_uid, outsider_uid = 62001, 62002, 62003
+    shared_gid, outsider_gid = 62004, 62005
+    with TemporaryDirectory(prefix="gasha-socket-test-", dir="/tmp") as scratch:
+        root = Path(scratch)
+        root.chmod(0o755)
+        module = root / "shadow_physical_admission.py"
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / module.name, module)
+        module.chmod(0o444)
+        directory = root / "gateway"
+        directory.mkdir()
+        os.chown(directory, service_uid, shared_gid)
+        directory.chmod(0o2750)
+        journal = directory / "state"
+        evidence = directory / "witness"
+        endpoint = str(directory / "sock")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen(1)
+            upstream.settimeout(1)
+            port = upstream.getsockname()[1]
+            installation, generation = str(uuid4()), str(uuid4())
+            header = (
+                f"v3 {installation} {generation} 127.0.0.1 {port} 127.0.0.1 1\n"
+            ).encode()
+            journal.write_bytes(header)
+            os.chown(journal, service_uid, shared_gid)
+            journal.chmod(0o600)
+            info = journal.stat()
+            gateway_code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import run
+class Witness:
+    def check(self, state, count):
+        assert count == 0 and not Path(sys.argv[2]).exists()
+    def append(self, state, record, count):
+        Path(sys.argv[2]).write_bytes(record)
+run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
+    Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+"""
+            args = [
+                sys.executable, "-B", "-c", gateway_code, str(root), str(evidence),
+                endpoint, str(port), str(journal), installation, generation,
+                str(info.st_dev), str(info.st_ino), str(worker_uid),
+            ]
+            client_code = """
+import socket
+import sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    try:
+        client.connect(sys.argv[1])
+    except PermissionError:
+        assert sys.argv[2] == "filesystem-denied"
+    else:
+        if sys.argv[2] == "peer-denied":
+            assert client.recv(1) == b""
+        else:
+            assert sys.argv[2] == "authorized"
+            client.sendall(b"fixture")
+            assert client.recv(2) == b"ok"
+"""
+
+            def client(uid, gid, expected):
+                return subprocess.Popen(
+                    [sys.executable, "-c", client_code, endpoint, expected],
+                    user=uid, group=gid, extra_groups=[],
+                )
+
+            with subprocess.Popen(
+                args, user=service_uid, group=shared_gid, extra_groups=[],
+                stdout=subprocess.PIPE, text=True,
+            ) as gateway:
+                try:
+                    assert select.select([gateway.stdout], [], [], 10)[0]
+                    assert gateway.stdout.readline().strip() == endpoint
+                    socket_info = Path(endpoint).stat()
+                    assert socket_info.st_gid == shared_gid
+                    assert socket_info.st_mode & 0o777 == 0o660
+                    for gid, expected in (
+                        (outsider_gid, "filesystem-denied"), (shared_gid, "peer-denied"),
+                    ):
+                        with client(outsider_uid, gid, expected) as rejected:
+                            assert rejected.wait(timeout=10) == 0
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert journal.read_bytes() == header
+                        assert not evidence.exists()
+                        assert gateway.poll() is None
+                    upstream.settimeout(5)
+                    with client(worker_uid, shared_gid, "authorized") as accepted:
+                        with upstream.accept()[0] as remote:
+                            remote.settimeout(5)
+                            assert remote.recv(7) == b"fixture"
+                            remote.sendall(b"ok")
+                        assert accepted.wait(timeout=10) == 0
+                    assert journal.read_bytes() == header + evidence.read_bytes()
+                    assert gateway.poll() is None
+                finally:
+                    gateway.terminate()
+                    gateway.wait(timeout=5)

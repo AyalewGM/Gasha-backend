@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import UUID, uuid4
 
 from gasha.cases.evaluation_alerts import (
+    ALERT_POLICY_DIGEST_SCHEMA,
     PostgresEvaluationAlertWriter,
+    _EvaluationSource,
     alert_evidence,
+    alert_policy_content,
     alert_policy_digest,
+    evaluation_context_ref,
+)
+from gasha.cases.postgres_timeline import _deserialize, _verified_history
+from gasha.cases.timeline import (
+    CaseCommand,
+    CaseEvent,
+    CaseOperation,
+    CaseReason,
+    VerifiedEvaluation,
+    advance_case,
 )
 from gasha.decision.audit import audit_record
 from gasha.domain.models import FraudDecision
@@ -21,6 +34,7 @@ from gasha.postgres_evaluations import (
     AlertIntentPolicy,
     _persist_alert_intent,
     _verify_alert_policy_provenance,
+    canonical_alert_intent,
 )
 from gasha.security.access import TrustedPrincipal, tenant_audit_ref
 
@@ -37,6 +51,52 @@ class AlertClaim:
 
 class AlertLeaseLost(RuntimeError):
     """No effect may commit under a stale delivery fence."""
+
+
+def _validated_scoring_record(
+    row: Mapping[str, object], claim: AlertClaim, configuration: AlertIntentPolicy,
+) -> ShadowEvaluationRecord:
+    """Same typed canonical validation for legacy and restricted delivery reads."""
+    tenant = configuration.tenant_id
+    record = ShadowEvaluationRecord.model_validate_json(str(row["record_json"]))
+    decision = FraudDecision.model_validate_json(str(row["decision_json"]))
+    expected = audit_record(
+        record.evaluation.decision,
+        signal_policy_versions=record.event.signal_policy_versions,
+    )
+    if (
+        (record.event.tenant_id, record.event.event_id)
+        != (tenant, claim.event_id)
+        or expected.decision != decision
+        or list(expected.signal_policy_versions)
+        != json.loads(str(row["signal_policy_versions_json"]))
+        or [item.model_dump(mode="json") for item in expected.evidence]
+        != json.loads(str(row["evidence_json"]))
+        or alert_evidence(tenant, record, configuration.policy) is None
+    ):
+        raise ValueError("invalid canonical scoring evidence")
+    return record
+
+
+def validate_claimed_evidence(
+    row: Mapping[str, object], claim: AlertClaim, configuration: AlertIntentPolicy,
+) -> ShadowEvaluationRecord:
+    """Verify the fenced SQL result, not a caller assertion of validation."""
+    record = _validated_scoring_record(row, claim, configuration)
+    intent, qualified = canonical_alert_intent(record, configuration)
+    installation_ref = row["installation_ref"]
+    if (
+        claim.tenant_id != configuration.tenant_id
+        or not qualified
+        or row["intent_json"] != intent
+        or row["digest_schema"] != ALERT_POLICY_DIGEST_SCHEMA
+        or row["policy_content"] != alert_policy_content(configuration.policy)
+        or not isinstance(installation_ref, str)
+        or len(installation_ref) != 64
+        or any(char not in "0123456789abcdef" for char in installation_ref)
+    ):
+        raise ValueError("invalid claimed alert intent or installed policy")
+    return record
 
 
 class PostgresShadowAlertWorker:
@@ -68,11 +128,158 @@ class PostgresShadowAlertWorker:
         self._lease_seconds = lease_seconds
 
     def _writer(self) -> PostgresEvaluationAlertWriter:
+        # Pool checkout/reset can change a connection after construction.
+        # In autocommit, restricted SQL effects would commit before the final
+        # external verifier check, making the promised rollback impossible.
+        if getattr(self._connection, "autocommit", None) is not False:
+            raise ValueError("alert worker requires non-autocommit connection")
+        principal = self._credential()
+        if getattr(self._connection, "autocommit", None) is not False:
+            raise ValueError("alert worker requires non-autocommit connection")
         writer = PostgresEvaluationAlertWriter(
-            self._configuration.tenant_id, self._configuration.policy, self._credential(),
+            self._configuration.tenant_id, self._configuration.policy, principal,
         )
         writer.require_current_principal()
         return writer
+
+    def read_claimed_evidence(self, claim: AlertClaim) -> ShadowEvaluationRecord:
+        """Restricted input adapter for a future atomic writer, not delivery authority.
+
+        Holds the fenced row lock in the caller-owned transaction. No commit,
+        effect writes or runtime activation; on error roll back the connection.
+        """
+        try:
+            writer = self._writer()
+            if type(claim) is not AlertClaim or claim.tenant_id != writer.tenant_id:
+                raise ValueError("alert claim outside worker tenant")
+            policy = writer.policy
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_read_claimed_alert(%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy)),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise AlertLeaseLost("missing claimed evidence")
+                record = validate_claimed_evidence(row, claim, self._configuration)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during evidence read")
+            return record
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def read_claimed_delivery(
+        self, claim: AlertClaim,
+    ) -> tuple[ShadowEvaluationRecord, tuple[CaseEvent, ...]]:
+        """Read canonical inputs and verified selected history on one transaction.
+
+        The group, case, and delivery locks remain held. This is not permission
+        to acknowledge delivery, and the result must never be reused after
+        ending this transaction.
+        """
+        try:
+            writer = self._writer()
+            record = self.read_claimed_evidence(claim)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed before case selection")
+            policy = writer.policy
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_read_claimed_case_history(%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy)),
+                )
+                rows = cursor.fetchall()
+            history: tuple[CaseEvent, ...] = ()
+            if rows:
+                case_id = UUID(str(rows[0]["case_id"]))
+                history = _verified_history(
+                    rows, tenant_id=writer.tenant_id, case_id=case_id,
+                )
+                if history[-1].operation not in {
+                    CaseOperation.CREATE, CaseOperation.TRIAGE, CaseOperation.ASSIGN,
+                }:
+                    raise ValueError("selected case is not open")
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during case selection")
+            return record, history
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def materialize_restricted(self, claim: AlertClaim) -> UUID:
+        """Atomic restricted effect adapter; no runtime wiring or grants.
+
+        The installed SQL operation derives the case and effects from the
+        live fence and protected actor binding. Typed validation and external
+        credential rechecks run on this same dedicated connection. The
+        verifier and database are not a distributed atomic transaction.
+        """
+        try:
+            # PG16 has no transaction_timeout. This dedicated worker applies
+            # bounded lock, statement and idle-in-transaction limits before
+            # entering the restricted case/alert effect path. These ceilings
+            # do not make an external verifier and DB commit atomic.
+            # Verify the external principal BEFORE opening a transaction;
+            # callbacks that change a pooled connection's mode must fail
+            # before any SQL effects or transaction-local settings.
+            writer = self._writer()
+            with self._connection.cursor() as cursor:
+                cursor.execute("SET LOCAL statement_timeout = '15000ms'", ())
+                cursor.execute("SET LOCAL lock_timeout = '5000ms'", ())
+                cursor.execute(
+                    "SET LOCAL idle_in_transaction_session_timeout = '20000ms'", (),
+                )
+            record, history = self.read_claimed_delivery(claim)
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed before delivery")
+            policy = writer.policy
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT * FROM shadow_complete_claimed_alert(%s,%s,%s,%s,%s,%s,%s)",
+                    (str(claim.event_id), str(claim.token), policy.policy_id,
+                     policy.version, alert_policy_digest(policy),
+                     writer.principal.audit_actor,
+                     sha256(writer.principal.credential_ref.encode()).hexdigest()),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise AlertLeaseLost("missing restricted delivery result")
+                case_id = UUID(str(row["selected_case_id"]))
+                if history:
+                    if case_id != history[0].case_id or row["created_case"] is not None:
+                        raise ValueError("restricted case selection changed")
+                else:
+                    root = _deserialize(row["created_case"])
+                    _, expected = advance_case(
+                        (),
+                        CaseCommand(
+                            tenant_id=writer.tenant_id, case_id=case_id,
+                            source_event_id=claim.event_id,
+                            operation=CaseOperation.CREATE, expected_revision=0,
+                            idempotency_key=claim.event_id.hex,
+                            reason_code=CaseReason.SOURCE_EVALUATION,
+                        ),
+                        principal=writer.principal,
+                        source=_EvaluationSource(VerifiedEvaluation(
+                            writer.tenant_id, claim.event_id, evaluation_context_ref(record),
+                        )),
+                        at=root.recorded_at,
+                    )
+                    if root != expected:
+                        raise ValueError("restricted case creation differs from canonical kernel")
+                # Force the deferred effect check before the final external
+                # verifier check; absent guard installation also fails closed.
+                cursor.execute("SET CONSTRAINTS shadow_delivery_commit_evidence IMMEDIATE", ())
+            if self._writer().principal != writer.principal:
+                raise ValueError("worker credential changed during restricted delivery")
+            self._connection.commit()
+            return case_id
+        except Exception:
+            self._connection.rollback()
+            raise
 
     @staticmethod
     def _audit_terminal(
@@ -260,23 +467,7 @@ class PostgresShadowAlertWorker:
                 row = cursor.fetchone()
                 if row is None:
                     raise ValueError("missing canonical scoring evidence")
-                record = ShadowEvaluationRecord.model_validate_json(str(row["record_json"]))
-                decision = FraudDecision.model_validate_json(str(row["decision_json"]))
-                expected = audit_record(
-                    record.evaluation.decision,
-                    signal_policy_versions=record.event.signal_policy_versions,
-                )
-                if (
-                    (record.event.tenant_id, record.event.event_id)
-                    != (tenant, claim.event_id)
-                    or expected.decision != decision
-                    or list(expected.signal_policy_versions)
-                    != json.loads(str(row["signal_policy_versions_json"]))
-                    or [item.model_dump(mode="json") for item in expected.evidence]
-                    != json.loads(str(row["evidence_json"]))
-                    or alert_evidence(tenant, record, writer.policy) is None
-                ):
-                    raise ValueError("invalid canonical scoring evidence")
+                record = _validated_scoring_record(row, claim, self._configuration)
                 _verify_alert_policy_provenance(
                     cursor, record, alerts=self._configuration, inserted=False,
                 )

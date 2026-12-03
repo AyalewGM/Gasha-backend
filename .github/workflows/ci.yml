@@ -145,6 +145,129 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,postgres,redis]"
+      - name: Execute distinct Linux socket admission identities
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-socket-admission.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_protected_admission.py::test_distinct_uid_group_socket_admission
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 1
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Distinct UID socket admission: one executed test, zero skips/failures")
+          PY
+      - name: Execute protected worker namespace boundary
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-worker-netns.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_worker_installed_namespace.py
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 2
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Protected worker namespace: two executed tests, zero skips/failures")
+          PY
+      - name: Execute fixed synthetic worker service launch contract
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gasha-worker-service.xml"
+          sudo -n "$(command -v python)" -m pytest -q -rA --junitxml="$report" tests/test_shadow_worker_service.py
+          python - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          cases = list(root.iter("testcase"))
+          assert len(cases) == 5
+          assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
+          print("Fixed synthetic worker service: five executed tests, zero skips/failures")
+          PY
+      - name: Provision disposable PostgreSQL TLS identity
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tls_dir="$RUNNER_TEMP/gasha-postgres-tls"
+          mkdir -p "$tls_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=ambient-test-client \
+            -keyout "$tls_dir/client.key" -out "$tls_dir/client.csr"
+          openssl x509 -req -in "$tls_dir/client.csr" -CA "$tls_dir/server.crt" \
+            -CAkey "$tls_dir/server.key" -CAcreateserial -days 1 -out "$tls_dir/client.crt"
+          docker cp "$tls_dir/server.key" "$POSTGRES_CONTAINER:/tmp/gasha-server.key"
+          docker cp "$tls_dir/server.crt" "$POSTGRES_CONTAINER:/tmp/gasha-server.crt"
+          docker exec -u root "$POSTGRES_CONTAINER" sh -c '
+            install -o postgres -g postgres -m 0600 /tmp/gasha-server.key "$PGDATA/server.key"
+            install -o postgres -g postgres -m 0644 /tmp/gasha-server.crt "$PGDATA/server.crt"
+            rm /tmp/gasha-server.key /tmp/gasha-server.crt'
+          rm "$tls_dir/server.key"
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'ALTER SYSTEM SET ssl = on'
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c "ALTER SYSTEM SET ssl_ca_file = 'server.crt'"
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'CREATE ROLE gasha_tls_unapproved LOGIN'
+          docker exec -u postgres "$POSTGRES_CONTAINER" sh -c '
+            printf "hostssl gasha_test gasha_tls_unapproved all trust\\n" > "$PGDATA/pg_hba.new"
+            cat "$PGDATA/pg_hba.conf" >> "$PGDATA/pg_hba.new"
+            mv "$PGDATA/pg_hba.new" "$PGDATA/pg_hba.conf"'
+          docker exec "$POSTGRES_CONTAINER" psql -U gasha_test -d gasha_test \
+            -c 'SELECT pg_reload_conf()'
+          export GASHA_TEST_POSTGRES_TLS_CA="$tls_dir/server.crt"
+          echo "GASHA_TEST_POSTGRES_TLS_CA=$GASHA_TEST_POSTGRES_TLS_CA" >> "$GITHUB_ENV"
+          echo "GASHA_TEST_POSTGRES_TLS_CLIENT_CERT=$tls_dir/client.crt" >> "$GITHUB_ENV"
+          echo "GASHA_TEST_POSTGRES_TLS_CLIENT_KEY=$tls_dir/client.key" >> "$GITHUB_ENV"
+          python - <<'PY'
+          import os
+          import time
+          import psycopg
+          for attempt in range(30):
+              try:
+                  with psycopg.connect(
+                      os.environ["GASHA_TEST_POSTGRES_DSN"],
+                      sslmode="verify-full",
+                      sslrootcert=os.environ["GASHA_TEST_POSTGRES_TLS_CA"],
+                      connect_timeout=2,
+                  ) as db:
+                      assert db.execute(
+                          "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                      ).fetchone() == (True,)
+                  break
+              except psycopg.OperationalError:
+                  if attempt == 29:
+                      raise
+                  time.sleep(1)
+          PY
+      - name: Pin disposable direct PostgreSQL observer test route
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          # A published localhost port may translate the gateway source tuple.
+          # Use the direct connected Docker route, with no fallback.
+          export PG_ROUTE_TARGET="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$POSTGRES_CONTAINER")"
+          python - <<'PY'
+          import ipaddress
+          import json
+          import os
+          import subprocess
+          target = str(ipaddress.IPv4Address(os.environ["PG_ROUTE_TARGET"]))
+          routes = json.loads(subprocess.check_output(["ip", "-j", "route", "get", target]))
+          assert len(routes) == 1 and "gateway" not in routes[0], routes
+          source = str(ipaddress.IPv4Address(routes[0]["prefsrc"]))
+          assert source != target and not ipaddress.IPv4Address(source).is_loopback
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"GASHA_TEST_PG_DIRECT_TARGET={target}\nGASHA_TEST_PG_DIRECT_SOURCE={source}\n")
+          print("Disposable direct route pinned:", source, target)
+          PY
       - name: Record PostgreSQL version
         run: |
           python - <<'PY'
@@ -157,6 +280,8 @@ jobs:
           PY
       - name: Run PostgreSQL tests with failure and performance evidence
         shell: bash
+        env:
+          GASHA_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           mkdir -p test-results
           pytest -vv -rA --capture=tee-sys --junitxml=test-results/postgres.xml tests/test_postgres*.py 2>&1 | tee test-results/postgres.log
