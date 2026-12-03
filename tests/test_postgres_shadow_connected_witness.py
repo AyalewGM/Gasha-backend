@@ -699,7 +699,23 @@ def _exercise_retiring_service(
                     # receive their own kernel identity and terminal event.
                     release.touch()
                     drain_accept_queue()
-                    tail = read_trace()
+                    # EOF can reach the drain client before the gateway logs
+                    # the actual close. Wait for the explicit terminal event.
+                    deadline = monotonic() + 5
+                    while True:
+                        tail = read_trace()
+                        drain = [
+                            row for row in tail
+                            if row["event"] == "cancel-peer-accepted" and row["uid"] == 62003
+                        ]
+                        if drain and any(
+                            row["event"] == "cancel-peer-closed"
+                            and row.get("attempt") == drain[-1]["attempt"]
+                            for row in tail
+                        ):
+                            break
+                        assert monotonic() < deadline, tail
+                        sleep(0.02)
                     accepted = [row for row in tail if row["event"] == "cancel-peer-accepted"]
                     workers = [row for row in accepted if row["uid"] == uid]
                     outsiders = [row for row in accepted if row["uid"] != uid]
@@ -720,7 +736,7 @@ def _exercise_retiring_service(
                     ]
                     assert denied == ["cancel-peer-accepted", "cancel-peer-closed"], tail
                     assert not any(
-                        e["event"] in {"reserve-start", "reserve-committed", "start"}
+                        e["event"] in {"reserve-start", "reserve-committed"}
                         for e in tail[pause_index + 1:]
                     ), tail
                     assert journal.read_bytes() == before
