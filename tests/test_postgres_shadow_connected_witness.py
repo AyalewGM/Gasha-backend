@@ -37,13 +37,39 @@ def _docker(*args):
 
 
 _GATE = """
-import sys
+import json, os, socket, struct, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from shadow_protected_admission import AdmissionManifest, connect_witness
-from shadow_physical_admission import run
+import shadow_physical_admission as admission
 p = Path(sys.argv[2])
 m = AdmissionManifest.parse((p / "manifest.json").read_bytes())
+
+# Test-only observation at the admitted socket boundary: no startup bytes,
+# credentials or admission-policy changes.
+original_serve = admission._serve
+
+def record(event, pid, port):
+    data = (json.dumps({"event": event, "pid": pid, "port": port}) + "\\n").encode()
+    fd = os.open(p / "admission-trace", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        assert os.write(fd, data) == len(data)
+    finally:
+        os.close(fd)
+
+def traced_serve(client, upstream, target, lifetime):
+    pid, _, _ = struct.unpack(
+        "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+    )
+    port = upstream.getsockname()[1]
+    record("start", pid, port)
+    try:
+        original_serve(client, upstream, target, lifetime)
+    finally:
+        record("end", pid, port)
+
+admission._serve = traced_serve
+run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
                      (p / "witness.password").read_bytes()) as w:
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
@@ -88,7 +114,10 @@ except psycopg.OperationalError as exc:
         assert "is not permitted to log in" in str(exc)
     elif sys.argv[7] != "denied":
         raise
-    print("denied", flush=True)
+    if sys.argv[7] == "revoked":
+        print("denied", os.getpid(), flush=True)
+    else:
+        print("denied", flush=True)
 """
 
 
@@ -404,6 +433,7 @@ def _exercise_installed_service(
                 sleep(0.05)
         finally:
             os.close(pidfd)
+        return int(worker.read_text())
 
 
 @pytest.mark.parametrize(
@@ -664,7 +694,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 _scoped_revocation_operator(outbox, upstream, binding) as operator,
                                 connect("work_b") as foreign,
                             ):
-                                _exercise_installed_service(
+                                installed_pid = _exercise_installed_service(
                                     root, p, delivery_config, uid, gid, outbox, upstream,
                                     delivery_login, revocation=(operator, binding, foreign_binding),
                                 )
@@ -676,11 +706,54 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             with _process(old_args) as worker:
                                 worker.stdin.write(delivery_config["password"] + "\n")
                                 worker.stdin.flush()
-                                assert _line(worker) == "denied"
+                                result, reconnect_pid = _line(worker).split()
+                                assert result == "denied" and reconnect_pid.isdecimal()
                                 assert worker.wait(timeout=10) == 0
                             after = journal.read_bytes()
                             assert after.startswith(before)
-                            assert len(after[len(before):].splitlines()) == 1
+                            new_ports = [int(line) for line in after[len(before):].splitlines()]
+                            # Wait only for diagnostic relay-end records, not for a
+                            # different journal baseline. Preserve exact accounting.
+                            deadline = monotonic() + 5
+                            while True:
+                                trace = [
+                                    json.loads(line)
+                                    for line in (p / "admission-trace").read_text().splitlines()
+                                    if line
+                                ]
+                                ended = {row["port"] for row in trace if row["event"] == "end"}
+                                if set(new_ports) <= ended or monotonic() >= deadline:
+                                    break
+                                sleep(0.05)
+                            witness_rows = observer.execute(
+                                "SELECT reservation_count, journal_sha256 "
+                                "FROM gasha_physical_witness.reservations "
+                                "ORDER BY reservation_count"
+                            ).fetchall()
+                            active = upstream.execute(
+                                "SELECT pid, client_port FROM pg_stat_activity WHERE usename = %s",
+                                (delivery_login,),
+                            ).fetchall()
+                            diagnostic = {
+                                "installed_pid": installed_pid,
+                                "reconnect_pid": int(reconnect_pid),
+                                "before_count": len(before[len(header):].splitlines()),
+                                "new_ports": new_ports,
+                                "trace": trace,
+                                "witness_rows": witness_rows,
+                                "journal_sha256": sha256(after).hexdigest(),
+                                "revoked_active_sessions": active,
+                            }
+                            print("synthetic revoked reconnect accounting:", diagnostic)
+                            assert len(new_ports) == 1, diagnostic
+                            assert [
+                                row["pid"] for row in trace
+                                if row["event"] == "start" and row["port"] in new_ports
+                            ] == [int(reconnect_pid)], diagnostic
+                            assert set(new_ports) <= ended and not active, diagnostic
+                            assert witness_rows[-1] == (
+                                len(after[len(header):].splitlines()), sha256(after).hexdigest(),
+                            ), diagnostic
                         elif installed:
                             _exercise_installed_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
