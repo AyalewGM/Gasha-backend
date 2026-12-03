@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -84,13 +85,29 @@ def test_service_unit_is_fixed_and_not_auto_enabled():
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
 def test_wait_for_worker_drains_after_sigterm():
-    # A real subprocess must finish its stop handler before the launcher returns.
+    # Exercise the actual stop primitive while the worker's main thread
+    # holds the non-reentrant Event condition. A callback that calls
+    # Event.set() directly will hang here rather than drain.
     code = (
-        "import signal, threading, time\n"
+        "import runpy, signal, threading, time\n"
+        f"requested = runpy.run_path({str(_PATH)!r})['_StopRequest']()\n"
         "stop = threading.Event()\n"
-        "signal.signal(signal.SIGTERM, lambda *_: stop.set())\n"
-        "print('ready', flush=True)\n"
+        "signal.signal(signal.SIGTERM, requested.request)\n"
+        "signal.signal(signal.SIGINT, requested.request)\n"
+        "relay = threading.Thread(target=requested.relay, args=(stop,))\n"
+        "relay.start()\n"
+        "with stop._cond:\n"
+        "    print('ready', flush=True)\n"
+        "    deadline = time.monotonic() + 5\n"
+        "    while not requested.is_set():\n"
+        "        assert time.monotonic() < deadline\n"
+        "        time.sleep(0.01)\n"
+        "    signal.raise_signal(signal.SIGINT)\n"
+        "    signal.raise_signal(signal.SIGTERM)\n"
+        "    assert not stop.is_set()\n"
         "assert stop.wait(5)\n"
+        "relay.join(5)\n"
+        "assert not relay.is_alive()\n"
         "time.sleep(0.3)\n"
         "print('drained', flush=True)\n"
     )
@@ -101,10 +118,19 @@ def test_wait_for_worker_drains_after_sigterm():
             assert child.stdout is not None
             assert select.select([child.stdout], [], [], 5)[0]
             assert child.stdout.readline().strip() == "ready"
-            stop = service.Event()
-            stop.set()
-            assert service._wait_for_worker(child, stop) == 0
-            assert child.stdout.read().strip() == "drained"
+            stop = service._StopRequest()
+            stop.request(signal.SIGTERM, None)
+            stop.request(signal.SIGINT, None)
+            # A separate watchdog mirrors the service manager's hard deadline;
+            # otherwise a deadlock regression would hang the test runner.
+            watchdog = threading.Timer(8, child.kill)
+            watchdog.start()
+            try:
+                assert service._wait_for_worker(child, stop) == 0
+                assert child.stdout.read().strip() == "drained"
+            finally:
+                watchdog.cancel()
+                watchdog.join()
         finally:
             if child.poll() is None:
                 child.kill()
