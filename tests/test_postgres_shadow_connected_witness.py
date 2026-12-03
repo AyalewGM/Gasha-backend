@@ -942,6 +942,41 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             ]
                             drain_accept_queue()
                             assert journal.read_bytes() == state
+                            # Accept-loop drainage is not relay drainage: an
+                            # earlier relay can still append its terminal trace.
+                            prior_ports = {
+                                int(line) for line in state[len(header):].splitlines()
+                            }
+                            assert len(prior_ports) == reserved
+                            deadline = monotonic() + 5
+                            while True:
+                                trace = read_trace()
+                                prior_ends = [
+                                    row["port"] for row in trace if row["event"] == "end"
+                                ]
+                                if prior_ports <= set(prior_ends):
+                                    break
+                                assert monotonic() < deadline, trace
+                                sleep(0.05)
+                            assert all(prior_ends.count(port) == 1 for port in prior_ports)
+                            assert journal.read_bytes() == state
+                            # Compare complete pre-existing tenant-B and alert
+                            # provenance rows, not only counts or connectivity.
+                            with intents.alerts.connect(outbox) as check:
+                                foreign_before = check.execute(
+                                    "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                                    "WHERE tenant_id = 'tenant-b' ORDER BY to_jsonb(d)::text"
+                                ).fetchall()
+                                audit_before = check.execute(
+                                    "SELECT to_jsonb(s) AS row FROM security_audit_events s "
+                                    "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text"
+                                ).fetchall()
+                                receipts_before = check.execute(
+                                    "SELECT to_jsonb(r) AS row FROM shadow_delivery_receipts r "
+                                    "ORDER BY to_jsonb(r)::text"
+                                ).fetchall()
+                            assert len(foreign_before) == 1
+                            assert len(audit_before) == len(receipts_before) == 2
                             marker = p / "abort-before-connect"
                             marker.touch()
                             try:
@@ -1003,6 +1038,19 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             ).fetchone() == (0,)
                             with connect("work_b") as foreign:
                                 assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                            with intents.alerts.connect(outbox) as check:
+                                assert check.execute(
+                                    "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                                    "WHERE tenant_id = 'tenant-b' ORDER BY to_jsonb(d)::text"
+                                ).fetchall() == foreign_before
+                                assert check.execute(
+                                    "SELECT to_jsonb(s) AS row FROM security_audit_events s "
+                                    "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text"
+                                ).fetchall() == audit_before
+                                assert check.execute(
+                                    "SELECT to_jsonb(r) AS row FROM shadow_delivery_receipts r "
+                                    "ORDER BY to_jsonb(r)::text"
+                                ).fetchall() == receipts_before
                         else:
                             observer.execute("REVOKE EXECUTE ON FUNCTION gasha_physical_witness."
                                              "append(uuid,uuid,integer,text,text) FROM witness_gateway")
