@@ -3421,8 +3421,9 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
                     db.execute(statement, args(foreign, claims[key]))
             db.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(roles[key][0])))
             try:
-                with pytest.raises(InsufficientPrivilege):
-                    db.execute(recover, args(key, claims[key]))
+                for statement in (complete, recover):
+                    with pytest.raises(InsufficientPrivilege):
+                        db.execute(statement, args(key, claims[key]))
             finally:
                 db.execute("RESET ROLE")
         assert snapshot() == before
@@ -3512,3 +3513,157 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
                     (tenant, roles[key][0]),
                 )
     assert snapshot() == delivered
+
+
+@pytest.mark.parametrize("restricted_outbox", [True], indirect=True)
+@pytest.mark.parametrize("owner_key, foreign_key", [("work_a", "work_b"), ("work_b", "work_a")])
+def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, foreign_key):
+    """Registered recovery may reap only its own expired final intent."""
+    from dataclasses import replace
+    from hashlib import sha256
+
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege
+
+    schema_name, connect, roles = claim_outbox
+    tenant = roles[owner_key][1]
+    principals = {
+        key: replace(
+            intents.alerts.principal(tenant=roles[key][1]),
+            subject=f"reap-{key}", credential_ref=f"reap-{key}",
+        )
+        for key in (owner_key, foreign_key)
+    }
+    recover = "SELECT shadow_recover_delivery(NULL,NULL,%s,%s,%s,%s,%s) AS recovered"
+    register = "SELECT shadow_register_materializer_session(%s) AS epoch"
+    with intents.alerts.connect(schema_name) as admin:
+        # Retire the spare fixture binding before installing the admission
+        # guard, leaving a real unbound login with an accidental execute grant.
+        admin.execute(
+            "DELETE FROM shadow_outbox_role_bindings WHERE role_oid = "
+            "(SELECT oid FROM pg_roles WHERE rolname = %s)",
+            (roles["peer_a"][0],),
+        )
+        for script in ("shadow_outbox_delivery_guard.sql", "shadow_outbox_complete.sql"):
+            admin.execute((intents.alerts.MIGRATIONS.parent / script).read_text())
+        for key, principal in principals.items():
+            admin.execute(
+                """INSERT INTO shadow_materializer_authority
+                   (binding_id, actor_ref, credential_digest, expires_at)
+                   SELECT binding_id, %s, %s, %s FROM shadow_outbox_role_bindings
+                   WHERE role_oid = (SELECT oid FROM pg_roles WHERE rolname = %s)""",
+                (principal.audit_actor, sha256(principal.credential_ref.encode()).hexdigest(),
+                 principal.expires_at, roles[key][0]),
+            )
+        for key in (owner_key, foreign_key, "peer_a"):
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION shadow_recover_delivery"
+                "(uuid,uuid,text,text,text,text,text) TO {}"
+            ).format(sql.Identifier(roles[key][0])))
+    bindings = {
+        key: _grant_session_registration(schema_name, roles[key][0])
+        for key in (owner_key, foreign_key)
+    }
+    grant_claim(schema_name, roles[owner_key][0])
+    immutable = (
+        "shadow_evaluations", "fraud_decision_audit",
+        "evaluation_alert_policy_provenance", "shadow_alert_intents",
+        "evaluation_alerts", "analyst_case_events", "shadow_delivery_receipts",
+    )
+
+    def snapshot():
+        with intents.alerts.connect(schema_name) as admin:
+            return {
+                table: admin.execute(sql.SQL(
+                    "SELECT to_jsonb(t) AS row FROM {} t ORDER BY to_jsonb(t)"
+                ).format(sql.Identifier(table))).fetchall()
+                for table in (*immutable, "shadow_alert_delivery",
+                              "security_audit_events", "shadow_materializer_sessions")
+            }
+
+    def args(key):
+        principal = principals[key]
+        return (*claim_args()[:3], principal.audit_actor,
+                sha256(principal.credential_ref.encode()).hexdigest())
+
+    with connect(owner_key) as owner, connect(foreign_key) as foreign, connect("peer_a") as unbound:
+        event_id = None
+        for attempt in range(1, 4):
+            claim = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+            assert claim is not None
+            if event_id is None:
+                event_id = claim["event_id"]
+            assert claim["event_id"] == event_id
+            with intents.alerts.connect(schema_name) as admin:
+                assert admin.execute(
+                    "SELECT attempts FROM shadow_alert_delivery WHERE tenant_id = %s",
+                    (tenant,),
+                ).fetchone()["attempts"] == attempt
+                admin.execute(
+                    "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                    " WHERE tenant_id = %s",
+                    (tenant,),
+                )
+
+        before = snapshot()
+        with pytest.raises(InsufficientPrivilege, match="bound materializer login"):
+            unbound.execute(recover, args(owner_key))
+        with pytest.raises(InsufficientPrivilege, match="previously registered"):
+            owner.execute(recover, args(owner_key))
+        assert snapshot() == before
+
+        assert owner.execute(register, (bindings[owner_key],)).fetchone()["epoch"] == bindings[owner_key]
+        assert foreign.execute(register, (bindings[foreign_key],)).fetchone()["epoch"] == bindings[foreign_key]
+        before = snapshot()
+        assert foreign.execute(recover, args(foreign_key)).fetchone()["recovered"] is False
+        with pytest.raises(InsufficientPrivilege, match="credential binding denied"):
+            foreign.execute(recover, args(owner_key))
+        assert snapshot() == before
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "UPDATE shadow_materializer_authority SET expires_at = clock_timestamp() - interval '1s'"
+                " WHERE binding_id = %s",
+                (bindings[owner_key],),
+            )
+        with pytest.raises(InsufficientPrivilege, match="credential binding denied"):
+            owner.execute(recover, args(owner_key))
+        assert snapshot() == before
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "UPDATE shadow_materializer_authority SET expires_at = %s WHERE binding_id = %s",
+                (principals[owner_key].expires_at, bindings[owner_key]),
+            )
+
+        assert owner.execute(recover, args(owner_key)).fetchone()["recovered"] is True
+        after = snapshot()
+        assert all(after[t] == before[t] for t in (*immutable, "shadow_materializer_sessions"))
+        expected = []
+        for record in before["shadow_alert_delivery"]:
+            row = record["row"]
+            if row["tenant_id"] == tenant:
+                row = {
+                    **row, "state": "dead_letter", "failure_category": "lease_expired",
+                    "lease_token": None, "lease_owner_binding_id": None, "leased_until": None,
+                }
+            expected.append({"row": row})
+        assert sorted(after["shadow_alert_delivery"], key=lambda r: r["row"]["tenant_id"]) == sorted(
+            expected, key=lambda r: r["row"]["tenant_id"],
+        )
+        assert len(after["security_audit_events"]) == len(before["security_audit_events"]) + 1
+        with intents.alerts.connect(schema_name) as admin:
+            audit = admin.execute(
+                "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
+            ).fetchone()
+            assert audit["result"] == "allowed"
+            assert audit["reason"] == "lease_expired"
+            assert audit["tenant_ref"] == sha256(tenant.encode()).hexdigest()
+            assert audit["actor_ref"] == sha256(
+                f'["gasha-db-binding-v1", "{bindings[owner_key]}"]'.encode()
+            ).hexdigest()
+            assert audit["event_ref"] == sha256(
+                f'["gasha-db-terminal-event-v1", "{tenant}", "{event_id}"]'.encode()
+            ).hexdigest()
+            assert audit["context_ref"] == claim_args()[2]
+        assert owner.execute(recover, args(owner_key)).fetchone()["recovered"] is False
+        assert foreign.execute(recover, args(foreign_key)).fetchone()["recovered"] is False
+        assert snapshot() == after
