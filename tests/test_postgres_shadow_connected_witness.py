@@ -53,8 +53,8 @@ original_peer_allowed = admission._peer_allowed
 original_relay = admission._relay
 pending_pid = None
 
-def record(event, pid, port):
-    data = (json.dumps({"event": event, "pid": pid, "port": port}) + "\\n").encode()
+def record(event, pid, port, **details):
+    data = (json.dumps({"event": event, "pid": pid, "port": port, **details}) + "\\n").encode()
     fd = os.open(p / "admission-trace", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         assert os.write(fd, data) == len(data)
@@ -78,7 +78,35 @@ def traced_peer_allowed(client, uid):
                 if monotonic() >= deadline:
                     raise TimeoutError("test admission barrier expired")
                 sleep(0.01)
+    elif (p / "abort-before-connect").exists():
+        pid, _, _ = struct.unpack(
+            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+        )
+        record("drain-denied", pid, 0)
     return allowed
+
+# Observe the real bind without selecting a port or altering admission policy.
+# Only the retiring-worker case uses this extra candidate-port telemetry.
+class TracedUpstream(socket.socket):
+    def bind(self, address):
+        super().bind(address)
+        if ((p / "delay-reservation").exists()
+                or (p / "abort-before-connect").exists()):
+            port = self.getsockname()[1]
+            reserved = {int(line) for line in (p / "journal").read_bytes().splitlines()[1:]}
+            record("bound-reused" if port in reserved else "bound-new",
+                   pending_pid, 0, candidate_port=port)
+
+class AdmissionSocketView:
+    def __getattr__(self, name):
+        return getattr(socket, name)
+
+    def socket(self, family, kind):
+        if family == socket.AF_INET and kind == socket.SOCK_STREAM:
+            return TracedUpstream(family, kind)
+        return socket.socket(family, kind)
+
+admission.socket = AdmissionSocketView()
 
 def traced_relay(client, upstream, deadline):
     pid, _, _ = struct.unpack(
@@ -113,6 +141,16 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
 
     def traced_append(state, reservation, count):
         port = int(reservation)
+        # Pause after the kernel bind and duplicate-port check, before the
+        # actual witness append. A peer-identity pause alone cannot guarantee
+        # a unique source port will be selected.
+        if (p / "delay-reservation").exists():
+            record("reservation-paused", pending_pid, 0, candidate_port=port)
+            deadline = monotonic() + 10
+            while (p / "delay-reservation").exists():
+                if monotonic() >= deadline:
+                    raise TimeoutError("test reservation barrier expired")
+                sleep(0.01)
         record("reserve-start", pending_pid, port)
         original_append(state, reservation, count)
         record("reserve-committed", pending_pid, port)
@@ -486,7 +524,7 @@ def _exercise_retiring_service(
     repo, scratch, values, uid, gid, outbox, upstream, login, operator, binding,
     *, journal, header, observer, read_trace, drain_accept_queue,
 ):
-    """Pause actual installed-worker admission before reservation, then retire it.
+    """Pause the actual installed worker after unique bind, before witness append.
 
     This is the real owner/worker composition with CI-only gateway fault
     injection, not a systemd retirement attestation or permission to reuse slots.
@@ -510,7 +548,7 @@ def _exercise_retiring_service(
                 ),
             ))
 
-    marker = scratch / "delay-admission"
+    marker = scratch / "delay-reservation"
     abort = scratch / "abort-before-connect"
     with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
         deadline = monotonic() + 20
@@ -532,7 +570,7 @@ def _exercise_retiring_service(
                     trace = read_trace()
                     paused = [
                         i for i, row in enumerate(trace)
-                        if row["event"] == "paused" and row["pid"] == installed_pid
+                        if row["event"] == "reservation-paused" and row["pid"] == installed_pid
                     ]
                     if paused:
                         break
@@ -540,9 +578,13 @@ def _exercise_retiring_service(
                     sleep(0.02)
                 assert len(paused) == 1
                 pause_index = paused[0]
+                candidate = trace[pause_index]["candidate_port"]
                 before = journal.read_bytes()
-                # The admitted peer is the actual service child, still alive
-                # before the reservation. No helper peer creates this overlap.
+                assert candidate not in {
+                    int(line) for line in before[len(header):].splitlines()
+                }, trace
+                # The actual service child is alive; the unique kernel-bound
+                # port is held open but has not reached the witness append.
                 assert not select.select([pidfd], [], [], 0)[0]
                 upstream.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(
                     sql.Identifier(login),
@@ -562,7 +604,8 @@ def _exercise_retiring_service(
                 after = journal.read_bytes()
                 assert after.startswith(before)
                 ports = [int(line) for line in after[len(before):].splitlines()]
-                assert 1 <= len(ports) <= 2 and len(set(ports)) == len(ports)
+                assert 1 <= len(ports) <= 2 and len(set(ports)) == len(ports), read_trace()
+                assert ports[0] == candidate, read_trace()
                 deadline = monotonic() + 5
                 while True:
                     trace = read_trace()
@@ -571,9 +614,31 @@ def _exercise_retiring_service(
                         break
                     assert monotonic() < deadline, trace
                     sleep(0.05)
-                queued = [row["pid"] for row in trace[pause_index + 1:]
-                          if row["event"] == "accepted"]
-                assert [installed_pid, *queued] == [installed_pid] * len(ports), trace
+                tail = trace[pause_index + 1:]
+                drains = [i for i, row in enumerate(tail) if row["event"] == "drain-denied"]
+                assert len(drains) == 1, trace
+                accepted = [i for i, row in enumerate(tail) if row["event"] == "accepted"]
+                assert len(accepted) <= 1 and all(i < drains[0] for i in accepted), trace
+                # A queued peer can bind a previously journaled ephemeral port.
+                # That is a distinct, explicitly observed denial, not a lost
+                # reservation. Keep the first unique reservation mandatory.
+                for start in accepted:
+                    assert tail[start]["pid"] == installed_pid, trace
+                    bound = [row for row in tail[start:drains[0]]
+                             if row["event"] in {"bound-new", "bound-reused"}]
+                    assert len(bound) == 1 and bound[0]["pid"] == installed_pid, trace
+                    queued_port = bound[0]["candidate_port"]
+                    if bound[0]["event"] == "bound-new":
+                        assert ports[1:] == [queued_port], trace
+                    else:
+                        assert ports == [candidate] and queued_port in {
+                            int(line) for line in before[len(header):].splitlines()
+                        } | {candidate}, trace
+                if not accepted:
+                    assert ports == [candidate], trace
+                print("synthetic retirement reservation boundary:", {
+                    "candidate": candidate, "ports": ports, "trace": trace,
+                })
                 for port in ports:
                     assert [(row["event"], row["pid"]) for row in trace
                             if row["port"] == port] == [
