@@ -144,10 +144,10 @@ def test_case_colliding_logins_read_insert_and_reuse(restricted_outbox):
 
     schema_name, connect, roles = restricted_outbox
     with intents.alerts.connect(schema_name) as admin:
-        parents = dict(
-            (row["tenant_id"], row["event_id"])
+        parents = {
+            row["tenant_id"]: row["event_id"]
             for row in admin.execute("SELECT tenant_id, event_id FROM shadow_alert_intents")
-        )
+        }
         before = admin.execute(
             "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
         ).fetchall()
