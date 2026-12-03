@@ -11,7 +11,7 @@ outbox = intents.outbox
 
 
 @pytest.fixture
-def restricted_outbox(outbox):
+def restricted_outbox(outbox, request):
     import psycopg
     from psycopg import sql
     from psycopg.rows import dict_row
@@ -26,6 +26,13 @@ def restricted_outbox(outbox):
         "work_b": (f"gasha_work_b_{suffix}", "tenant-b", "materializer"),
         "peer_a": (f"gasha_peer_a_{suffix}", "tenant-a", "materializer"),
     }
+    if getattr(request, "param", False):
+        # PostgreSQL treats these as distinct logins, while a regrole text
+        # cast reparses the uppercase name as the lowercase identifier.
+        roles["work_a"] = (f"Gasha_Work_{suffix}", "tenant-a", "materializer")
+        roles["work_b"] = (f"gasha_work_{suffix}", "tenant-b", "materializer")
+        roles["score_a"] = (f"Gasha_Score_{suffix}", "tenant-a", "scorer")
+        roles["score_b"] = (f"gasha_score_{suffix}", "tenant-b", "scorer")
     password = uuid4().hex
     created = []
 
@@ -128,6 +135,61 @@ def test_outbox_login_reads_only_bound_tenant(restricted_outbox, key, tenant, fo
             db.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(other_role)))
         with pytest.raises(InsufficientPrivilege):
             db.execute("DELETE FROM shadow_outbox_role_bindings")
+
+
+@pytest.mark.parametrize("restricted_outbox", [True], indirect=True)
+def test_case_colliding_logins_read_insert_and_reuse(restricted_outbox):
+    from psycopg import sql
+    from psycopg.errors import InsufficientPrivilege
+
+    schema_name, connect, roles = restricted_outbox
+    with intents.alerts.connect(schema_name) as admin:
+        parents = dict(
+            (row["tenant_id"], row["event_id"])
+            for row in admin.execute("SELECT tenant_id, event_id FROM shadow_alert_intents")
+        )
+        before = admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall()
+        audit_before = intents.count(admin, "security_audit_events")
+    for lane in ("score", "work"):
+        for suffix, other in (("a", "b"), ("b", "a")):
+            key, foreign_key = f"{lane}_{suffix}", f"{lane}_{other}"
+            role, tenant, _ = roles[key]
+            foreign_role, foreign, _ = roles[foreign_key]
+            with connect(key) as db:
+                assert db.execute("SELECT session_user AS login").fetchone()["login"] == role
+                for table in (
+                    "shadow_outbox_role_bindings", "shadow_alert_intents", "shadow_alert_delivery",
+                ):
+                    query = sql.SQL("SELECT tenant_id FROM {}").format(sql.Identifier(table))
+                    assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
+                    db.execute("SELECT set_config('gasha.tenant_id', %s, false)", (foreign,))
+                    assert db.execute(query).fetchall() == [{"tenant_id": tenant}]
+                with pytest.raises(InsufficientPrivilege):
+                    db.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(foreign_role)))
+                with pytest.raises(InsufficientPrivilege):
+                    db.execute(
+                        "INSERT INTO shadow_alert_delivery (tenant_id, event_id, state) "
+                        "VALUES (%s, %s, 'pending')",
+                        (foreign, parents[foreign]),
+                    )
+    with connect("work_a") as worker:
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "DELETE FROM shadow_outbox_role_bindings "
+                "WHERE role_oid = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+                (roles["work_a"][0],),
+            )
+        assert worker.execute("SELECT tenant_id FROM shadow_alert_delivery").fetchall() == []
+        assert worker.execute("SELECT tenant_id FROM shadow_outbox_role_bindings").fetchall() == []
+    with intents.alerts.connect(schema_name) as admin:
+        assert admin.execute(
+            "SELECT * FROM shadow_alert_delivery ORDER BY tenant_id"
+        ).fetchall() == before
+        assert intents.count(admin, "security_audit_events") == audit_before
+        assert intents.count(admin, "evaluation_alerts") == 0
+        assert intents.count(admin, "analyst_case_events") == 0
 
 
 def test_outbox_lane_privileges_and_cross_tenant_mutation(restricted_outbox):
@@ -329,6 +391,7 @@ def test_claim_default_deny_and_misgranted_scorer(claim_outbox):
         ).fetchall() == before
 
 
+@pytest.mark.parametrize("restricted_outbox", [False, True], indirect=True)
 def test_claim_pinned_policy_and_session_tenant(claim_outbox):
     from psycopg.errors import InvalidParameterValue
 
