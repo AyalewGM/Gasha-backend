@@ -3384,6 +3384,12 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
                 for table in (*canonical, *effects)
             }
 
+    def registered_sessions():
+        with intents.alerts.connect(schema_name) as admin:
+            return admin.execute(
+                "SELECT to_jsonb(m) AS row FROM shadow_materializer_sessions m ORDER BY to_jsonb(m)"
+            ).fetchall()
+
     def args(key, claim):
         return (*retry_args(claim), *auth[key])
 
@@ -3400,9 +3406,12 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
             for statement in (complete, recover):
                 with pytest.raises(InsufficientPrivilege, match="previously registered"):
                     db.execute(statement, args(key, claims[key]))
+            registry_before = registered_sessions()
             with pytest.raises(InsufficientPrivilege):
                 db.execute(register, (bindings[foreign],))
+            assert registered_sessions() == registry_before
             assert db.execute(register, (bindings[key],)).fetchone()["epoch"] == bindings[key]
+            assert len(registered_sessions()) == len(registry_before) + 1
         for key, foreign in (("work_a", "work_b"), ("work_b", "work_a")):
             db = sessions[key]
             for statement in (complete, recover):
@@ -3467,12 +3476,14 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
                    AND s.result = 'allowed'""",
                 (tenant, bindings[key], auth[key][0], sha256(tenant.encode()).hexdigest()),
             ).fetchone()["n"] == 1
-            with pytest.raises(ObjectNotInPrerequisiteState, match="fence materializer login"):
-                with admin.transaction():
-                    admin.execute(
-                        "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s",
-                        (bindings[key],),
-                    )
+            with (
+                pytest.raises(ObjectNotInPrerequisiteState, match="fence materializer login"),
+                admin.transaction(),
+            ):
+                admin.execute(
+                    "DELETE FROM shadow_outbox_role_bindings WHERE binding_id = %s",
+                    (bindings[key],),
+                )
             admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(roles[key][0])))
             admin.commit()
             deadline = monotonic() + 5
@@ -3491,11 +3502,13 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
                 (bindings[key],),
             )
             admin.commit()
-            with pytest.raises(ObjectNotInPrerequisiteState, match="fresh login identity"):
-                with admin.transaction():
-                    admin.execute(
-                        """INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)
-                           SELECT oid, %s, 'materializer' FROM pg_roles WHERE rolname = %s""",
-                        (tenant, roles[key][0]),
-                    )
+            with (
+                pytest.raises(ObjectNotInPrerequisiteState, match="fresh login identity"),
+                admin.transaction(),
+            ):
+                admin.execute(
+                    """INSERT INTO shadow_outbox_role_bindings (role_oid, tenant_id, lane)
+                       SELECT oid, %s, 'materializer' FROM pg_roles WHERE rolname = %s""",
+                    (tenant, roles[key][0]),
+                )
     assert snapshot() == delivered
