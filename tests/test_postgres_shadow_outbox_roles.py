@@ -3517,13 +3517,14 @@ def test_colliding_registered_logins_recover_complete_and_retire(claim_outbox):
 
 @pytest.mark.parametrize("restricted_outbox", [True], indirect=True)
 @pytest.mark.parametrize("owner_key, foreign_key", [("work_a", "work_b"), ("work_b", "work_a")])
-def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, foreign_key):
-    """Registered recovery may reap only its own expired final intent."""
+@pytest.mark.parametrize("terminal", ["expired", "live"])
+def test_registered_collision_terminal_recovery(claim_outbox, owner_key, foreign_key, terminal):
+    """Registered recovery may terminate only its own fenced final intent."""
     from dataclasses import replace
     from hashlib import sha256
 
     from psycopg import sql
-    from psycopg.errors import InsufficientPrivilege
+    from psycopg.errors import CheckViolation, InsufficientPrivilege, ObjectNotInPrerequisiteState
 
     schema_name, connect, roles = claim_outbox
     tenant = roles[owner_key][1]
@@ -3534,7 +3535,7 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
         )
         for key in (owner_key, foreign_key)
     }
-    recover = "SELECT shadow_recover_delivery(NULL,NULL,%s,%s,%s,%s,%s) AS recovered"
+    recover = "SELECT shadow_recover_delivery(%s,%s,%s,%s,%s,%s,%s) AS recovered"
     register = "SELECT shadow_register_materializer_session(%s) AS epoch"
     with intents.alerts.connect(schema_name) as admin:
         # Retire the spare fixture binding before installing the admission
@@ -3581,15 +3582,23 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                               "security_audit_events", "shadow_materializer_sessions")
             }
 
-    def args(key):
+    def args(key, claim):
         principal = principals[key]
-        return (*claim_args()[:3], principal.audit_actor,
+        fence = (None, None) if terminal == "expired" else (claim["event_id"], claim["lease_token"])
+        return (*fence, *claim_args()[:3], principal.audit_actor,
                 sha256(principal.credential_ref.encode()).hexdigest())
+
+    def no_eligible_recovery(db, key, claim):
+        if terminal == "expired":
+            assert db.execute(recover, args(key, claim)).fetchone()["recovered"] is False
+        else:
+            with pytest.raises(ObjectNotInPrerequisiteState, match="recovery fence lost"):
+                db.execute(recover, args(key, claim))
 
     with connect(owner_key) as owner, connect(foreign_key) as foreign, connect("peer_a") as unbound:
         event_id = None
         for attempt in range(1, 4):
-            claim = owner.execute(CLAIM_SQL, claim_args()).fetchone()
+            claim = owner.execute(CLAIM_SQL, (*claim_args()[:3], 300)).fetchone()
             assert claim is not None
             if event_id is None:
                 event_id = claim["event_id"]
@@ -3599,25 +3608,26 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                     "SELECT attempts FROM shadow_alert_delivery WHERE tenant_id = %s",
                     (tenant,),
                 ).fetchone()["attempts"] == attempt
-                admin.execute(
-                    "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
-                    " WHERE tenant_id = %s",
-                    (tenant,),
-                )
+                if attempt < 3 or terminal == "expired":
+                    admin.execute(
+                        "UPDATE shadow_alert_delivery SET leased_until = clock_timestamp() - interval '1s'"
+                        " WHERE tenant_id = %s",
+                        (tenant,),
+                    )
 
         before = snapshot()
         with pytest.raises(InsufficientPrivilege, match="bound materializer login"):
-            unbound.execute(recover, args(owner_key))
+            unbound.execute(recover, args(owner_key, claim))
         with pytest.raises(InsufficientPrivilege, match="previously registered"):
-            owner.execute(recover, args(owner_key))
+            owner.execute(recover, args(owner_key, claim))
         assert snapshot() == before
 
         assert owner.execute(register, (bindings[owner_key],)).fetchone()["epoch"] == bindings[owner_key]
         assert foreign.execute(register, (bindings[foreign_key],)).fetchone()["epoch"] == bindings[foreign_key]
         before = snapshot()
-        assert foreign.execute(recover, args(foreign_key)).fetchone()["recovered"] is False
+        no_eligible_recovery(foreign, foreign_key, claim)
         with pytest.raises(InsufficientPrivilege, match="credential binding denied"):
-            foreign.execute(recover, args(owner_key))
+            foreign.execute(recover, args(owner_key, claim))
         assert snapshot() == before
         with intents.alerts.connect(schema_name) as admin:
             admin.execute(
@@ -3626,7 +3636,7 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                 (bindings[owner_key],),
             )
         with pytest.raises(InsufficientPrivilege, match="credential binding denied"):
-            owner.execute(recover, args(owner_key))
+            owner.execute(recover, args(owner_key, claim))
         assert snapshot() == before
         with intents.alerts.connect(schema_name) as admin:
             admin.execute(
@@ -3634,7 +3644,23 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                 (principals[owner_key].expires_at, bindings[owner_key]),
             )
 
-        assert owner.execute(recover, args(owner_key)).fetchone()["recovered"] is True
+        # A terminal audit outage must roll back the state transition in both modes.
+        with intents.alerts.connect(schema_name) as admin:
+            admin.execute(
+                "ALTER TABLE security_audit_events ADD CONSTRAINT collision_terminal_audit_outage "
+                "CHECK (action <> 'alert.dead_letter') NOT VALID"
+            )
+        try:
+            with pytest.raises(CheckViolation):
+                owner.execute(recover, args(owner_key, claim))
+            assert snapshot() == before
+        finally:
+            with intents.alerts.connect(schema_name) as admin:
+                admin.execute(
+                    "ALTER TABLE security_audit_events DROP CONSTRAINT collision_terminal_audit_outage"
+                )
+        reason = "lease_expired" if terminal == "expired" else "materialization_failed"
+        assert owner.execute(recover, args(owner_key, claim)).fetchone()["recovered"] is True
         after = snapshot()
         assert all(after[t] == before[t] for t in (*immutable, "shadow_materializer_sessions"))
         expected = []
@@ -3642,7 +3668,7 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
             row = record["row"]
             if row["tenant_id"] == tenant:
                 row = {
-                    **row, "state": "dead_letter", "failure_category": "lease_expired",
+                    **row, "state": "dead_letter", "failure_category": reason,
                     "lease_token": None, "lease_owner_binding_id": None, "leased_until": None,
                 }
             expected.append({"row": row})
@@ -3655,7 +3681,7 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                 "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
             ).fetchone()
             assert audit["result"] == "allowed"
-            assert audit["reason"] == "lease_expired"
+            assert audit["reason"] == reason
             assert audit["tenant_ref"] == sha256(tenant.encode()).hexdigest()
             assert audit["actor_ref"] == sha256(
                 f'["gasha-db-binding-v1", "{bindings[owner_key]}"]'.encode()
@@ -3664,6 +3690,6 @@ def test_registered_collision_expired_final_recovery(claim_outbox, owner_key, fo
                 f'["gasha-db-terminal-event-v1", "{tenant}", "{event_id}"]'.encode()
             ).hexdigest()
             assert audit["context_ref"] == claim_args()[2]
-        assert owner.execute(recover, args(owner_key)).fetchone()["recovered"] is False
-        assert foreign.execute(recover, args(foreign_key)).fetchone()["recovered"] is False
+        no_eligible_recovery(owner, owner_key, claim)
+        no_eligible_recovery(foreign, foreign_key, claim)
         assert snapshot() == after
