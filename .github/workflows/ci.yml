@@ -183,9 +183,10 @@ jobs:
           from xml.etree import ElementTree
           root = ElementTree.parse(sys.argv[1]).getroot()
           cases = list(root.iter("testcase"))
-          assert len(cases) == 5
+          assert len(cases) == 6
+          assert any(c.attrib.get("name") == "test_wait_for_worker_drains_after_sigterm" for c in cases)
           assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
-          print("Fixed synthetic worker service: five executed tests, zero skips/failures")
+          print("Fixed synthetic worker service: six executed tests, zero skips/failures")
           PY
       - name: Provision disposable PostgreSQL TLS identity
         env:
