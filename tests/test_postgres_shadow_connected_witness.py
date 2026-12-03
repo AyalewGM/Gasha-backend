@@ -482,9 +482,133 @@ def _exercise_installed_service(
         return int(worker.read_text())
 
 
+def _exercise_retiring_service(
+    repo, scratch, values, uid, gid, outbox, upstream, login, operator, binding,
+    *, journal, header, observer, read_trace, drain_accept_queue,
+):
+    """Pause actual installed-worker admission before reservation, then retire it.
+
+    This is the real owner/worker composition with CI-only gateway fault
+    injection, not a systemd retirement attestation or permission to reuse slots.
+    """
+    from psycopg import sql
+
+    def effects():
+        with intents.alerts.connect(outbox) as check:
+            return tuple(check.execute(query).fetchall() for query in (
+                "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                "ORDER BY to_jsonb(d)::text",
+                "SELECT to_jsonb(r) AS row FROM shadow_delivery_receipts r "
+                "ORDER BY to_jsonb(r)::text",
+                "SELECT to_jsonb(s) AS row FROM security_audit_events s "
+                "WHERE action = 'alert.generate' ORDER BY to_jsonb(s)::text",
+            ))
+
+    marker = scratch / "delay-admission"
+    abort = scratch / "abort-before-connect"
+    with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
+        deadline = monotonic() + 20
+        while True:
+            with intents.alerts.connect(outbox) as check:
+                if intents.count(check, "shadow_delivery_receipts") == 2:
+                    break
+            assert parent.poll() is None and monotonic() < deadline
+            sleep(0.05)
+        assert owner.read_text().isdecimal() and worker.read_text().isdecimal()
+        installed_pid = int(worker.read_text())
+        pidfd = os.pidfd_open(installed_pid)
+        try:
+            snapshot = effects()
+            marker.touch()
+            try:
+                deadline = monotonic() + 5
+                while True:
+                    trace = read_trace()
+                    paused = [
+                        i for i, row in enumerate(trace)
+                        if row["event"] == "paused" and row["pid"] == installed_pid
+                    ]
+                    if paused:
+                        break
+                    assert parent.poll() is None and monotonic() < deadline, trace
+                    sleep(0.02)
+                assert len(paused) == 1
+                pause_index = paused[0]
+                before = journal.read_bytes()
+                # The admitted peer is the actual service child, still alive
+                # before the reservation. No helper peer creates this overlap.
+                assert not select.select([pidfd], [], [], 0)[0]
+                upstream.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(
+                    sql.Identifier(login),
+                ))
+                assert upstream.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (login,),
+                ).fetchone() == (False,)
+                _root("kill", "-KILL", int(owner.read_text()))
+                assert parent.wait(timeout=5) != 0
+                assert select.select([pidfd], [], [], 3)[0]
+                assert journal.read_bytes() == before
+                # Release only after owner and worker exit, with each queued
+                # attempt forced to abort after reservation but before TCP SYN.
+                abort.touch()
+                marker.unlink()
+                drain_accept_queue()
+                after = journal.read_bytes()
+                assert after.startswith(before)
+                ports = [int(line) for line in after[len(before):].splitlines()]
+                assert 1 <= len(ports) <= 2 and len(set(ports)) == len(ports)
+                deadline = monotonic() + 5
+                while True:
+                    trace = read_trace()
+                    ends = {row["port"] for row in trace if row["event"] == "end"}
+                    if set(ports) <= ends:
+                        break
+                    assert monotonic() < deadline, trace
+                    sleep(0.05)
+                queued = [row["pid"] for row in trace[pause_index + 1:]
+                          if row["event"] == "accepted"]
+                assert [installed_pid, *queued] == [installed_pid] * len(ports), trace
+                for port in ports:
+                    assert [(row["event"], row["pid"]) for row in trace
+                            if row["port"] == port] == [
+                        ("reserve-start", installed_pid), ("reserve-committed", installed_pid),
+                        ("start", installed_pid), ("aborted-before-connect", installed_pid),
+                        ("end", installed_pid),
+                    ], trace
+                prefixes = [header]
+                for line in after[len(header):].splitlines(keepends=True):
+                    prefixes.append(prefixes[-1] + line)
+                assert observer.execute(
+                    "SELECT reservation_count, journal_sha256 "
+                    "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                ).fetchall() == [
+                    (count, sha256(prefix).hexdigest())
+                    for count, prefix in enumerate(prefixes)
+                ]
+                assert journal.read_bytes() == after
+                # No server connection was opened for the aborted ports.
+                # Drain any older registered connections through scoped authority.
+                operator.execute(
+                    "SELECT * FROM shadow_run_scoped_watchdog(%s, %s)", (binding, 30),
+                ).fetchall()
+                deadline = monotonic() + 5
+                while upstream.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+                ).fetchone() != (0,):
+                    assert monotonic() < deadline
+                    sleep(0.05)
+                assert effects() == snapshot
+            finally:
+                marker.unlink(missing_ok=True)
+                abort.unlink(missing_ok=True)
+        finally:
+            os.close(pidfd)
+    return installed_pid
+
+
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "installed-service", "installed-revocation",
-             "installed-revocation-delayed"],
+             "installed-revocation-delayed", "installed-revocation-retiring"],
 )
 def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_scoring(
     claim_outbox, mode,
@@ -755,10 +879,18 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 _scoped_revocation_operator(outbox, upstream, binding) as operator,
                                 connect("work_b") as foreign,
                             ):
-                                installed_pid = _exercise_installed_service(
-                                    root, p, delivery_config, uid, gid, outbox, upstream,
-                                    delivery_login, revocation=(operator, binding, foreign_binding),
-                                )
+                                if mode == "installed-revocation-retiring":
+                                    installed_pid = _exercise_retiring_service(
+                                        root, p, delivery_config, uid, gid, outbox, upstream,
+                                        delivery_login, operator, binding, journal=journal,
+                                        header=header, observer=observer, read_trace=read_trace,
+                                        drain_accept_queue=drain_accept_queue,
+                                    )
+                                else:
+                                    installed_pid = _exercise_installed_service(
+                                        root, p, delivery_config, uid, gid, outbox, upstream,
+                                        delivery_login, revocation=(operator, binding, foreign_binding),
+                                    )
                                 assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
                             # Re-attempt the exact old login over the witnessed route.
                             # Admission must reserve a slot, but PostgreSQL must deny it.
