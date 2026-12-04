@@ -372,7 +372,7 @@ def _root(*args):
 
 
 @contextmanager
-def _installed_service(repo, scratch, values, uid, gid):
+def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
     """Disposable owner-staged paths; exercise real launcher, worker and supervisor.
 
     The CI operator remains the fixture identity issuer. The base interpreter
@@ -380,6 +380,9 @@ def _installed_service(repo, scratch, values, uid, gid):
     """
     staged = Path(_root("mktemp", "-d", "/run/gasha-connected-service-XXXXXX").decode().strip())
     child = None
+    unit_path = None
+    unit_name = staged.name + ".service"
+    runtime_name = staged.name + "-runtime"
     owner_pid = staged / "owner.pid"
     worker_pid = staged / "worker.pid"
     try:
@@ -417,7 +420,7 @@ def _installed_service(repo, scratch, values, uid, gid):
         ca = scratch / "upstream.crt"
         config = {
             "_ENTRY": entry, "_NAMESPACE": staged / "namespace.sh",
-            "_PYTHON": interpreter, "_RUN": staged / "run",
+            "_PYTHON": interpreter, "_RUN": Path("/run") / runtime_name if systemd else staged / "run",
             "_MARKER": marker, "_PROVIDER": provider,
         }
         # Same real service main in both parent and child. Only disposable
@@ -499,12 +502,41 @@ def configuration():
         assert unauthorized.returncode == 78
         assert worker_pid.read_text() == ""
         assert (scratch / "journal").read_bytes() == before
+        if systemd:
+            # Preserve the actual service's stop/cgroup and sandbox directives;
+            # change only disposable install, marker and runtime paths.
+            template = (repo / "deploy/systemd/gasha-shadow-worker.service").read_text()
+            for original, replacement in (
+                ("ConditionPathExists=/etc/gasha/shadow-worker/synthetic-enabled",
+                 f"ConditionPathExists={marker}"),
+                ("ExecStart=/usr/bin/python3 -I -S /opt/gasha-shadow/scripts/shadow_worker_service.py",
+                 "ExecStart=" + " ".join(command)),
+                ("RuntimeDirectory=gasha-shadow-worker", f"RuntimeDirectory={runtime_name}"),
+                ("ReadOnlyPaths=/opt/gasha-shadow", f"ReadOnlyPaths={staged}"),
+            ):
+                assert template.count(original) == 1
+                template = template.replace(original, replacement)
+            unit_path = Path("/run/systemd/system") / unit_name
+            with NamedTemporaryFile(mode="w", dir=scratch) as unit_source:
+                unit_source.write(template)
+                unit_source.flush()
+                _root("install", "-m", "0644", unit_source.name, unit_path)
+            _root("systemctl", "daemon-reload")
+            _root("systemctl", "start", unit_name)
+            yield unit_name, owner_pid, worker_pid
+            return
         child = subprocess.Popen(
             ["sudo", "-n", *command], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         yield child, owner_pid, worker_pid
     finally:
+        if unit_path is not None:
+            try:
+                _root("systemctl", "stop", unit_name)
+            finally:
+                _root("rm", "-f", "--", unit_path)
+                _root("systemctl", "daemon-reload")
         if child is not None and child.poll() is None:
             if owner_pid.read_text().isdecimal():
                 _root("kill", "-KILL", int(owner_pid.read_text()))
@@ -633,6 +665,124 @@ def _exercise_installed_service(
         finally:
             os.close(pidfd)
         return int(worker.read_text())
+
+
+def _unit_property(unit, name):
+    return _root("systemctl", "show", "--value", "--property", name, unit).decode().strip()
+
+
+@contextmanager
+def _connected_scratch(systemd):
+    # PrivateTmp hides the runner's /tmp. Stage the fixture under /run
+    # instead of weakening the service's sandbox directives.
+    if not systemd:
+        with TemporaryDirectory(prefix="gasha-connected-", dir="/tmp") as scratch:
+            yield scratch
+        return
+    scratch = _root("mktemp", "-d", "/run/gasha-connected-data-XXXXXX").decode().strip()
+    try:
+        _root("chown", f"{os.getuid()}:{os.getgid()}", scratch)
+        yield scratch
+    finally:
+        _root("rm", "-rf", "--", scratch)
+
+
+def _exercise_systemd_graceful_service(
+    repo, scratch, values, uid, gid, outbox, upstream, login,
+):
+    """Actual systemd ordinary stop during a qualified effect, then restart."""
+    def wait_receipts(expected):
+        deadline = monotonic() + 20
+        while True:
+            with intents.alerts.connect(outbox) as check:
+                if intents.count(check, "shadow_delivery_receipts") == expected:
+                    return
+            assert monotonic() < deadline, "qualified delivery did not commit"
+            sleep(0.05)
+
+    with intents.alerts.connect(outbox) as blocker:
+        # SHARE permits reads and claim, but blocks the atomic audit insert.
+        blocker.execute("LOCK TABLE security_audit_events IN SHARE MODE")
+        blocker_pid = blocker.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        with _installed_service(repo, scratch, values, uid, gid, systemd=True) as (
+            unit, owner, worker,
+        ):
+            deadline = monotonic() + 20
+            while True:
+                blocked = upstream.execute(
+                    "SELECT pid FROM pg_stat_activity WHERE usename = %s "
+                    "AND query LIKE '%%shadow_complete_claimed_alert%%' "
+                    "AND %s = ANY(pg_blocking_pids(pid))", (login, blocker_pid),
+                ).fetchall()
+                if blocked and owner.read_text().isdecimal() and worker.read_text().isdecimal():
+                    break
+                assert _unit_property(unit, "ActiveState") == "active"
+                assert monotonic() < deadline, "no qualified effect blocked on audit insert"
+                sleep(0.05)
+            assert len(blocked) == 1
+            with intents.alerts.connect(outbox) as check:
+                assert intents.count(check, "shadow_delivery_receipts") == 0
+                assert intents.count(check, "evaluation_alerts") == 0
+                assert intents.count(check, "analyst_case_events") == 0
+                assert check.execute(
+                    "SELECT count(*) AS n FROM shadow_alert_delivery "
+                    "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
+                    "AND lease_token IS NOT NULL AND attempts = 1"
+                ).fetchone()["n"] == 1
+            owner_id, worker_id = int(owner.read_text()), int(worker.read_text())
+            assert int(_unit_property(unit, "MainPID")) == owner_id
+            assert _unit_property(unit, "KillMode") == "mixed"
+            assert _unit_property(unit, "TimeoutStopUSec") == "45s"
+            owner_fd = os.pidfd_open(owner_id)
+            worker_fd = os.pidfd_open(worker_id)
+            try:
+                _root("systemctl", "stop", "--no-block", unit)
+                deadline = monotonic() + 2
+                while _unit_property(unit, "ActiveState") != "deactivating":
+                    assert monotonic() < deadline
+                    sleep(0.02)
+                # Allow the bounded signal relay to stop future polling.
+                sleep(0.4)
+                assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                assert upstream.execute(
+                    "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
+                ).fetchone() == (True,)
+                blocker.commit()
+                assert select.select([owner_fd], [], [], 10)[0]
+                assert select.select([worker_fd], [], [], 5)[0]
+            finally:
+                os.close(worker_fd)
+                os.close(owner_fd)
+            deadline = monotonic() + 5
+            while _unit_property(unit, "ActiveState") == "deactivating":
+                assert monotonic() < deadline
+                sleep(0.05)
+            assert _unit_property(unit, "ActiveState") == "inactive"
+            assert _unit_property(unit, "Result") == "success"
+            wait_receipts(1)
+            with intents.alerts.connect(outbox) as check:
+                assert intents.count(check, "evaluation_alerts") == 1
+                assert intents.count(check, "analyst_case_events") == 1
+                assert check.execute(
+                    "SELECT count(*) AS n FROM shadow_alert_delivery "
+                    "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
+                    "AND attempts = 0 AND lease_token IS NULL"
+                ).fetchone()["n"] == 1
+            deadline = monotonic() + 5
+            while upstream.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+            ).fetchone() != (0,):
+                assert monotonic() < deadline
+                sleep(0.05)
+            print("synthetic systemd ordinary stop: one committed effect; one unclaimed intent")
+    # A separate owner invocation reconciles the remaining intent through
+    # the same witnessed route; outer assertions require one deduped case.
+    with _installed_service(repo, scratch, values, uid, gid, systemd=True) as (
+        unit, _, _,
+    ):
+        wait_receipts(2)
+        _root("systemctl", "stop", unit)
+        assert _unit_property(unit, "Result") == "success"
 
 
 def _exercise_retiring_service(
@@ -1560,7 +1710,7 @@ def _exercise_concurrent_terminal_outcomes(
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
-             "installed-service", "installed-revocation",
+             "installed-service", "installed-systemd-graceful", "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
               "installed-revocation-late-upstream",
              "installed-revocation-cancelled", "installed-revocation-cancelled-repeat"],
@@ -1575,6 +1725,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     crash = mode in ("restricted-witness-crash", "restricted-journal-crash",
                      "restricted-journal-crash-nonexhausted")
     installed = not mode.startswith("restricted")
+    systemd = mode == "installed-systemd-graceful"
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
     late_upstream = mode == "installed-revocation-late-upstream"
@@ -1631,7 +1782,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     )
     uid, gid = 62002, os.getgid()
     assert os.getuid() != uid
-    with TemporaryDirectory(prefix="gasha-connected-", dir="/tmp") as scratch:
+    with _connected_scratch(systemd) as scratch:
         p = Path(scratch)
         p.chmod(0o755)
         ca, key = p / "witness.crt", p / "witness.key"
@@ -1985,6 +2136,11 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 (count, sha256(prefix).hexdigest())
                                 for count, prefix in enumerate(prefixes)
                             ], diagnostic
+                        elif systemd:
+                            _exercise_systemd_graceful_service(
+                                root, p, delivery_config, uid, gid, outbox, upstream,
+                                delivery_login,
+                            )
                         elif installed:
                             _exercise_installed_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
