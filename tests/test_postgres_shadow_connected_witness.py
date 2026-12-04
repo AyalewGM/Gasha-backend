@@ -65,6 +65,9 @@ def _server_attempt_records(logs, prefix, source, port, login):
             kind = "authorization-log"
         elif level == "FATAL" and detail == f'role "{login}" is not permitted to log in':
             kind = "login-denied"
+        elif (level == "LOG" and state == "08006"
+              and detail == "could not receive data from client: Connection reset by peer"):
+            kind = "peer-reset"
         else:
             # Keep unknown or wrong-role evidence without retaining raw text.
             kind = "unclassified"
@@ -81,11 +84,15 @@ def _check_server_startup(records, *, outcome, complete):
         "denied": [("00000", "received"), ("00000", "authenticated"),
                    ("00000", "authorization-log"), ("28000", "login-denied")],
     }[outcome]
+    sequences = [expected]
+    if outcome == "allowed":
+        # Only the separately proven SQL-ready control, after worker and relay
+        # exit, may end with this precise transport diagnostic.
+        sequences.append([*expected, ("08006", "peer-reset")])
     assert len({pid for pid, _, _ in records}) <= 1, records
     actual = [(state, kind) for _, state, kind in records]
-    assert actual == (expected if complete else expected[:len(actual)]), (
-        "unexpected startup sequence", records
-    )
+    assert any(actual == (sequence if complete else sequence[:len(actual)])
+               for sequence in sequences), ("unexpected startup sequence", records)
 
 
 @contextmanager
@@ -151,7 +158,7 @@ def _server_connection_evidence(upstream, container, *, enabled):
                     _check_server_startup(final, outcome=outcome, complete=False)
                     previous_records = final
                     required = 4 if denied else (3 if admitted_pid is not None else 1)
-                    if len(final) == required:
+                    if len(final) >= required:
                         _check_server_startup(final, outcome=outcome, complete=True)
                         if admitted_pid is not None:
                             # Real SQL-ready connection, already proven by the
@@ -476,7 +483,10 @@ try:
             row = db.execute("SELECT session_user, "
                 "(SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid())").fetchone()
             assert row == (sys.argv[6], True)
-            print(db.info.backend_pid, flush=True)
+            if sys.argv[7] == "allowed-observed":
+                print(db.info.backend_pid, os.getpid(), flush=True)
+            else:
+                print(db.info.backend_pid, flush=True)
             sys.stdin.readline()
 except psycopg.OperationalError as exc:
     if sys.argv[7] == "revoked":
@@ -2151,6 +2161,69 @@ def test_server_startup_denial_rejects_ambiguous_evidence(damage):
         _check_server_startup(records, outcome="denied", complete=True)
 
 
+
+@pytest.mark.parametrize("terminal", ["clean", "reset"])
+def test_server_allowed_teardown(terminal):
+    prefix, lines = _startup_fixture_logs()
+    lines.pop()
+    if terminal == "reset":
+        lines.append(f"{prefix} 101 172.18.0.1(42001) 08006 LOG:  "
+                     "could not receive data from client: Connection reset by peer")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    for count in range(len(records) + 1):
+        _check_server_startup(records[:count], outcome="allowed", complete=False)
+    _check_server_startup(records, outcome="allowed", complete=True)
+    for outcome in ("denied", "dead"):
+        with pytest.raises(AssertionError):
+            _check_server_startup(records, outcome=outcome, complete=True)
+
+
+@pytest.mark.parametrize("damage", [
+    "generic-08006", "wrong-state", "wrong-level", "wrong-pid", "wrong-role",
+    "duplicate", "reordered", "missing-auth", "extra", "denial-reset",
+])
+def test_server_allowed_teardown_rejects_ambiguous_evidence(damage):
+    prefix, lines = _startup_fixture_logs()
+    denial = lines.pop()
+    reset = (f"{prefix} 101 172.18.0.1(42001) 08006 LOG:  "
+             "could not receive data from client: Connection reset by peer")
+    lines.append(reset)
+    if damage == "generic-08006":
+        lines[-1] = reset.replace("Connection reset by peer", "unexpected transport failure")
+    elif damage == "wrong-state":
+        lines[-1] = reset.replace("08006", "00000")
+    elif damage == "wrong-level":
+        lines[-1] = reset.replace("LOG:", "FATAL:")
+    elif damage == "wrong-pid":
+        lines[-1] = reset.replace(" 101 ", " 102 ")
+    elif damage == "wrong-role":
+        lines[2] = lines[2].replace("user=fixture ", "user=other ")
+    elif damage == "duplicate":
+        lines.append(reset)
+    elif damage == "reordered":
+        lines[-2], lines[-1] = lines[-1], lines[-2]
+    elif damage == "missing-auth":
+        lines.pop(1)
+    elif damage == "extra":
+        lines.append(reset.replace("Connection reset by peer", "unknown"))
+    else:
+        lines.insert(-1, denial)
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    for outcome in ("allowed", "denied", "dead"):
+        with pytest.raises(AssertionError):
+            _check_server_startup(records, outcome=outcome, complete=True)
+
+
+def test_server_reset_on_foreign_tuple_is_not_attributed():
+    prefix, lines = _startup_fixture_logs()
+    lines.pop()
+    lines.append(f"{prefix} 101 172.18.0.1(42002) 08006 LOG:  "
+                 "could not receive data from client: Connection reset by peer")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    assert len(records) == 3 and all(kind != "peer-reset" for _, _, kind in records)
+    _check_server_startup(records, outcome="allowed", complete=True)
+
+
 def _trace_record(attempt=1):
     return (json.dumps({
         "event": "cancel-peer-accepted", "pid": 10, "port": 0, "attempt": attempt,
@@ -2754,10 +2827,16 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 read_trace, drain_accept_queue, worker_password,
                             )
                             return
-                        with _process([*worker_args, "allowed"]) as worker:
+                        with _process([
+                            *worker_args, "allowed-observed" if late_upstream else "allowed",
+                        ]) as worker:
                             worker.stdin.write(worker_password + "\n")
                             worker.stdin.flush()
-                            pid = int(_line(worker))
+                            ready = _line(worker).split()
+                            assert len(ready) == (2 if late_upstream else 1)
+                            assert all(value.isdecimal() for value in ready)
+                            pid = int(ready[0])
+                            healthy_peer_pid = int(ready[1]) if late_upstream else None
                             state = journal.read_bytes()
                             port = int(state[len(header):].strip())
                             assert upstream.execute(
@@ -2773,8 +2852,33 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             worker.stdin.flush()
                             assert worker.wait(timeout=10) == 0
                         if late_upstream:
-                            assert server_evidence is not None
+                            assert server_evidence is not None and healthy_peer_pid is not None
+                            # The SQL-ready control returned its kernel peer PID
+                            # and exited normally. Wait for this exact relay to
+                            # finish before interpreting any terminal diagnostic.
+                            drain_accept_queue()
+                            deadline = monotonic() + 5
+                            while True:
+                                events = [
+                                    (row["event"], row["pid"]) for row in read_trace()
+                                    if row["port"] == port
+                                ]
+                                if any(event == "end" for event, _ in events):
+                                    break
+                                assert monotonic() < deadline, events
+                                sleep(0.05)
+                            assert events == [
+                                (event, healthy_peer_pid) for event in (
+                                    "reserve-start", "reserve-committed", "start", "connected", "end",
+                                )
+                            ], events
                             server_evidence(source, port, worker_login, denied=False, admitted_pid=pid)
+                            assert journal.read_bytes() == state
+                            assert observer.execute(
+                                "SELECT reservation_count, journal_sha256 "
+                                "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                            ).fetchall() == [(0, sha256(header).hexdigest()),
+                                             (1, sha256(state).hexdigest())]
                         # The same real witness and private namespace now carry
                         # actual restricted materialization, not raw test SQL.
                         if revoked:
