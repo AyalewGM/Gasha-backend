@@ -121,6 +121,10 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --log-driver json-file
+          --log-opt mode=blocking
+          --log-opt max-size=-1
+          --log-opt max-file=1
           --health-cmd "pg_isready -U gasha_test -d gasha_test"
           --health-interval 5s
           --health-timeout 5s
