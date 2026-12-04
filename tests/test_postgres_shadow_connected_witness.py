@@ -132,10 +132,12 @@ def _server_log_snapshot(stdout, stderr, prefix, source, port, login, database, 
 
 
 def _check_server_log_config(config):
-    """Require explicit blocking delivery and disabled rotation, not daemon defaults."""
+    """Require blocking delivery and no configured rotation (including inherited options)."""
+    # Moby enables rotation only when max-size is present and rejects nonpositive
+    # explicit values. Absence is the unlimited setting; inspect the merged config.
     assert config == {
         "Type": "json-file",
-        "Config": {"mode": "blocking", "max-size": "-1", "max-file": "1"},
+        "Config": {"mode": "blocking", "max-file": "1"},
     }, "server evidence requires pinned blocking, non-rotating json-file logs"
 
 
@@ -2169,7 +2171,7 @@ class _ConcurrentAdmissionTrace:
 
 def test_server_log_config_accepts_pinned_fixture():
     _check_server_log_config(json.loads(
-        '{"Type":"json-file","Config":{"mode":"blocking","max-size":"-1","max-file":"1"}}',
+        '{"Type":"json-file","Config":{"mode":"blocking","max-file":"1"}}',
     ))
 
 
@@ -2180,7 +2182,7 @@ def test_server_log_config_accepts_pinned_fixture():
 def test_server_log_config_rejects_unpinned_fixture(damage):
     config = {
         "Type": "json-file",
-        "Config": {"mode": "blocking", "max-size": "-1", "max-file": "1"},
+        "Config": {"mode": "blocking", "max-file": "1"},
     }
     if damage == "implicit":
         config["Config"] = {}
