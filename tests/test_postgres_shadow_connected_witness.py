@@ -923,6 +923,29 @@ def _exercise_retiring_service(
     return installed_pid
 
 
+def _wait_for_crash_trace(gate, read_trace, pid, terminal):
+    deadline = monotonic() + 10
+    trace_seen = False
+    previous = []
+    events = []
+    while True:
+        assert gate.poll() is None and monotonic() < deadline, (trace_seen, events)
+        try:
+            rows = read_trace()
+        except FileNotFoundError:
+            if trace_seen:
+                raise
+        else:
+            trace_seen = True
+            assert rows[:len(previous)] == previous, (previous, rows)
+            previous = rows
+            assert all(row["pid"] == pid for row in rows), rows
+            events = [row for row in rows if row["pid"] == pid]
+            if events and events[-1]["event"] == terminal:
+                return events
+        sleep(0.02)
+
+
 def _exercise_witness_crash(
     mode, scratch, gate, command, env, worker_args, journal, header,
     observer, upstream, worker_login, delivery_login, outbox,
@@ -969,13 +992,7 @@ def _exercise_witness_crash(
         with _process(args) as client:
             pid = int(_line(client))
             terminal = "journal-synced" if synced else "reserve-committed"
-            deadline = monotonic() + 10
-            while True:
-                events = [row for row in read_trace() if row["pid"] == pid]
-                if events and events[-1]["event"] == terminal:
-                    break
-                assert gate.poll() is None and monotonic() < deadline, events
-                sleep(0.02)
+            events = _wait_for_crash_trace(gate, read_trace, pid, terminal)
             expected_events = ["accepted", "reserve-start", "reserve-committed"]
             if synced:
                 expected_events.append("journal-synced")
@@ -1272,11 +1289,11 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             )
 
                         def read_trace():
-                            return [
-                                json.loads(line)
-                                for line in (p / "admission-trace").read_text().splitlines()
-                                if line
-                            ]
+                            raw = (p / "admission-trace").read_text()
+                            if crash:
+                                assert not raw or raw.endswith("\n"), "incomplete crash trace record"
+                                return [json.loads(line) for line in raw.splitlines()]
+                            return [json.loads(line) for line in raw.splitlines() if line]
 
                         drain_accept_queue()
                         assert journal.read_bytes() == header
