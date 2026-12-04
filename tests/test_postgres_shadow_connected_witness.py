@@ -445,7 +445,7 @@ def _read_fixture_pid(path, uid, gid):
 
 
 @contextmanager
-def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
+def _installed_service(repo, scratch, values, uid, gid, *, systemd=False, observe_reap=False):
     """Disposable owner-staged paths; exercise real launcher, worker and supervisor.
 
     The CI operator remains the fixture identity issuer. The base interpreter
@@ -496,6 +496,10 @@ def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
         _root("install", "-m", "0644", "/dev/null", owner_pid)
         owner_relay = evidence / "owner.relay"
         worker_stop = evidence / "worker.stop"
+        reap_repeat = evidence / "worker.reap-repeat"
+        assert not observe_reap or systemd
+        if observe_reap:
+            _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", reap_repeat)
         if systemd:
             _root("install", "-m", "0644", "/dev/null", owner_relay)
             _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", worker_stop)
@@ -571,6 +575,25 @@ def configuration():
             f"ca_file = {str(ca)!r}\nca_digest = {sha256(ca.read_bytes()).hexdigest()!r}\n"
             f"pid_file = {str(worker_pid)!r}\n"
         )
+        if observe_reap:
+            adapter += f"\nreap_repeat_path = {str(reap_repeat)!r}\n" + """
+# Observe committed reap calls; never substitute a recovery result.
+from gasha.cases.shadow_materializer_checkout import DedicatedMaterializerCheckout
+original_reap = DedicatedMaterializerCheckout.reap_once
+reap_seen = False
+repeat_seen = False
+def observed_reap(self):
+    global reap_seen, repeat_seen
+    result = original_reap(self)
+    if result is True:
+        assert not reap_seen
+        reap_seen = True
+    elif result is False and reap_seen and not repeat_seen:
+        publish_fixture_pid(reap_repeat_path, install_path, True)
+        repeat_seen = True
+    return result
+DedicatedMaterializerCheckout.reap_once = observed_reap
+"""
         for destination, contents, mode in (
             (entry, wrapper, "0444"), (provider, adapter, "0400"),
         ):
@@ -802,11 +825,13 @@ def _connected_scratch(systemd):
 
 def _exercise_systemd_graceful_service(
     repo, scratch, values, uid, gid, outbox, upstream, login, *, forced=False,
-    parent_loss=False,
+    parent_loss=False, final_attempt=False, binding=None, prior_claim=None,
 ):
-    """Actual systemd ordinary stop, forced deadline or parent loss during an effect."""
+    """Actual installed stop or loss during a qualified PostgreSQL effect."""
     assert not (forced and parent_loss)
+    assert not final_attempt or (parent_loss and binding is not None and prior_claim is not None)
     interrupted = forced or parent_loss
+    attempt = 3 if final_attempt else 1
     def wait_receipts(expected):
         deadline = monotonic() + 20
         while True:
@@ -854,9 +879,12 @@ def _exercise_systemd_graceful_service(
                 claimed = check.execute(
                     "SELECT event_id, lease_token FROM shadow_alert_delivery "
                     "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
-                    "AND lease_token IS NOT NULL AND attempts = 1"
+                    "AND lease_token IS NOT NULL AND attempts = %s", (attempt,),
                 ).fetchall()
                 assert len(claimed) == 1
+                if final_attempt:
+                    assert claimed[0]["event_id"] == prior_claim["event_id"]
+                    assert claimed[0]["lease_token"] != prior_claim["lease_token"]
                 untouched = check.execute(
                     "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
                     "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
@@ -1054,7 +1082,7 @@ def _exercise_systemd_graceful_service(
                             "SELECT event_id, lease_token, "
                             "leased_until <= clock_timestamp() AS expired "
                             "FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
-                            "AND state = 'pending' AND attempts = 1"
+                            "AND state = 'pending' AND attempts = %s", (attempt,),
                         ).fetchall()
                     assert len(lease) == 1
                     assert lease[0]["event_id"] == claimed[0]["event_id"]
@@ -1074,7 +1102,7 @@ def _exercise_systemd_graceful_service(
                     expired = check.execute(
                         "SELECT event_id, lease_token FROM shadow_alert_delivery "
                         "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
-                        "AND attempts = 1 AND leased_until <= clock_timestamp()"
+                        "AND attempts = %s AND leased_until <= clock_timestamp()", (attempt,),
                     ).fetchall()
                     assert expired == claimed
                 assert check.execute(
@@ -1082,7 +1110,17 @@ def _exercise_systemd_graceful_service(
                     "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
                     "AND attempts = 0 AND lease_token IS NULL"
                 ).fetchone()["n"] == 1
-                if not interrupted:
+                if final_attempt:
+                    assert check.execute(
+                        "SELECT count(*) AS n FROM security_audit_events "
+                        "WHERE action = 'alert.dead_letter'"
+                    ).fetchone()["n"] == 0
+                    terminal_before = check.execute(
+                        "SELECT * FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
+                        "AND event_id = %s", (claimed[0]["event_id"],),
+                    ).fetchone()
+                    assert terminal_before["lease_owner_binding_id"] == binding
+                if not interrupted or final_attempt:
                     assert check.execute(
                         "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
                         "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
@@ -1101,10 +1139,20 @@ def _exercise_systemd_graceful_service(
             })
     # A separate owner invocation reconciles the remaining intent through
     # the same witnessed route; outer assertions require one deduped case.
-    with _installed_service(repo, scratch, values, uid, gid, systemd=True) as (
-        unit, restart_owner, restart_worker,
-    ):
-        wait_receipts(2)
+    with _installed_service(
+        repo, scratch, values, uid, gid, systemd=True, observe_reap=final_attempt,
+    ) as (unit, restart_owner, restart_worker):
+        wait_receipts(1 if final_attempt else 2)
+        if final_attempt:
+            deadline = monotonic() + 10
+            repeat = restart_worker.with_name("worker.reap-repeat")
+            while _read_fixture_pid(repeat, uid, gid) is None:
+                assert _unit_property(unit, "ActiveState") == "active"
+                assert monotonic() < deadline, "no committed reap followed by empty recovery"
+                sleep(0.02)
+            assert _read_fixture_pid(repeat, uid, gid) == _read_fixture_pid(
+                restart_worker, uid, gid,
+            )
         restart_invocation = _unit_property(unit, "InvocationID")
         assert len(restart_invocation) == 32 and int(restart_invocation, 16) != 0
         assert restart_invocation != invocation
@@ -1117,6 +1165,12 @@ def _exercise_systemd_graceful_service(
             ).fetchall()
             assert len(deliveries) == 2
             for delivery in deliveries:
+                if final_attempt and delivery["event_id"] == claimed[0]["event_id"]:
+                    assert delivery == {
+                        "event_id": claimed[0]["event_id"], "state": "dead_letter",
+                        "attempts": 3, "lease_token": None,
+                    }
+                    continue
                 assert delivery["state"] == "delivered" and delivery["lease_token"] is None
                 assert delivery["attempts"] == (
                     2 if interrupted and delivery["event_id"] == claimed[0]["event_id"] else 1
@@ -1124,6 +1178,38 @@ def _exercise_systemd_graceful_service(
         assert foreign_rows() == foreign_before
         _root("systemctl", "stop", unit)
         assert _unit_property(unit, "Result") == "success"
+        if final_attempt:
+            with intents.alerts.connect(outbox) as check:
+                terminal = check.execute(
+                    "SELECT * FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
+                    "AND event_id = %s", (claimed[0]["event_id"],),
+                ).fetchone()
+                assert terminal == {
+                    **terminal_before, "state": "dead_letter", "failure_category": "lease_expired",
+                    "lease_token": None, "lease_owner_binding_id": None, "leased_until": None,
+                }
+                audits = check.execute(
+                    "SELECT * FROM security_audit_events WHERE action = 'alert.dead_letter'"
+                ).fetchall()
+                assert len(audits) == 1
+                audit = audits[0]
+                assert audit["tenant_ref"] == sha256(b"tenant-a").hexdigest()
+                assert audit["actor_ref"] == sha256(
+                    f'["gasha-db-binding-v1", "{binding}"]'.encode()
+                ).hexdigest()
+                event_id = claimed[0]["event_id"]
+                assert audit["event_ref"] == sha256(
+                    f'["gasha-db-terminal-event-v1", "tenant-a", "{event_id}"]'.encode()
+                ).hexdigest()
+                assert audit["context_ref"] == roles_fixture.claim_args()[2]
+                assert audit["reason"] == "lease_expired" and audit["result"] == "allowed"
+                assert len(audit["attempt_ref"]) == 32 and int(audit["attempt_ref"], 16) != 0
+                for table in ("evaluation_alerts", "shadow_delivery_receipts"):
+                    assert check.execute(
+                        f"SELECT count(*) AS n FROM {table} WHERE tenant_id = 'tenant-a' "
+                        "AND event_id = %s", (event_id,),
+                    ).fetchone()["n"] == 0
+            assert foreign_rows() == foreign_before
 
 
 def _exercise_retiring_service(
@@ -2052,7 +2138,7 @@ def _exercise_concurrent_terminal_outcomes(
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
              "installed-service", "installed-systemd-graceful", "installed-systemd-forced",
-             "installed-systemd-parent-loss",
+             "installed-systemd-parent-loss", "installed-systemd-final-attempt",
              "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
               "installed-revocation-late-upstream",
@@ -2069,6 +2155,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                      "restricted-journal-crash-nonexhausted")
     installed = not mode.startswith("restricted")
     systemd = mode.startswith("installed-systemd-")
+    final_attempt = mode == "installed-systemd-final-attempt"
+    expected_delivered = 1 if final_attempt else 2
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
     late_upstream = mode == "installed-revocation-late-upstream"
@@ -2105,6 +2193,35 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
             "database": probe.info.dbname, "login": delivery_login,
             "password": probe.info.password, "schema": outbox, "binding": str(binding),
         }
+    prior_claim = None
+    if final_attempt:
+        # Seed only the history preceding the installed attempt, using real
+        # restricted claims and natural expiry before introducing the second intent.
+        with connect("work_a") as seed:
+            for number in (1, 2):
+                claim = seed.execute(
+                    roles_fixture.CLAIM_SQL, (*roles_fixture.claim_args()[:3], 1),
+                ).fetchone()
+                assert claim is not None
+                if prior_claim is not None:
+                    assert claim["event_id"] == prior_claim["event_id"]
+                    assert claim["lease_token"] != prior_claim["lease_token"]
+                prior_claim = claim
+                deadline = monotonic() + 5
+                while True:
+                    with intents.alerts.connect(outbox) as check:
+                        row = check.execute(
+                            "SELECT attempts, lease_token, "
+                            "leased_until <= clock_timestamp() AS expired "
+                            "FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
+                            "AND event_id = %s", (claim["event_id"],),
+                        ).fetchone()
+                    assert row["attempts"] == number
+                    assert row["lease_token"] == claim["lease_token"]
+                    if row["expired"]:
+                        break
+                    assert monotonic() < deadline
+                    sleep(0.05)
     second = intents.alerts.event()
     intents.score(outbox, second)
     source = os.environ["GASHA_TEST_PG_DIRECT_SOURCE"]
@@ -2483,7 +2600,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             _exercise_systemd_graceful_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
                                 delivery_login, forced=mode == "installed-systemd-forced",
-                                parent_loss=mode == "installed-systemd-parent-loss",
+                                parent_loss=mode in ("installed-systemd-parent-loss",
+                                                     "installed-systemd-final-attempt"),
+                                final_attempt=final_attempt, binding=binding,
+                                prior_claim=prior_claim,
                             )
                         elif installed:
                             _exercise_installed_service(
@@ -2514,9 +2634,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             "WHERE reservation_count = %s", (reserved,),
                         ).fetchone() == (sha256(state).hexdigest(),)
                         with intents.alerts.connect(outbox) as check:
-                            assert intents.count(check, "evaluation_alerts") == 2
+                            assert intents.count(check, "evaluation_alerts") == expected_delivered
                             assert intents.count(check, "analyst_case_events") == 1
-                            assert intents.count(check, "shadow_delivery_receipts") == 2
+                            assert intents.count(check, "shadow_delivery_receipts") == expected_delivered
                             assert check.execute(
                                 "SELECT count(*) AS n FROM shadow_delivery_receipts r "
                                 "JOIN evaluation_alerts a USING (tenant_id, event_id) "
@@ -2528,7 +2648,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 "AND d.state = 'delivered' AND s.action = 'alert.generate' "
                                 "AND s.result = 'allowed' AND a.delivery_effect_xid = r.effect_xid",
                                 (binding,),
-                            ).fetchone()["n"] == 2
+                            ).fetchone()["n"] == expected_delivered
                             assert check.execute(
                                 "SELECT state, attempts FROM shadow_alert_delivery "
                                 "WHERE tenant_id = 'tenant-b'"
@@ -2536,7 +2656,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             assert check.execute(
                                 "SELECT count(*) AS n FROM security_audit_events "
                                 "WHERE action = 'alert.generate'"
-                            ).fetchone()["n"] == 2
+                            ).fetchone()["n"] == expected_delivered
                         # Closing clients is not release authority, but verify
                         # the actual server sees both diagnostic and delivery
                         # sessions gone before testing witness loss.
@@ -2689,9 +2809,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     intents.score(outbox, intents.alerts.event())
                     with intents.alerts.connect(outbox) as check:
                         assert intents.count(check, "shadow_alert_delivery") == 4
-                        assert intents.count(check, "evaluation_alerts") == 2
+                        assert intents.count(check, "evaluation_alerts") == expected_delivered
                         assert intents.count(check, "analyst_case_events") == 1
-                        assert intents.count(check, "shadow_delivery_receipts") == 2
+                        assert intents.count(check, "shadow_delivery_receipts") == expected_delivered
                         assert check.execute(
                             "SELECT count(*) AS n FROM shadow_alert_delivery WHERE state = 'pending'"
                         ).fetchone()["n"] == 2
