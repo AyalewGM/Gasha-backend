@@ -2122,6 +2122,27 @@ def _exercise_witness_crash(
         ).fetchone()["n"] == 2
 
 
+def _check_ordinary_reconnect_trace(rows, *, pid, uid, port):
+    """Tie the single revoked reconnect to its kernel socket, not only a PID."""
+    accepted = [row for row in rows if row["event"] == "accepted"]
+    assert accepted == [{"event": "accepted", "pid": pid, "port": 0}], rows
+    peers = [
+        row for row in rows
+        if row["event"] == "cancel-peer-accepted" and row["uid"] == uid
+    ]
+    assert len(peers) == 1 and peers[0]["pid"] == pid, rows
+    attempt = peers[0]["attempt"]
+    events = [row for row in rows if row.get("attempt") == attempt]
+    assert [row["event"] for row in events] == [
+        "cancel-peer-accepted", "cancel-check-paused", "cancel-check-live",
+        "cancel-upstream-bind", "reserve-start", "reserve-committed", "start",
+        "cancel-upstream-connect", "connected", "cancel-peer-closed", "end",
+    ], events
+    assert all(row["pid"] == pid for row in events), events
+    assert [row["port"] for row in rows if row["port"]] == [port] * 5, rows
+    assert [row["port"] for row in events if row["port"]] == [port] * 5, events
+
+
 class _ConcurrentAdmissionTrace:
     """Pin the complete append-only test trace across all overlap rounds."""
 
@@ -2723,6 +2744,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     expected_delivered = 1 if final_attempt else 2
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
+    ordinary_reconnect = mode == "installed-revocation"
     late_upstream = mode == "installed-revocation-late-upstream"
     outbox, connect, roles = claim_outbox
     delivery_login = roles["work_a"][0]
@@ -2875,7 +2897,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 witness_admin as observer,
                 psycopg.connect(intents.alerts.DSN, autocommit=True) as upstream,
                 _server_connection_evidence(
-                    upstream, upstream_container, enabled=late_upstream,
+                    upstream, upstream_container, enabled=late_upstream or ordinary_reconnect,
                 ) as server_evidence,
             ):
                 observer.execute("CREATE ROLE witness_owner NOLOGIN")
@@ -2979,7 +3001,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         strict_trace = _ConcurrentAdmissionTrace(p / "admission-trace")
 
                         def read_trace():
-                            if late_upstream:
+                            if late_upstream or ordinary_reconnect:
                                 return strict_trace.read()
                             raw = (p / "admission-trace").read_text()
                             if crash:
@@ -3098,6 +3120,33 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             # Re-attempt the exact old login over the witnessed route.
                             # Admission must reserve a slot, but PostgreSQL must deny it.
                             before = journal.read_bytes()
+                            reconnect_offset = None
+                            reconnect_marker = p / "track-late-retirement"
+                            if ordinary_reconnect:
+                                # Preserve the original post-worker baseline. A
+                                # late reservation during drainage is a failure,
+                                # never silently absorbed into a new baseline.
+                                drain_accept_queue()
+                                prior_ports = {
+                                    int(line) for line in before[len(header):].splitlines()
+                                }
+                                deadline = monotonic() + 5
+                                while True:
+                                    trace = read_trace()
+                                    assert journal.read_bytes() == before, {
+                                        "installed_pid": installed_pid,
+                                        "before_count": len(prior_ports),
+                                        "journal_sha256": sha256(journal.read_bytes()).hexdigest(),
+                                        "trace": trace,
+                                    }
+                                    ends = [row["port"] for row in trace if row["event"] == "end"]
+                                    if prior_ports <= set(ends):
+                                        break
+                                    assert monotonic() < deadline, trace
+                                    sleep(0.05)
+                                assert all(ends.count(port) == 1 for port in prior_ports), trace
+                                reconnect_offset = len(trace)
+                                reconnect_marker.touch()
                             old_args = [*worker_args[:-1], delivery_login, "revoked"]
                             abandoned_pid = None
                             if delayed:
@@ -3134,13 +3183,17 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                         assert client.wait(timeout=10) == 0
                                 finally:
                                     marker.unlink()
-                            with _process(old_args) as worker:
-                                worker.stdin.write(delivery_config["password"] + "\n")
-                                worker.stdin.flush()
-                                result, reconnect_pid = _line(worker).split()
-                                assert result == "denied" and reconnect_pid.isdecimal()
-                                assert worker.wait(timeout=10) == 0
-                            drain_accept_queue()
+                            try:
+                                with _process(old_args) as worker:
+                                    worker.stdin.write(delivery_config["password"] + "\n")
+                                    worker.stdin.flush()
+                                    result, reconnect_pid = _line(worker).split()
+                                    assert result == "denied" and reconnect_pid.isdecimal()
+                                    assert worker.wait(timeout=10) == 0
+                                drain_accept_queue()
+                            finally:
+                                if ordinary_reconnect:
+                                    reconnect_marker.unlink()
                             after = journal.read_bytes()
                             assert after.startswith(before)
                             new_ports = [int(line) for line in after[len(before):].splitlines()]
@@ -3191,7 +3244,13 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     ("start", pid), ("connected", pid), ("end", pid),
                                 ], diagnostic
                             assert set(new_ports) <= ended and not active, diagnostic
-                            if late_upstream:
+                            if ordinary_reconnect:
+                                assert reconnect_offset is not None
+                                _check_ordinary_reconnect_trace(
+                                    trace[reconnect_offset:], pid=int(reconnect_pid),
+                                    uid=uid, port=new_ports[0],
+                                )
+                            if late_upstream or ordinary_reconnect:
                                 assert server_evidence is not None
                                 server_evidence(source, new_ports[0], delivery_login, denied=True)
                             assert journal.read_bytes() == after, diagnostic
