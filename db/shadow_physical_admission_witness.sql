@@ -345,7 +345,7 @@ CREATE TABLE gasha_physical_witness.reservation_writers (
     reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
     login_oid oid NOT NULL,
     backend_pid integer NOT NULL CHECK (backend_pid > 0),
-    backend_started_at timestamptz NOT NULL,
+    server_started_at timestamptz NOT NULL,
     transaction_id xid8 NOT NULL,
     recorded_at timestamptz NOT NULL,
     PRIMARY KEY (installation, generation, reservation_count),
@@ -370,7 +370,6 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witn
 DECLARE
     v_capacity integer;
     v_login_oid oid;
-    v_backend_start timestamptz;
     v_count integer;
     v_digest text;
 BEGIN
@@ -410,14 +409,11 @@ BEGIN
     VALUES (p_installation, p_generation, v_count + 1, p_next);
     -- Capture server-side session identity inside the same transaction as the
     -- reservation. If this cannot be recorded, roll back the entire append.
-    SELECT a.backend_start INTO STRICT v_backend_start
-    FROM pg_catalog.pg_stat_activity a
-    WHERE a.pid = pg_catalog.pg_backend_pid() AND a.usesysid = v_login_oid;
     INSERT INTO gasha_physical_witness.reservation_writers
         (installation, generation, reservation_count, login_oid, backend_pid,
-         backend_started_at, transaction_id, recorded_at)
+         server_started_at, transaction_id, recorded_at)
     VALUES (p_installation, p_generation, v_count + 1, v_login_oid,
-            pg_catalog.pg_backend_pid(), v_backend_start,
+            pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time(),
             pg_catalog.pg_current_xact_id(), clock_timestamp());
     RETURN v_count + 1;
 END;
