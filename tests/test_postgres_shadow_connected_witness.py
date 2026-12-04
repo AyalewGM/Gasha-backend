@@ -38,17 +38,18 @@ def _docker(*args):
     return subprocess.check_output(["docker", *args], text=True, timeout=45).strip()
 
 
-def _server_attempt_records(logs, prefix, source, port, login):
+def _server_attempt_records(logs, prefix, source, port, login, database):
     """Return allowlisted evidence only; never publish raw server diagnostics."""
     records = []
     for line in logs.splitlines():
         if not line.startswith(prefix + " "):
             continue
-        parts = line.split(" ", 4)
-        if len(parts) != 5 or parts[2] != f"{source}({port})":
+        parts = line.split(maxsplit=4)
+        if len(parts) < 3 or parts[2] != f"{source}({port})":
             continue
+        assert len(parts) == 5, "malformed selected server record"
         _, pid, _, state, message = parts
-        assert pid.isdecimal() and len(state) == 5
+        assert pid.isdecimal() and len(state) == 5, "malformed selected server identity"
         level, _, detail = message.partition(":")
         detail = detail.strip()
         if level == "LOG" and detail == f"connection received: host={source} port={port}":
@@ -57,8 +58,9 @@ def _server_attempt_records(logs, prefix, source, port, login):
             f'connection authenticated: identity="{login}" method=scram-sha-256 ',
         ):
             kind = "authenticated"
-        elif level == "LOG" and detail.startswith(
-            f"connection authorized: user={login} database=",
+        elif level == "LOG" and (
+            detail == f"connection authorized: user={login} database={database}"
+            or detail.startswith(f"connection authorized: user={login} database={database} ")
         ):
             # PG16 logs authorization before InitializeSessionUserId checks
             # rolcanlogin. This is not ReadyForQuery or SQL admission.
@@ -68,10 +70,13 @@ def _server_attempt_records(logs, prefix, source, port, login):
         elif (level == "LOG" and state == "08006"
               and detail == "could not receive data from client: Connection reset by peer"):
             kind = "peer-reset"
+        elif (level == "LOG" and state == "08P01"
+              and detail == "could not accept SSL connection: EOF detected"):
+            kind = "pre-auth-tls-eof"
         else:
             # Keep unknown or wrong-role evidence without retaining raw text.
             kind = "unclassified"
-        records.append((int(pid), state, kind))
+        records.append((int(pid), state, kind, sha256(line.encode("utf-8")).hexdigest()))
     return records
 
 
@@ -89,10 +94,41 @@ def _check_server_startup(records, *, outcome, complete):
         # Only the separately proven SQL-ready control, after worker and relay
         # exit, may end with this precise transport diagnostic.
         sequences.append([*expected, ("08006", "peer-reset")])
-    assert len({pid for pid, _, _ in records}) <= 1, records
-    actual = [(state, kind) for _, state, kind in records]
+    if outcome == "dead":
+        # Caller has proven the exact retired peer/relay terminal boundary.
+        # TLS EOF before authentication is distinct from NOLOGIN denial.
+        sequences.append([*expected, ("08P01", "pre-auth-tls-eof")])
+    assert len({pid for pid, _, _, _ in records}) <= 1, records
+    actual = [(state, kind) for _, state, kind, _ in records]
     assert any(actual == (sequence if complete else sequence[:len(actual)])
                for sequence in sequences), ("unexpected startup sequence", records)
+
+
+def _server_log_snapshot(stdout, stderr, prefix, source, port, login, database, marker=None):
+    """Select one Docker stream, and wait for its post-exit server log marker."""
+    selected = []
+    markers = []
+    for stream in (stdout, stderr):
+        lines = stream.splitlines()
+        records = _server_attempt_records(stream, prefix, source, port, login, database)
+        positions = [
+            i for i, line in enumerate(lines)
+            if marker is not None and line.startswith(prefix + " ")
+            and line.partition(" LOG:")[2].strip() == marker
+        ]
+        assert len(positions) <= 1, "duplicate server log marker"
+        if positions:
+            assert not _server_attempt_records(
+                "\n".join(lines[positions[0] + 1:]), prefix, source, port, login, database,
+            ), "selected record after server log marker"
+        selected.append(records)
+        markers.append(bool(positions))
+    assert not (selected[0] and selected[1]), "split server evidence stream"
+    assert sum(markers) <= 1, "split server log marker"
+    if any(markers):
+        index = markers.index(True)
+        assert not selected[1 - index], "server log marker on wrong stream"
+    return selected[0] or selected[1], any(markers)
 
 
 @contextmanager
@@ -108,6 +144,12 @@ def _server_connection_evidence(upstream, container, *, enabled):
     settings = {"log_connections": "on", "log_line_prefix": prefix + " %p %r %e "}
     previous = {}
     changed = []
+    # On this disposable non-TTY service, PostgreSQL emits directly to the
+    # container stderr pipe (no asynchronous PostgreSQL logging collector).
+    assert _docker("inspect", "--format", "{{.Config.Tty}}", container) == "false"
+    assert _docker("inspect", "--format", "{{.HostConfig.LogConfig.Type}}", container) == "json-file"
+    assert upstream.execute("SHOW logging_collector").fetchone() == ("off",)
+    assert upstream.execute("SHOW log_destination").fetchone() == ("stderr",)
 
     def wait_settings(expected):
         deadline = monotonic() + 5
@@ -126,19 +168,20 @@ def _server_connection_evidence(upstream, container, *, enabled):
         assert not denied or admitted_pid is None
         outcome = "denied" if denied else ("allowed" if admitted_pid is not None else "dead")
 
-        def read_records():
+        def read_records(marker=None):
             result = subprocess.run(
                 ["docker", "logs", container], check=True, capture_output=True,
                 text=True, timeout=5,
             )
-            return _server_attempt_records(
-                result.stderr + "\n" + result.stdout, prefix, source, port, login,
+            return _server_log_snapshot(
+                result.stdout, result.stderr, prefix, source, port, login,
+                upstream.info.dbname, marker,
             )
 
         deadline = monotonic() + 8
         previous_records = []
         while True:
-            records = read_records()
+            records, _ = read_records()
             assert records[:len(previous_records)] == previous_records, records
             previous_records = records
             _check_server_startup(records, outcome=outcome, complete=False)
@@ -151,14 +194,25 @@ def _server_connection_evidence(upstream, container, *, enabled):
                 )
                 assert gone.returncode in (0, 1)
                 if gone.returncode == 0:
-                    # Re-read after process exit to include terminal FATAL
-                    # records not yet visible in the earlier snapshot.
-                    final = read_records()
-                    assert final[:len(records)] == records, final
-                    _check_server_startup(final, outcome=outcome, complete=False)
-                    previous_records = final
-                    required = 4 if denied else (3 if admitted_pid is not None else 1)
-                    if len(final) >= required:
+                    # Once the exact backend exits, emit a unique server LOG
+                    # record to the same stderr pipe. The Docker json-file
+                    # reader must have consumed preceding pipe writes before
+                    # the marker is visible. Process exit alone is insufficient.
+                    marker = "gasha_ci_log_barrier_" + uuid4().hex
+                    upstream.execute(sql.SQL("DO $ BEGIN RAISE LOG {}; END $").format(
+                        sql.Literal(marker),
+                    ))
+                    while True:
+                        final, flushed = read_records(marker)
+                        assert final[:len(previous_records)] == previous_records, final
+                        _check_server_startup(final, outcome=outcome, complete=False)
+                        previous_records = final
+                        if flushed:
+                            break
+                        assert monotonic() < deadline, "missing server log barrier"
+                        sleep(0.05)
+                    # No acceptance on a truncated sequence, even after marker.
+                    if flushed:
                         _check_server_startup(final, outcome=outcome, complete=True)
                         if admitted_pid is not None:
                             # Real SQL-ready connection, already proven by the
@@ -2117,8 +2171,8 @@ def _startup_fixture_logs():
 def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
     prefix, lines = _startup_fixture_logs()
     lines.insert(1, f"{prefix} 102 172.18.0.1(42002) 00000 LOG:  connection authorized: user=other")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
-    assert records == [
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    assert [record[:3] for record in records] == [
         (101, "00000", "received"), (101, "00000", "authenticated"),
         (101, "00000", "authorization-log"), (101, "28000", "login-denied"),
     ]
@@ -2131,7 +2185,7 @@ def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
 
 @pytest.mark.parametrize("damage", [
     "wrong-role-auth", "wrong-role-authorization", "wrong-role-denial",
-    "wrong-state", "missing-terminal", "duplicate", "reordered",
+    "wrong-state", "missing-terminal", "duplicate", "reordered", "wrong-database",
     "different-pid", "unknown", "extra-after-denial",
 ])
 def test_server_startup_denial_rejects_ambiguous_evidence(damage):
@@ -2140,6 +2194,8 @@ def test_server_startup_denial_rejects_ambiguous_evidence(damage):
         lines[1] = lines[1].replace('"fixture"', '"other"')
     elif damage == "wrong-role-authorization":
         lines[2] = lines[2].replace("user=fixture ", "user=other ")
+    elif damage == "wrong-database":
+        lines[2] = lines[2].replace("database=synthetic", "database=synthetic_other")
     elif damage == "wrong-role-denial":
         lines[3] = lines[3].replace('"fixture"', '"other"')
     elif damage == "wrong-state":
@@ -2155,7 +2211,7 @@ def test_server_startup_denial_rejects_ambiguous_evidence(damage):
     else:
         unknown = f"{prefix} 101 172.18.0.1(42001) 00000 LOG:  synthetic unknown detail"
         lines.insert(2 if damage == "unknown" else len(lines), unknown)
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
     assert "synthetic unknown detail" not in repr(records)
     with pytest.raises(AssertionError):
         _check_server_startup(records, outcome="denied", complete=True)
@@ -2169,7 +2225,7 @@ def test_server_allowed_teardown(terminal):
     if terminal == "reset":
         lines.append(f"{prefix} 101 172.18.0.1(42001) 08006 LOG:  "
                      "could not receive data from client: Connection reset by peer")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
     for count in range(len(records) + 1):
         _check_server_startup(records[:count], outcome="allowed", complete=False)
     _check_server_startup(records, outcome="allowed", complete=True)
@@ -2208,7 +2264,7 @@ def test_server_allowed_teardown_rejects_ambiguous_evidence(damage):
         lines.append(reset.replace("Connection reset by peer", "unknown"))
     else:
         lines.insert(-1, denial)
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
     for outcome in ("allowed", "denied", "dead"):
         with pytest.raises(AssertionError):
             _check_server_startup(records, outcome=outcome, complete=True)
@@ -2219,9 +2275,82 @@ def test_server_reset_on_foreign_tuple_is_not_attributed():
     lines.pop()
     lines.append(f"{prefix} 101 172.18.0.1(42002) 08006 LOG:  "
                  "could not receive data from client: Connection reset by peer")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
-    assert len(records) == 3 and all(kind != "peer-reset" for _, _, kind in records)
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    assert len(records) == 3 and all(kind != "peer-reset" for _, _, kind, _ in records)
     _check_server_startup(records, outcome="allowed", complete=True)
+
+
+@pytest.mark.parametrize("damage", [
+    "none", "generic", "state", "level", "pid", "duplicate", "reordered",
+    "post-auth", "later-auth", "missing-receipt",
+])
+def test_server_pre_auth_tls_eof(damage):
+    prefix, startup = _startup_fixture_logs()
+    eof = (f"{prefix} 101 172.18.0.1(42001) 08P01 LOG:  "
+           "could not accept SSL connection: EOF detected")
+    lines = [startup[0], eof]
+    if damage == "generic":
+        lines[1] = eof.replace("EOF detected", "unexpected protocol failure")
+    elif damage == "state":
+        lines[1] = eof.replace("08P01", "08006")
+    elif damage == "level":
+        lines[1] = eof.replace("LOG:", "FATAL:")
+    elif damage == "pid":
+        lines[1] = eof.replace(" 101 ", " 102 ")
+    elif damage == "duplicate":
+        lines.append(eof)
+    elif damage == "reordered":
+        lines.reverse()
+    elif damage == "post-auth":
+        lines.insert(1, startup[1])
+    elif damage == "later-auth":
+        lines.extend(startup[1:])
+    elif damage == "missing-receipt":
+        lines.pop(0)
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
+    if damage == "none":
+        for count in range(len(records) + 1):
+            _check_server_startup(records[:count], outcome="dead", complete=False)
+        _check_server_startup(records, outcome="dead", complete=True)
+    else:
+        with pytest.raises(AssertionError):
+            _check_server_startup(records, outcome="dead", complete=True)
+    for outcome in ("allowed", "denied"):
+        with pytest.raises(AssertionError):
+            _check_server_startup(records, outcome=outcome, complete=True)
+
+
+def test_server_log_marker_waits_for_delayed_tail_and_binds_stream():
+    prefix, lines = _startup_fixture_logs()
+    marker = "gasha_ci_log_barrier_fixture"
+    barrier = f"{prefix} 200 172.18.0.1(42002) 00000 LOG:  {marker}"
+    args = (prefix, "172.18.0.1", 42001, "fixture", "synthetic", marker)
+    early, flushed = _server_log_snapshot("", lines[0], *args)
+    assert not flushed
+    _check_server_startup(early, outcome="dead", complete=False)
+    final, flushed = _server_log_snapshot("", "\n".join([*lines, barrier]), *args)
+    assert flushed and final[:len(early)] == early
+    with pytest.raises(AssertionError):
+        _check_server_startup(final, outcome="dead", complete=True)
+    with pytest.raises(AssertionError, match="wrong stream"):
+        _server_log_snapshot(barrier, lines[0], *args)
+    with pytest.raises(AssertionError, match="after server log marker"):
+        _server_log_snapshot("", "\n".join([lines[0], barrier, lines[1]]), *args)
+    with pytest.raises(AssertionError, match="duplicate server log marker"):
+        _server_log_snapshot("", "\n".join([lines[0], barrier, barrier]), *args)
+
+
+def test_server_log_identity_detects_same_class_rewrite_and_malformed_record():
+    prefix, lines = _startup_fixture_logs()
+    args = (prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    original = _server_attempt_records("\n".join(lines), *args)
+    changed = _server_attempt_records("\n".join(lines).replace("(hba:1)", "(hba:2)"), *args)
+    assert [row[:3] for row in original] == [row[:3] for row in changed]
+    assert original != changed
+    with pytest.raises(AssertionError, match="malformed selected server record"):
+        _server_attempt_records(f"{prefix} 101 172.18.0.1(42001) 00000", *args)
 
 
 def _trace_record(attempt=1):
