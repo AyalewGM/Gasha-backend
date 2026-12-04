@@ -52,6 +52,7 @@ original_serve = admission._serve
 original_peer_allowed = admission._peer_allowed
 original_relay = admission._relay
 original_disconnected = admission._peer_disconnected
+original_fsync = os.fsync
 pending_pid = None
 forced_attempt = None
 cancel_attempt = None
@@ -199,6 +200,22 @@ def traced_serve(client, upstream, target, lifetime):
     finally:
         record("end", pid, port)
 
+def crash_barrier():
+    # The parent must kill this gateway while the selected boundary is held.
+    deadline = monotonic() + 20
+    while monotonic() < deadline:
+        sleep(0.02)
+    raise TimeoutError("test crash barrier expired")
+
+def traced_fsync(fd):
+    original_fsync(fd)
+    if (p / "crash-after-journal-sync").exists():
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (m.journal_device, m.journal_inode):
+            record("journal-synced", pending_pid, 0)
+            crash_barrier()
+
+os.fsync = traced_fsync
 admission._serve = traced_serve
 admission._peer_allowed = traced_peer_allowed
 admission._relay = traced_relay
@@ -232,6 +249,8 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
         record("reserve-start", pending_pid, port)
         original_append(state, reservation, count)
         record("reserve-committed", pending_pid, port)
+        if (p / "crash-after-witness").exists():
+            crash_barrier()
 
     w.append = traced_append
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
@@ -904,8 +923,123 @@ def _exercise_retiring_service(
     return installed_pid
 
 
+def _exercise_witness_crash(
+    mode, scratch, gate, command, env, worker_args, journal, header,
+    observer, upstream, worker_login, delivery_login, outbox,
+    read_trace, drain_accept_queue,
+):
+    """Real witness commit and journal fsync boundaries, with actual SIGKILL."""
+    from psycopg import sql
+
+    synced = mode == "restricted-journal-crash"
+    marker = scratch / ("crash-after-journal-sync" if synced else "crash-after-witness")
+    endpoint = scratch / "socket" / ".s.PGSQL.15432"
+    raw_peer = (
+        "import os, socket, sys; "
+        "s = socket.socket(socket.AF_UNIX); s.settimeout(15); "
+        "s.connect(sys.argv[1]); print(os.getpid(), flush=True); "
+        "assert s.recv(1) == b''; s.close()"
+    )
+    args = [*worker_args[:10], raw_peer, str(endpoint)]
+    tables = (
+        "shadow_alert_delivery", "shadow_delivery_receipts", "security_audit_events",
+        "evaluation_alerts", "analyst_case_events",
+    )
+
+    def effects():
+        with intents.alerts.connect(outbox) as check:
+            return [
+                check.execute(sql.SQL(
+                    "SELECT to_jsonb(t) AS row FROM {} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier(table))).fetchall()
+                for table in tables
+            ]
+
+    def witness_rows():
+        return observer.execute(
+            "SELECT reservation_count, journal_sha256 "
+            "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+        ).fetchall()
+
+    before = effects()
+    assert len(before[0]) == 3
+    assert witness_rows() == [(0, sha256(header).hexdigest())]
+    marker.touch()
+    try:
+        with _process(args) as client:
+            pid = int(_line(client))
+            terminal = "journal-synced" if synced else "reserve-committed"
+            deadline = monotonic() + 10
+            while True:
+                events = [row for row in read_trace() if row["pid"] == pid]
+                if events and events[-1]["event"] == terminal:
+                    break
+                assert gate.poll() is None and monotonic() < deadline, events
+                sleep(0.02)
+            expected_events = ["accepted", "reserve-start", "reserve-committed"]
+            if synced:
+                expected_events.append("journal-synced")
+            assert [row["event"] for row in events] == expected_events
+            port = events[2]["port"]
+            assert 1 <= port <= 65535 and events[1]["port"] == port
+            full = header + f"{port}\n".encode()
+            expected_rows = [(0, sha256(header).hexdigest()), (1, sha256(full).hexdigest())]
+            assert witness_rows() == expected_rows
+            expected_journal = full if synced else header
+            assert journal.read_bytes() == expected_journal
+            gate.kill()
+            assert gate.wait(timeout=5) == -9
+            assert client.wait(timeout=5) == 0
+    finally:
+        marker.unlink()
+    assert journal.read_bytes() == expected_journal
+    assert witness_rows() == expected_rows
+    assert not any(row["event"] in ("start", "connected") for row in read_trace())
+    assert upstream.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+        (worker_login, delivery_login),
+    ).fetchone() == (0,)
+    # Only the disposable socket name is removed. No journal mutation,
+    # witness repair, replacement identity or capacity reset is authorized.
+    endpoint.unlink()
+    if synced:
+        with _process(command, env) as restarted:
+            assert _line(restarted) == str(endpoint)
+            with _process(args) as denied:
+                denied_pid = int(_line(denied))
+                assert denied.wait(timeout=5) == 0
+            drain_accept_queue()
+            assert [row for row in read_trace() if row["pid"] == denied_pid] == [
+                {"event": "accepted", "pid": denied_pid, "port": 0},
+            ]
+            assert restarted.poll() is None
+    else:
+        result = subprocess.run(command, env=env, text=True, capture_output=True,
+                                timeout=10, check=False)
+        assert result.returncode != 0 and not result.stdout
+        assert "physical admission witness mismatch" in result.stderr
+        assert not endpoint.exists()
+    assert journal.read_bytes() == expected_journal
+    assert witness_rows() == expected_rows
+    assert effects() == before
+    assert not any(row["event"] in ("start", "connected") for row in read_trace())
+    # Scoring remains independent even when the gateway cannot restart or
+    # has no capacity. No alert/case/audit effect is invented for the intent.
+    intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+    after = effects()
+    assert len(after[0]) == len(before[0]) + 1
+    assert all(row in after[0] for row in before[0])
+    assert after[1:] == before[1:]
+    with intents.alerts.connect(outbox) as check:
+        assert check.execute(
+            "SELECT count(*) AS n FROM shadow_alert_delivery "
+            "WHERE tenant_id = 'tenant-b' AND state = 'pending' AND attempts = 0"
+        ).fetchone()["n"] == 2
+
+
 @pytest.mark.parametrize(
-    "mode", ["restricted", "restricted-exhaustion", "installed-service", "installed-revocation",
+    "mode", ["restricted", "restricted-exhaustion", "restricted-witness-crash",
+             "restricted-journal-crash", "installed-service", "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
              "installed-revocation-cancelled", "installed-revocation-cancelled-repeat"],
 )
@@ -916,6 +1050,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     from psycopg import sql
 
     exhaustion = mode == "restricted-exhaustion"
+    crash = mode in ("restricted-witness-crash", "restricted-journal-crash")
     installed = not mode.startswith("restricted")
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
@@ -967,7 +1102,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
         uuid4().hex for _ in range(4)
     )
     worker_login = "gasha_connected_" + token
-    capacity = 32 if installed else 4
+    capacity = 1 if crash else (32 if installed else 4)
     uid, gid = 62002, os.getgid()
     assert os.getuid() != uid
     with TemporaryDirectory(prefix="gasha-connected-", dir="/tmp") as scratch:
@@ -1148,6 +1283,13 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
                         ).fetchone() == (0,)
+                        if crash:
+                            _exercise_witness_crash(
+                                mode, p, gate, command, env, worker_args, journal, header,
+                                observer, upstream, worker_login, delivery_login, outbox,
+                                read_trace, drain_accept_queue,
+                            )
+                            return
                         with _process([*worker_args, "allowed"]) as worker:
                             worker.stdin.write(worker_password + "\n")
                             worker.stdin.flush()
