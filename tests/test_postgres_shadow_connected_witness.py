@@ -177,11 +177,16 @@ class AdmissionSocketView:
 
 admission.socket = AdmissionSocketView()
 
+def attempt_details(client):
+    if getattr(client, "trace_kind", None) == "cancel":
+        return {"attempt": client.attempt}
+    return {}
+
 def traced_relay(client, upstream, deadline):
     pid, _, _ = struct.unpack(
         "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
     )
-    record("connected", pid, upstream.getsockname()[1])
+    record("connected", pid, upstream.getsockname()[1], **attempt_details(client))
     return original_relay(client, upstream, deadline)
 
 def traced_serve(client, upstream, target, lifetime):
@@ -189,7 +194,8 @@ def traced_serve(client, upstream, target, lifetime):
         "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
     )
     port = upstream.getsockname()[1]
-    record("start", pid, port)
+    details = attempt_details(client)
+    record("start", pid, port, **details)
     try:
         # Test-only injection after durable reservation, before upstream SYN.
         if (p / "abort-before-connect").exists():
@@ -198,7 +204,7 @@ def traced_serve(client, upstream, target, lifetime):
             return
         original_serve(client, upstream, target, lifetime)
     finally:
-        record("end", pid, port)
+        record("end", pid, port, **details)
 
 def crash_barrier():
     # The parent must kill this gateway while the selected boundary is held.
@@ -246,9 +252,10 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
                 if monotonic() >= deadline:
                     raise TimeoutError("test reservation barrier expired")
                 sleep(0.01)
-        record("reserve-start", pending_pid, port)
+        details = {"attempt": cancel_attempt[1]} if cancel_attempt is not None else {}
+        record("reserve-start", pending_pid, port, **details)
         original_append(state, reservation, count)
-        record("reserve-committed", pending_pid, port)
+        record("reserve-committed", pending_pid, port, **details)
         if (p / "crash-after-witness").exists():
             crash_barrier()
 
@@ -1127,8 +1134,164 @@ def _exercise_witness_crash(
         ).fetchone()["n"] == 2
 
 
+def _exercise_concurrent_terminal_outcomes(
+    scratch, gate, worker_args, journal, header, observer, upstream,
+    worker_login, delivery_login, outbox, read_trace, drain_accept_queue, worker_password,
+):
+    """A live reserved relay overlaps two closed peers from one PID and a denied UID."""
+    from psycopg import sql
+
+    def effects():
+        with intents.alerts.connect(outbox) as check:
+            return [
+                check.execute(sql.SQL(
+                    "SELECT to_jsonb(t) AS row FROM {} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier(table))).fetchall()
+                for table in (
+                    "shadow_alert_delivery", "shadow_delivery_receipts",
+                    "security_audit_events", "evaluation_alerts", "analyst_case_events",
+                )
+            ]
+
+    def witness_rows():
+        return observer.execute(
+            "SELECT reservation_count, journal_sha256 "
+            "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+        ).fetchall()
+
+    def wait_for(predicate):
+        deadline = monotonic() + 5
+        while True:
+            rows = read_trace()
+            if predicate(rows):
+                return rows
+            assert gate.poll() is None and monotonic() < deadline, rows
+            sleep(0.02)
+
+    def events_for(rows, attempt):
+        return [row for row in rows if row.get("attempt") == attempt]
+
+    marker = scratch / "cancel-before-reservation"
+    release = scratch / "release-cancellation"
+    endpoint = scratch / "socket" / ".s.PGSQL.15432"
+    # Both peers connect before the first can leave the held cancellation check.
+    # The same PID deliberately creates two independent kernel sockets.
+    raw = (
+        "import os, socket, sys; "
+        "a = socket.socket(socket.AF_UNIX); b = socket.socket(socket.AF_UNIX); "
+        "a.connect(sys.argv[1]); b.connect(sys.argv[1]); "
+        "print(os.getpid(), flush=True); sys.stdin.readline(); a.close(); b.close()"
+    )
+    before = effects()
+    assert len(before[0]) == 3
+    assert journal.read_bytes() == header
+    assert witness_rows() == [(0, sha256(header).hexdigest())]
+    marker.touch()
+    release.touch()
+    try:
+        with _process([*worker_args, "allowed"]) as live:
+            live.stdin.write(worker_password + "\n")
+            live.stdin.flush()
+            backend_pid = int(_line(live))
+            state = journal.read_bytes()
+            port = int(state[len(header):].strip())
+            reserved_rows = [(0, sha256(header).hexdigest()), (1, sha256(state).hexdigest())]
+            assert witness_rows() == reserved_rows
+            rows = wait_for(lambda rows: any(row["event"] == "connected" for row in rows))
+            accepted = [row for row in rows if row["event"] == "cancel-peer-accepted"]
+            assert len(accepted) == 1, rows
+            first = accepted[0]
+            assert first["uid"] == 62002
+            assert upstream.execute(
+                "SELECT client_port, usename FROM pg_stat_activity WHERE pid = %s",
+                (backend_pid,),
+            ).fetchone() == (port, worker_login)
+            release.unlink()
+            with _process([*worker_args[:10], raw, str(endpoint)]) as peers:
+                peer_pid = int(_line(peers))
+                rows = wait_for(lambda rows: any(
+                    row["event"] == "cancel-check-paused" and row["pid"] == peer_pid
+                    for row in rows
+                ))
+                assert peer_pid != first["pid"]
+                peers.stdin.write("\n")
+                peers.stdin.flush()
+                assert peers.wait(timeout=5) == 0
+            # The two peers are closed before either can reserve capacity.
+            release.touch()
+            drain_accept_queue()
+            rows = wait_for(lambda rows: any(
+                row["event"] == "cancel-peer-closed"
+                and row.get("attempt") in {
+                    entry["attempt"] for entry in rows
+                    if entry["event"] == "cancel-peer-accepted" and entry["uid"] == 62003
+                }
+                for row in rows
+            ))
+            accepted = [row for row in rows if row["event"] == "cancel-peer-accepted"]
+            assert len(accepted) == 4, rows
+            assert [row["uid"] for row in accepted] == [62002, 62002, 62002, 62003]
+            assert len({row["attempt"] for row in accepted}) == 4
+            assert [row["pid"] for row in accepted[1:3]] == [peer_pid, peer_pid]
+            for entry in accepted[1:3]:
+                events = events_for(rows, entry["attempt"])
+                assert [row["event"] for row in events] == [
+                    "cancel-peer-accepted", "cancel-check-paused",
+                    "cancelled-before-reservation", "cancel-peer-closed",
+                ], events
+                assert all(row["pid"] == peer_pid for row in events)
+            denied = events_for(rows, accepted[3]["attempt"])
+            assert [row["event"] for row in denied] == [
+                "cancel-peer-accepted", "cancel-peer-closed",
+            ], denied
+            assert all(row["pid"] == accepted[3]["pid"] for row in denied)
+            # The first relay remains connected across both cancellation outcomes.
+            assert not any(row["event"] == "end" for row in events_for(rows, first["attempt"]))
+            assert upstream.execute(
+                "SELECT client_port, usename FROM pg_stat_activity WHERE pid = %s",
+                (backend_pid,),
+            ).fetchone() == (port, worker_login)
+            assert journal.read_bytes() == state and witness_rows() == reserved_rows
+            assert effects() == before
+            live.stdin.write("\n")
+            live.stdin.flush()
+            assert live.wait(timeout=5) == 0
+        rows = wait_for(lambda rows: any(
+            row["event"] == "end" and row.get("attempt") == first["attempt"] for row in rows
+        ))
+        events = events_for(rows, first["attempt"])
+        assert [row["event"] for row in events] == [
+            "cancel-peer-accepted", "cancel-check-paused", "cancel-check-live",
+            "cancel-upstream-bind", "reserve-start", "reserve-committed", "start",
+            "cancel-upstream-connect", "connected", "cancel-peer-closed", "end",
+        ], events
+        assert all(row["pid"] == first["pid"] for row in events)
+        assert [row["port"] for row in events if row["port"]] == [port] * 5
+        assert journal.read_bytes() == state and witness_rows() == reserved_rows
+        deadline = monotonic() + 5
+        while upstream.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+            (worker_login, delivery_login),
+        ).fetchone() != (0,):
+            assert monotonic() < deadline
+            sleep(0.02)
+        assert effects() == before
+        # Preserve the independent non-enforcing scoring path at quiescence.
+        intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+        after = effects()
+        assert len(after[0]) == len(before[0]) + 1
+        assert all(row in after[0] for row in before[0])
+        assert after[1:] == before[1:]
+        assert journal.read_bytes() == state and witness_rows() == reserved_rows
+    finally:
+        release.touch()
+        marker.unlink(missing_ok=True)
+        release.unlink(missing_ok=True)
+
+
 @pytest.mark.parametrize(
-    "mode", ["restricted", "restricted-exhaustion", "restricted-witness-crash",
+    "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
+             "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
              "installed-service", "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
@@ -1377,6 +1540,15 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         assert observer.execute(
                             "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
                         ).fetchone() == (0,)
+                        if mode == "restricted-concurrent-terminal":
+                            _exercise_concurrent_terminal_outcomes(
+                                p, gate, worker_args, journal, header, observer, upstream,
+                                worker_login, delivery_login, outbox, read_trace,
+                                drain_accept_queue, worker_password,
+                            )
+                            with connect("work_b") as foreign:
+                                assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
+                            return
                         if crash:
                             _exercise_witness_crash(
                                 mode, p, gate, command, env, worker_args, journal, header,
