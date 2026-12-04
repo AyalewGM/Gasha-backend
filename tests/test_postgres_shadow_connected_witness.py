@@ -2122,16 +2122,21 @@ def _exercise_witness_crash(
         ).fetchone()["n"] == 2
 
 
-def _check_ordinary_reconnect_trace(rows, *, pid, uid, port):
-    """Tie the single revoked reconnect to its kernel socket, not only a PID."""
+def _check_ordinary_reconnect_trace(rows, *, pid, uid, gid, port, drain_pid):
+    """Classify every suffix row as the reserved reconnect or the denied drain."""
     accepted = [row for row in rows if row["event"] == "accepted"]
     assert accepted == [{"event": "accepted", "pid": pid, "port": 0}], rows
-    peers = [
-        row for row in rows
-        if row["event"] == "cancel-peer-accepted" and row["uid"] == uid
-    ]
-    assert len(peers) == 1 and peers[0]["pid"] == pid, rows
-    attempt = peers[0]["attempt"]
+    peers = [row for row in rows if row["event"] == "cancel-peer-accepted"]
+    assert len(peers) == 2, rows
+    worker, drain = peers
+    assert (worker["pid"], worker["uid"], worker["gid"]) == (pid, uid, gid), rows
+    assert (drain["pid"], drain["uid"], drain["gid"]) == (drain_pid, 62003, gid), rows
+    attempt, drain_attempt = worker["attempt"], drain["attempt"]
+    assert attempt < drain_attempt, rows
+    assert all(
+        row["event"] == "accepted" or row.get("attempt") in (attempt, drain_attempt)
+        for row in rows
+    ), rows
     events = [row for row in rows if row.get("attempt") == attempt]
     assert [row["event"] for row in events] == [
         "cancel-peer-accepted", "cancel-check-paused", "cancel-check-live",
@@ -2139,8 +2144,79 @@ def _check_ordinary_reconnect_trace(rows, *, pid, uid, port):
         "cancel-upstream-connect", "connected", "cancel-peer-closed", "end",
     ], events
     assert all(row["pid"] == pid for row in events), events
+    assert [row["port"] for row in events] == [
+        0, 0, 0, 0, port, port, port, 0, port, 0, port,
+    ], events
+    denied = [row for row in rows if row.get("attempt") == drain_attempt]
+    assert [row["event"] for row in denied] == [
+        "cancel-peer-accepted", "cancel-peer-closed",
+    ], denied
+    assert all(row["pid"] == drain_pid and row["port"] == 0 for row in denied), denied
     assert [row["port"] for row in rows if row["port"]] == [port] * 5, rows
-    assert [row["port"] for row in events if row["port"]] == [port] * 5, events
+
+
+def _ordinary_reconnect_fixture():
+    events = [
+        "cancel-peer-accepted", "cancel-check-paused", "cancel-check-live",
+        "cancel-upstream-bind", "reserve-start", "reserve-committed", "start",
+        "cancel-upstream-connect", "connected", "cancel-peer-closed", "end",
+    ]
+    rows = [
+        {"event": event, "pid": 101, "port": port, "attempt": 13}
+        for event, port in zip(events, [0, 0, 0, 0, 42001, 42001, 42001, 0, 42001, 0, 42001],
+                               strict=True)
+    ]
+    rows[0].update(uid=62002, gid=1001)
+    rows.insert(1, {"event": "accepted", "pid": 101, "port": 0})
+    rows.extend([
+        {"event": "cancel-peer-accepted", "pid": 102, "port": 0,
+         "attempt": 14, "uid": 62003, "gid": 1001},
+        {"event": "cancel-peer-closed", "pid": 102, "port": 0, "attempt": 14},
+    ])
+    return rows
+
+
+def test_ordinary_reconnect_trace_classifies_both_attempts():
+    _check_ordinary_reconnect_trace(
+        _ordinary_reconnect_fixture(), pid=101, uid=62002, gid=1001,
+        port=42001, drain_pid=102,
+    )
+
+
+@pytest.mark.parametrize("damage", [
+    "unclosed-drain", "extra-peer", "unknown-row", "wrong-drain-pid",
+    "wrong-drain-uid", "wrong-drain-gid", "drain-port", "duplicate-close",
+    "wrong-order", "wrong-worker-gid", "misplaced-port",
+])
+def test_ordinary_reconnect_trace_rejects_unclassified_attempts(damage):
+    rows = _ordinary_reconnect_fixture()
+    if damage == "unclosed-drain":
+        rows.pop()
+    elif damage == "extra-peer":
+        rows.append({"event": "cancel-peer-accepted", "pid": 103, "port": 0,
+                     "attempt": 15, "uid": 62004, "gid": 1001})
+    elif damage == "unknown-row":
+        rows.append({"event": "unknown", "pid": 102, "port": 0})
+    elif damage == "wrong-drain-pid":
+        rows[-2]["pid"] = 103
+    elif damage == "wrong-drain-uid":
+        rows[-2]["uid"] = 62004
+    elif damage == "wrong-drain-gid":
+        rows[-2]["gid"] = 1002
+    elif damage == "drain-port":
+        rows[-1]["port"] = 42002
+    elif damage == "duplicate-close":
+        rows.append(dict(rows[-1]))
+    elif damage == "wrong-order":
+        rows[-2], rows[-1] = rows[-1], rows[-2]
+    elif damage == "wrong-worker-gid":
+        rows[0]["gid"] = 1002
+    else:
+        rows[2]["port"], rows[5]["port"] = rows[5]["port"], rows[2]["port"]
+    with pytest.raises(AssertionError):
+        _check_ordinary_reconnect_trace(
+            rows, pid=101, uid=62002, gid=1001, port=42001, drain_pid=102,
+        )
 
 
 class _ConcurrentAdmissionTrace:
@@ -2984,19 +3060,22 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         assert _line(gate) == str(p / "socket" / ".s.PGSQL.15432")
                         # Group reachability alone must not allocate a slot.
                         outsider = (
-                            "import socket, sys; "
+                            "import os, socket, sys; "
                             "s = socket.socket(socket.AF_UNIX); s.settimeout(5); "
-                            "s.connect(sys.argv[1]); assert s.recv(1) == b''"
+                            "s.connect(sys.argv[1]); assert s.recv(1) == b''; "
+                            "print(os.getpid(), flush=True)"
                         )
                         def drain_accept_queue():
                             # A denied peer behind exited producers is a FIFO
                             # accept-loop barrier; it must never reserve a slot.
-                            subprocess.run(
+                            result = subprocess.run(
                                 ["sudo", "-n", "setpriv", "--reuid=62003", f"--regid={gid}",
                                  "--clear-groups", "--no-new-privs", sys.executable, "-I", "-c",
                                  outsider, str(p / "socket" / ".s.PGSQL.15432")],
-                                check=True, timeout=10,
+                                check=True, timeout=10, capture_output=True, text=True,
                             )
+                            assert result.stdout.strip().isdecimal()
+                            return int(result.stdout.strip())
 
                         strict_trace = _ConcurrentAdmissionTrace(p / "admission-trace")
 
@@ -3121,6 +3200,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             # Admission must reserve a slot, but PostgreSQL must deny it.
                             before = journal.read_bytes()
                             reconnect_offset = None
+                            reconnect_drain_pid = None
                             reconnect_marker = p / "track-late-retirement"
                             if ordinary_reconnect:
                                 # Preserve the original post-worker baseline. A
@@ -3190,7 +3270,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     result, reconnect_pid = _line(worker).split()
                                     assert result == "denied" and reconnect_pid.isdecimal()
                                     assert worker.wait(timeout=10) == 0
-                                drain_accept_queue()
+                                reconnect_drain_pid = drain_accept_queue()
                             finally:
                                 if ordinary_reconnect:
                                     reconnect_marker.unlink()
@@ -3203,7 +3283,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             while True:
                                 trace = read_trace()
                                 ended = {row["port"] for row in trace if row["event"] == "end"}
-                                if set(new_ports) <= ended or monotonic() >= deadline:
+                                drain_closed = not ordinary_reconnect or any(
+                                    row["event"] == "cancel-peer-closed"
+                                    and row["pid"] == reconnect_drain_pid
+                                    for row in trace[reconnect_offset:]
+                                )
+                                if (set(new_ports) <= ended and drain_closed) or monotonic() >= deadline:
                                     break
                                 sleep(0.05)
                             witness_rows = observer.execute(
@@ -3245,11 +3330,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 ], diagnostic
                             assert set(new_ports) <= ended and not active, diagnostic
                             if ordinary_reconnect:
-                                assert reconnect_offset is not None
+                                assert reconnect_offset is not None and reconnect_drain_pid is not None
                                 _check_ordinary_reconnect_trace(
                                     trace[reconnect_offset:], pid=int(reconnect_pid),
-                                    uid=uid, port=new_ports[0],
+                                    uid=uid, gid=gid, port=new_ports[0], drain_pid=reconnect_drain_pid,
                                 )
+                                reconnect_trace = trace
                             if late_upstream or ordinary_reconnect:
                                 assert server_evidence is not None
                                 server_evidence(source, new_ports[0], delivery_login, denied=True)
@@ -3332,6 +3418,15 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         ).fetchone() != (0,):
                             assert monotonic() < deadline, "server sessions failed to drain"
                             sleep(0.05)
+                        if ordinary_reconnect:
+                            # Re-pin after server denial, witness reconciliation,
+                            # tenant/audit checks and server-session drainage.
+                            assert read_trace() == reconnect_trace
+                            assert journal.read_bytes() == after
+                            assert observer.execute(
+                                "SELECT reservation_count, journal_sha256 "
+                                "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
+                            ).fetchall() == witness_rows
                         if exhaustion:
                             # The fourth slot is durably consumed even when the
                             # relay aborts before connecting. No reset on EOF.
