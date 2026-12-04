@@ -169,6 +169,30 @@ CREATE TRIGGER immutable_route_quarantine_intent
     BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.route_quarantine_intents
     FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
+-- Durable writer provenance for each successful scoped append. This records
+-- the independently authenticated witness database session, not the worker's
+-- upstream PostgreSQL session, physical peer, lease or retirement authority.
+-- No gateway, observer or provisioner receives direct table access.
+CREATE TABLE gasha_physical_witness.reservation_writers (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
+    login_oid oid NOT NULL,
+    backend_pid integer NOT NULL CHECK (backend_pid > 0),
+    server_started_at timestamptz NOT NULL,
+    transaction_id xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL,
+    PRIMARY KEY (installation, generation, reservation_count),
+    FOREIGN KEY (installation, generation, reservation_count)
+        REFERENCES gasha_physical_witness.reservations
+            (installation, generation, reservation_count)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+REVOKE ALL ON gasha_physical_witness.reservation_writers FROM PUBLIC;
+CREATE TRIGGER immutable_reservation_writers
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.reservation_writers
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Dedicated witness logins have no role memberships or raw witness object
 -- privileges. Deny even NOINHERIT memberships: SET ROLE may still be possible.
 -- This is a point-in-time database check, not a deployment-wide grant manifest
@@ -198,6 +222,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
           )
           AND NOT pg_catalog.has_any_column_privilege(
               r.oid, 'gasha_physical_witness.reservations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
           AND NOT pg_catalog.has_table_privilege(
               r.oid, 'gasha_physical_witness.retirement_observers',
@@ -334,30 +365,6 @@ BEGIN
         ORDER BY s.reservation_count DESC LIMIT 1;
 END;
 $witness$;
-
--- Durable writer provenance for each successful scoped append. This records
--- the independently authenticated witness database session, not the worker's
--- upstream PostgreSQL session, physical peer, lease or retirement authority.
--- No gateway, observer or provisioner receives direct table access.
-CREATE TABLE gasha_physical_witness.reservation_writers (
-    installation uuid NOT NULL,
-    generation uuid NOT NULL,
-    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
-    login_oid oid NOT NULL,
-    backend_pid integer NOT NULL CHECK (backend_pid > 0),
-    server_started_at timestamptz NOT NULL,
-    transaction_id xid8 NOT NULL,
-    recorded_at timestamptz NOT NULL,
-    PRIMARY KEY (installation, generation, reservation_count),
-    FOREIGN KEY (installation, generation, reservation_count)
-        REFERENCES gasha_physical_witness.reservations
-            (installation, generation, reservation_count)
-        ON DELETE RESTRICT ON UPDATE RESTRICT
-);
-REVOKE ALL ON gasha_physical_witness.reservation_writers FROM PUBLIC;
-CREATE TRIGGER immutable_reservation_writers
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.reservation_writers
-    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
 -- Serialize transitions on the owner-provisioned binding. No direct table
 -- access is granted. The caller provides the prior digest and the next digest,
