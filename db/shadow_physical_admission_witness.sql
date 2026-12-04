@@ -335,6 +335,30 @@ BEGIN
 END;
 $witness$;
 
+-- Durable writer provenance for each successful scoped append. This records
+-- the independently authenticated witness database session, not the worker's
+-- upstream PostgreSQL session, physical peer, lease or retirement authority.
+-- No gateway, observer or provisioner receives direct table access.
+CREATE TABLE gasha_physical_witness.reservation_writers (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
+    login_oid oid NOT NULL,
+    backend_pid integer NOT NULL CHECK (backend_pid > 0),
+    backend_started_at timestamptz NOT NULL,
+    transaction_id xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL,
+    PRIMARY KEY (installation, generation, reservation_count),
+    FOREIGN KEY (installation, generation, reservation_count)
+        REFERENCES gasha_physical_witness.reservations
+            (installation, generation, reservation_count)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+REVOKE ALL ON gasha_physical_witness.reservation_writers FROM PUBLIC;
+CREATE TRIGGER immutable_reservation_writers
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.reservation_writers
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Serialize transitions on the owner-provisioned binding. No direct table
 -- access is granted. The caller provides the prior digest and the next digest,
 -- but cannot skip a sequence, exceed capacity or select a different identity.
@@ -345,10 +369,12 @@ CREATE FUNCTION gasha_physical_witness.append(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
 DECLARE
     v_capacity integer;
+    v_login_oid oid;
+    v_backend_start timestamptz;
     v_count integer;
     v_digest text;
 BEGIN
-    SELECT b.capacity INTO v_capacity
+    SELECT b.capacity, r.oid INTO v_capacity, v_login_oid
     FROM gasha_physical_witness.bindings b
     JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
     WHERE r.rolname = session_user
@@ -382,6 +408,17 @@ BEGIN
     INSERT INTO gasha_physical_witness.reservations
         (installation, generation, reservation_count, journal_sha256)
     VALUES (p_installation, p_generation, v_count + 1, p_next);
+    -- Capture server-side session identity inside the same transaction as the
+    -- reservation. If this cannot be recorded, roll back the entire append.
+    SELECT a.backend_start INTO STRICT v_backend_start
+    FROM pg_catalog.pg_stat_activity a
+    WHERE a.pid = pg_catalog.pg_backend_pid() AND a.usesysid = v_login_oid;
+    INSERT INTO gasha_physical_witness.reservation_writers
+        (installation, generation, reservation_count, login_oid, backend_pid,
+         backend_started_at, transaction_id, recorded_at)
+    VALUES (p_installation, p_generation, v_count + 1, v_login_oid,
+            pg_catalog.pg_backend_pid(), v_backend_start,
+            pg_catalog.pg_current_xact_id(), clock_timestamp());
     RETURN v_count + 1;
 END;
 $witness$;
