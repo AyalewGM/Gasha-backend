@@ -9,6 +9,7 @@ import json
 import os
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -371,6 +372,45 @@ def _root(*args):
     return subprocess.check_output(["sudo", "-n", *map(str, args)], timeout=90)
 
 
+# This fragment runs only in the disposable test wrapper/provider.  It
+# contains no credentials and must never create or replace a marker inode.
+_PID_MARKER_WRITER = """
+def publish_fixture_pid(path, install, require_readonly):
+    import os
+    import stat
+    if require_readonly:
+        assert os.statvfs(install).f_flag & os.ST_RDONLY
+        assert not os.statvfs(path).f_flag & os.ST_RDONLY
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        assert (info.st_uid, info.st_gid) == (os.getuid(), os.getgid())
+        assert stat.S_IMODE(info.st_mode) == 0o644 and info.st_size == 0
+        payload = str(os.getpid()).encode("ascii")
+        assert os.write(fd, payload) == len(payload)
+    finally:
+        os.close(fd)
+"""
+
+
+def _read_fixture_pid(path, uid, gid):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        assert (info.st_uid, info.st_gid) == (uid, gid)
+        assert stat.S_IMODE(info.st_mode) == 0o644
+        raw = os.read(fd, 32)
+        if not raw:
+            return None
+        assert raw.isdigit() and 1 < int(raw) and str(int(raw)).encode() == raw
+        assert not os.read(fd, 1)
+        return int(raw)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
     """Disposable owner-staged paths; exercise real launcher, worker and supervisor.
@@ -383,9 +423,17 @@ def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
     unit_path = None
     unit_name = staged.name + ".service"
     runtime_name = staged.name + "-runtime"
-    owner_pid = staged / "owner.pid"
-    worker_pid = staged / "worker.pid"
+    evidence = staged
     try:
+        if systemd:
+            # Separate writable evidence from the immutable install mount.
+            # The worker can write its inode, never replace either marker.
+            evidence = Path(_root(
+                "mktemp", "-d", "/run/gasha-connected-pids-XXXXXX",
+            ).decode().strip())
+            _root("chmod", "0755", evidence)
+        owner_pid = evidence / "owner.pid"
+        worker_pid = evidence / "worker.pid"
         _root("chmod", "0755", staged)
         _root("install", "-d", "-m", "0711", staged / "run")
         _root("install", "-m", "0444", repo / "scripts/shadow_worker_service.py",
@@ -427,13 +475,14 @@ def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
         # path and numeric identity configuration are replaced, not admission.
         wrapper = (
             "import os, runpy, sys\nfrom pathlib import Path\n"
-            f"main = runpy.run_path({str(staged / 'service.py')!r})['main']\n"
+            + _PID_MARKER_WRITER
+            + f"main = runpy.run_path({str(staged / 'service.py')!r})['main']\n"
             "config = main.__globals__\n"
             + "".join(f"config[{key!r}] = Path({str(value)!r})\n"
                       for key, value in config.items())
             + f"config['_identity'] = lambda: ({uid}, {gid})\n"
             + f"if not sys.argv[1:] and Path({str(marker)!r}).exists():\n"
-            + f"    Path({str(owner_pid)!r}).write_text(str(os.getpid()))\n"
+            + f"    publish_fixture_pid({str(owner_pid)!r}, {str(staged)!r}, {systemd!r})\n"
             + "sys.exit(main())\n"
         )
         # Generated fictional credentials exist only in a private temporary
@@ -465,14 +514,15 @@ def configuration():
     policy = AlertIntentPolicy("tenant-a", AlertPolicy(
         "synthetic-alerts-v1", 0.7, (("HIGH_DEVICE_SESSION_RISK", "ATO-02"),),
     ))
-    Path(pid_file).write_text(str(os.getpid()))
+    publish_fixture_pid(pid_file, install_path, require_readonly)
     return dict(policy=policy, credential=lambda: principal, endpoint=endpoint,
                 gateway_route=transport.WorkerGatewayRoute(15432, os.getuid()),
                 login=values["login"], schema=values["schema"],
                 binding_id=UUID(values["binding"]))
 """
-        adapter += (
+        adapter += _PID_MARKER_WRITER + (
             f"\nvalues = {values!r}\n"
+            f"install_path = {str(staged)!r}\nrequire_readonly = {systemd!r}\n"
             f"socket_dir = {str(scratch / 'socket')!r}\n"
             f"ca_file = {str(ca)!r}\nca_digest = {sha256(ca.read_bytes()).hexdigest()!r}\n"
             f"pid_file = {str(worker_pid)!r}\n"
@@ -522,6 +572,8 @@ def configuration():
                 unit_source.flush()
                 _root("install", "-m", "0644", unit_source.name, unit_path)
             _root("systemctl", "daemon-reload")
+            assert _read_fixture_pid(owner_pid, 0, 0) is None
+            assert _read_fixture_pid(worker_pid, uid, gid) is None
             _root("systemctl", "start", unit_name)
             yield unit_name, owner_pid, worker_pid
             return
@@ -530,6 +582,21 @@ def configuration():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         yield child, owner_pid, worker_pid
+    except Exception:
+        if unit_path is not None:
+            # Allowlisted, structured status only; never dump the provider,
+            # raw process environment, command output or credential-bearing logs.
+            for prop in (
+                "ActiveState", "SubState", "Result", "ExecMainCode",
+                "ExecMainStatus", "MainPID", "InvocationID",
+            ):
+                try:
+                    print(f"synthetic systemd failure {prop}={_unit_property(unit_name, prop)}")
+                except (OSError, subprocess.SubprocessError):
+                    print(f"synthetic systemd failure {prop}=unavailable")
+            print("synthetic systemd marker bytes:", owner_pid.stat().st_size,
+                  worker_pid.stat().st_size)
+        raise
     finally:
         if unit_path is not None:
             try:
@@ -544,6 +611,8 @@ def configuration():
                 child.terminate()
             child.wait(timeout=10)
         _root("rm", "-rf", "--", staged)
+        if evidence != staged:
+            _root("rm", "-rf", "--", evidence)
 
 
 @contextmanager
@@ -714,7 +783,9 @@ def _exercise_systemd_graceful_service(
                     "AND query LIKE '%%shadow_complete_claimed_alert%%' "
                     "AND %s = ANY(pg_blocking_pids(pid))", (login, blocker_pid),
                 ).fetchall()
-                if blocked and owner.read_text().isdecimal() and worker.read_text().isdecimal():
+                owner_id = _read_fixture_pid(owner, 0, 0)
+                worker_id = _read_fixture_pid(worker, uid, gid)
+                if blocked and owner_id is not None and worker_id is not None:
                     break
                 assert _unit_property(unit, "ActiveState") == "active"
                 assert monotonic() < deadline, "no qualified effect blocked on audit insert"
@@ -729,13 +800,33 @@ def _exercise_systemd_graceful_service(
                     "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
                     "AND lease_token IS NOT NULL AND attempts = 1"
                 ).fetchone()["n"] == 1
-            owner_id, worker_id = int(owner.read_text()), int(worker.read_text())
+            assert owner_id is not None and worker_id is not None
+            assert owner_id != worker_id
             assert int(_unit_property(unit, "MainPID")) == owner_id
+            invocation = _unit_property(unit, "InvocationID")
+            assert len(invocation) == 32 and int(invocation, 16) != 0
             assert _unit_property(unit, "KillMode") == "mixed"
             assert _unit_property(unit, "TimeoutStopUSec") == "45s"
             owner_fd = os.pidfd_open(owner_id)
             worker_fd = os.pidfd_open(worker_id)
             try:
+                assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                status = dict(
+                    line.split(":", 1) for line in
+                    _root("cat", f"/proc/{worker_id}/status").decode().splitlines()
+                    if ":" in line
+                )
+                assert int(status["PPid"]) == owner_id
+                assert list(map(int, status["Uid"].split())) == [uid] * 4
+                assert list(map(int, status["Gid"].split())) == [gid] * 4
+                cgroup = _unit_property(unit, "ControlGroup")
+                assert cgroup.startswith("/") and cgroup.endswith("/" + unit)
+                for pid in (owner_id, worker_id):
+                    assert f"0::{cgroup}" in _root(
+                        "cat", f"/proc/{pid}/cgroup",
+                    ).decode().splitlines()
+                assert _unit_property(unit, "InvocationID") == invocation
+                assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
                 _root("systemctl", "stop", "--no-block", unit)
                 deadline = monotonic() + 2
                 while _unit_property(unit, "ActiveState") != "deactivating":
@@ -744,6 +835,14 @@ def _exercise_systemd_graceful_service(
                 # Allow the bounded signal relay to stop future polling.
                 sleep(0.4)
                 assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                lock = Path("/run") / (unit.removesuffix(".service") + "-runtime") / "owner.lock"
+                # The root launcher must retain its exclusion lock while
+                # the admitted worker is still draining the blocked effect.
+                lock_probe = subprocess.run(
+                    ["sudo", "-n", "flock", "-n", "-E", "73", str(lock), "true"],
+                    capture_output=True, timeout=5, check=False,
+                )
+                assert lock_probe.returncode == 73
                 assert upstream.execute(
                     "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
                 ).fetchone() == (True,)
