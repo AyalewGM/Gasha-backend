@@ -3013,6 +3013,30 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         **(witness_options | {"sslmode": "disable"}),
                         user="witness_gateway", password=witness_password,
                     )
+                # A scoped append and its server-derived writer row must
+                # roll back together, even when the login has no table access.
+                with psycopg.connect(
+                    **witness_options, user="witness_gateway", password=witness_password,
+                ) as writer:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        writer.execute("SELECT * FROM gasha_physical_witness.reservation_writers")
+                    with writer.transaction(force_rollback=True):
+                        assert writer.execute(
+                            "SELECT gasha_physical_witness.append(%s,%s,0,%s,%s)",
+                            (*identity, sha256(header).hexdigest(),
+                             sha256(header + b"12345\n").hexdigest()),
+                        ).fetchone() == (1,)
+                        assert writer.execute(
+                            "SELECT reservation_count FROM gasha_physical_witness.latest(%s,%s)",
+                            identity,
+                        ).fetchone() == (1,)
+                    assert writer.execute(
+                        "SELECT reservation_count FROM gasha_physical_witness.latest(%s,%s)",
+                        identity,
+                    ).fetchone() == (0,)
+                assert observer.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+                ).fetchone() == (0,)
                 journal = p / "journal"
                 journal.write_bytes(header)
                 journal.chmod(0o600)
@@ -3565,6 +3589,33 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             assert observer.execute(
                                 "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
                             ).fetchone() == (reserved,)
+                    # The gateway has exited. Writer provenance must remain
+                    # durable, one row per non-seed reservation, with no
+                    # authority granted to the gateway to rewrite history.
+                    writer_rows = observer.execute(
+                        "SELECT w.reservation_count, w.login_oid = b.login_oid, "
+                        "w.backend_pid > 0, "
+                        "w.server_started_at = pg_postmaster_start_time(), "
+                        "w.recorded_at >= w.server_started_at, "
+                        "w.transaction_id::text "
+                        "FROM gasha_physical_witness.reservation_writers w "
+                        "JOIN gasha_physical_witness.bindings b USING (installation, generation) "
+                        "ORDER BY w.reservation_count"
+                    ).fetchall()
+                    counts = observer.execute(
+                        "SELECT reservation_count FROM gasha_physical_witness.reservations "
+                        "WHERE reservation_count > 0 ORDER BY reservation_count"
+                    ).fetchall()
+                    assert counts
+                    assert [row[:5] for row in writer_rows] == [
+                        (count, True, True, True, True) for (count,) in counts
+                    ]
+                    assert len({row[5] for row in writer_rows}) == len(counts)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        observer.execute(
+                            "UPDATE gasha_physical_witness.reservation_writers "
+                            "SET backend_pid = backend_pid"
+                        )
                     # The independent scoring connection must still commit.
                     intents.score(outbox, intents.alerts.event())
                     with intents.alerts.connect(outbox) as check:
