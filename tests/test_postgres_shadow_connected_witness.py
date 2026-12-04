@@ -949,12 +949,13 @@ def _wait_for_crash_trace(gate, read_trace, pid, terminal):
 def _exercise_witness_crash(
     mode, scratch, gate, command, env, worker_args, journal, header,
     observer, upstream, worker_login, delivery_login, outbox,
-    read_trace, drain_accept_queue,
+    read_trace, drain_accept_queue, worker_password,
 ):
     """Real witness commit and journal fsync boundaries, with actual SIGKILL."""
     from psycopg import sql
 
-    synced = mode == "restricted-journal-crash"
+    nonexhausted = mode == "restricted-journal-crash-nonexhausted"
+    synced = mode != "restricted-witness-crash"
     marker = scratch / ("crash-after-journal-sync" if synced else "crash-after-witness")
     endpoint = scratch / "socket" / ".s.PGSQL.15432"
     raw_peer = (
@@ -1022,13 +1023,84 @@ def _exercise_witness_crash(
     if synced:
         with _process(command, env) as restarted:
             assert _line(restarted) == str(endpoint)
-            with _process(args) as denied:
-                denied_pid = int(_line(denied))
-                assert denied.wait(timeout=5) == 0
-            drain_accept_queue()
-            assert [row for row in read_trace() if row["pid"] == denied_pid] == [
-                {"event": "accepted", "pid": denied_pid, "port": 0},
-            ]
+            if nonexhausted:
+                # The consumed port never connected upstream. Rebind it
+                # deterministically while one independent slot remains.
+                forced = scratch / "force-retained-port"
+                start = len(read_trace())
+                forced.write_text(str(port))
+                try:
+                    with _process(args) as denied:
+                        denied_pid = int(_line(denied))
+                        assert denied.wait(timeout=5) == 0
+                finally:
+                    forced.unlink()
+                drain_accept_queue()
+                rows = read_trace()[start:]
+                assert [row["event"] for row in rows] == [
+                    "forced-peer-accepted", "accepted", "forced-bound", "forced-peer-closed",
+                ], rows
+                assert all(row["pid"] == denied_pid for row in rows), rows
+                assert rows[0]["attempt"] == rows[2]["attempt"] == rows[3]["attempt"]
+                assert rows[2]["candidate_port"] == port
+                assert journal.read_bytes() == expected_journal
+                assert witness_rows() == expected_rows
+                assert effects() == before
+                assert not any(row["event"] in ("start", "connected") for row in read_trace())
+                # Remaining capacity must be usable by a real TLS/SCRAM
+                # database login, not merely a raw kernel-authenticated peer.
+                start = len(read_trace())
+                with _process([*worker_args, "allowed"]) as worker:
+                    worker.stdin.write(worker_password + "\n")
+                    worker.stdin.flush()
+                    backend_pid = int(_line(worker))
+                    state = journal.read_bytes()
+                    assert state.startswith(expected_journal)
+                    new_ports = state[len(expected_journal):].splitlines()
+                    assert len(new_ports) == 1
+                    new_port = int(new_ports[0])
+                    assert 1 <= new_port <= 65535 and new_port != port
+                    assert upstream.execute(
+                        "SELECT client_port, usename FROM pg_stat_activity WHERE pid = %s",
+                        (backend_pid,),
+                    ).fetchone() == (new_port, worker_login)
+                    expected_journal += f"{new_port}\n".encode()
+                    expected_rows.append((2, sha256(expected_journal).hexdigest()))
+                    assert state == expected_journal
+                    assert witness_rows() == expected_rows
+                    worker.stdin.write("\n")
+                    worker.stdin.flush()
+                    assert worker.wait(timeout=10) == 0
+                drain_accept_queue()
+                deadline = monotonic() + 5
+                while True:
+                    rows = read_trace()[start:]
+                    if rows and rows[-1]["event"] == "end":
+                        break
+                    assert monotonic() < deadline and restarted.poll() is None, rows
+                    sleep(0.02)
+                assert [row["event"] for row in rows] == [
+                    "accepted", "reserve-start", "reserve-committed",
+                    "start", "connected", "end",
+                ], rows
+                assert len({row["pid"] for row in rows}) == 1, rows
+                assert rows[0]["port"] == 0
+                assert all(row["port"] == new_port for row in rows[1:]), rows
+                deadline = monotonic() + 5
+                while upstream.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = %s",
+                    (worker_login,),
+                ).fetchone() != (0,):
+                    assert monotonic() < deadline
+                    sleep(0.05)
+            else:
+                with _process(args) as denied:
+                    denied_pid = int(_line(denied))
+                    assert denied.wait(timeout=5) == 0
+                drain_accept_queue()
+                assert [row for row in read_trace() if row["pid"] == denied_pid] == [
+                    {"event": "accepted", "pid": denied_pid, "port": 0},
+                ]
             assert restarted.poll() is None
     else:
         result = subprocess.run(command, env=env, text=True, capture_output=True,
@@ -1039,7 +1111,8 @@ def _exercise_witness_crash(
     assert journal.read_bytes() == expected_journal
     assert witness_rows() == expected_rows
     assert effects() == before
-    assert not any(row["event"] in ("start", "connected") for row in read_trace())
+    if not nonexhausted:
+        assert not any(row["event"] in ("start", "connected") for row in read_trace())
     # Scoring remains independent even when the gateway cannot restart or
     # has no capacity. No alert/case/audit effect is invented for the intent.
     intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
@@ -1056,7 +1129,8 @@ def _exercise_witness_crash(
 
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-witness-crash",
-             "restricted-journal-crash", "installed-service", "installed-revocation",
+             "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
+             "installed-service", "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
              "installed-revocation-cancelled", "installed-revocation-cancelled-repeat"],
 )
@@ -1067,7 +1141,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     from psycopg import sql
 
     exhaustion = mode == "restricted-exhaustion"
-    crash = mode in ("restricted-witness-crash", "restricted-journal-crash")
+    crash = mode in ("restricted-witness-crash", "restricted-journal-crash",
+                     "restricted-journal-crash-nonexhausted")
     installed = not mode.startswith("restricted")
     revoked = mode.startswith("installed-revocation")
     delayed = mode == "installed-revocation-delayed"
@@ -1119,7 +1194,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
         uuid4().hex for _ in range(4)
     )
     worker_login = "gasha_connected_" + token
-    capacity = 1 if crash else (32 if installed else 4)
+    capacity = 2 if mode == "restricted-journal-crash-nonexhausted" else (
+        1 if crash else (32 if installed else 4)
+    )
     uid, gid = 62002, os.getgid()
     assert os.getuid() != uid
     with TemporaryDirectory(prefix="gasha-connected-", dir="/tmp") as scratch:
@@ -1304,7 +1381,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             _exercise_witness_crash(
                                 mode, p, gate, command, env, worker_args, journal, header,
                                 observer, upstream, worker_login, delivery_login, outbox,
-                                read_trace, drain_accept_queue,
+                                read_trace, drain_accept_queue, worker_password,
                             )
                             return
                         with _process([*worker_args, "allowed"]) as worker:
