@@ -759,8 +759,11 @@ def _connected_scratch(systemd):
 
 def _exercise_systemd_graceful_service(
     repo, scratch, values, uid, gid, outbox, upstream, login, *, forced=False,
+    parent_loss=False,
 ):
-    """Actual systemd ordinary or forced stop during a qualified effect."""
+    """Actual systemd ordinary stop, forced deadline or parent loss during an effect."""
+    assert not (forced and parent_loss)
+    interrupted = forced or parent_loss
     def wait_receipts(expected):
         deadline = monotonic() + 20
         while True:
@@ -857,31 +860,9 @@ def _exercise_systemd_graceful_service(
                     assert upstream.execute(
                         "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
                     ).fetchone() == (True,)
-                stop_started = monotonic()
-                _root("systemctl", "stop", "--no-block", unit)
-                deadline = monotonic() + 2
-                while _unit_property(unit, "ActiveState") != "deactivating":
-                    assert monotonic() < deadline
-                    sleep(0.02)
-                if forced:
-                    # In mixed mode the child only receives TERM from the
-                    # launcher. A stopped child cannot run its handler; the
-                    # kernel's shared pending signal proves actual forwarding.
-                    deadline = monotonic() + 2
-                    while True:
-                        pending = worker_status()
-                        assert pending["State"].split()[0] == "T"
-                        if int(pending["ShdPnd"], 16) & (1 << (signal.SIGTERM - 1)):
-                            break
-                        assert monotonic() < deadline, "launcher did not forward TERM"
-                        sleep(0.02)
-                else:
-                    # Ordinary-stop relay observation is a separate evidence gap.
-                    sleep(0.4)
-                assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
                 lock = Path("/run") / (unit.removesuffix(".service") + "-runtime") / "owner.lock"
-                # The root launcher must retain its exclusion lock while
-                # the admitted worker is still draining the blocked effect.
+
+                # Check the original exclusion boundary before any signal.
                 def assert_owner_lock():
                     lock_probe = subprocess.run(
                         ["sudo", "-n", "flock", "-n", "-E", "73", str(lock), "true"],
@@ -890,35 +871,81 @@ def _exercise_systemd_graceful_service(
                     assert lock_probe.returncode == 73
 
                 assert_owner_lock()
-                if forced:
-                    # The real SQL lock timeout is 5s (statement timeout 15s).
-                    # Observe cancellation while the stopped process still
-                    # owns its lease; do not pretend SQL stays active for 45s.
-                    deadline = monotonic() + 15
-                    while upstream.execute(
-                        "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
-                    ).fetchone() != (False,):
-                        assert monotonic() < deadline, "qualified SQL did not time out"
-                        sleep(0.05)
-                    # Keep the audit blocker held through the actual hard
-                    # deadline. Verify lock ownership shortly before expiry.
-                    while monotonic() - stop_started < 40:
-                        assert _unit_property(unit, "ActiveState") == "deactivating"
-                        assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
-                        sleep(0.2)
-                    assert_owner_lock()
-                    assert select.select([owner_fd], [], [], 15)[0]
-                    assert select.select([worker_fd], [], [], 5)[0]
-                    assert 44 <= monotonic() - stop_started <= 60
-                    # Release only after both real processes are gone.
-                    blocker.commit()
-                else:
+                if parent_loss:
+                    # Kill the exact main process, not the unit/cgroup. systemd
+                    # may also clean up the child; this proves installed
+                    # containment, not exclusive attribution to PR_SET_PDEATHSIG.
                     assert upstream.execute(
                         "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
                     ).fetchone() == (True,)
-                    blocker.commit()
-                    assert select.select([owner_fd], [], [], 10)[0]
+                    assert _unit_property(unit, "InvocationID") == invocation
+                    assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                    _root("kill", "-KILL", owner_id)
+                    assert select.select([owner_fd], [], [], 5)[0]
                     assert select.select([worker_fd], [], [], 5)[0]
+                    # Retain the blocker until the original login sessions have
+                    # gone, so the interrupted effect cannot commit on release.
+                    deadline = monotonic() + 20
+                    while upstream.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
+                    ).fetchone() != (0,):
+                        assert monotonic() < deadline, "parent-loss sessions survived"
+                        sleep(0.05)
+                    blocker.commit()
+                else:
+                    stop_started = monotonic()
+                    _root("systemctl", "stop", "--no-block", unit)
+                    deadline = monotonic() + 2
+                    while _unit_property(unit, "ActiveState") != "deactivating":
+                        assert monotonic() < deadline
+                        sleep(0.02)
+                    if forced:
+                        # In mixed mode the child only receives TERM from the
+                        # launcher. A stopped child cannot run its handler; the
+                        # kernel's shared pending signal proves actual forwarding.
+                        deadline = monotonic() + 2
+                        while True:
+                            pending = worker_status()
+                            assert pending["State"].split()[0] == "T"
+                            if int(pending["ShdPnd"], 16) & (1 << (signal.SIGTERM - 1)):
+                                break
+                            assert monotonic() < deadline, "launcher did not forward TERM"
+                            sleep(0.02)
+                    else:
+                        # Ordinary-stop relay observation is a separate evidence gap.
+                        sleep(0.4)
+                    assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                    # The launcher retains the lock while draining.
+                    assert_owner_lock()
+                    if forced:
+                        # The real SQL lock timeout is 5s (statement timeout 15s).
+                        # Observe the blocking relation disappear while the process still
+                        # owns its lease; do not pretend SQL stays active for 45s.
+                        deadline = monotonic() + 15
+                        while upstream.execute(
+                            "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
+                        ).fetchone() != (False,):
+                            assert monotonic() < deadline, "qualified SQL blocking relation persisted"
+                            sleep(0.05)
+                        # Keep the audit blocker held through the actual hard
+                        # deadline. Verify lock ownership shortly before expiry.
+                        while monotonic() - stop_started < 40:
+                            assert _unit_property(unit, "ActiveState") == "deactivating"
+                            assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                            sleep(0.2)
+                        assert_owner_lock()
+                        assert select.select([owner_fd], [], [], 15)[0]
+                        assert select.select([worker_fd], [], [], 5)[0]
+                        assert 44 <= monotonic() - stop_started <= 60
+                        # Release only after both real processes are gone.
+                        blocker.commit()
+                    else:
+                        assert upstream.execute(
+                            "SELECT %s = ANY(pg_blocking_pids(%s))", (blocker_pid, blocked[0][0]),
+                        ).fetchone() == (True,)
+                        blocker.commit()
+                        assert select.select([owner_fd], [], [], 10)[0]
+                        assert select.select([worker_fd], [], [], 5)[0]
             finally:
                 os.close(worker_fd)
                 os.close(owner_fd)
@@ -926,15 +953,39 @@ def _exercise_systemd_graceful_service(
             while _unit_property(unit, "ActiveState") == "deactivating":
                 assert monotonic() < deadline
                 sleep(0.05)
-            if forced:
+            if parent_loss:
+                assert _unit_property(unit, "ActiveState") == "failed"
+                assert _unit_property(unit, "Result") == "signal"
+                assert _unit_property(unit, "ExecMainStatus") == str(signal.SIGKILL.value)
+                assert _unit_property(unit, "MainPID") == "0"
+            elif forced:
                 assert _unit_property(unit, "ActiveState") == "failed"
                 assert _unit_property(unit, "Result") == "timeout"
                 assert _unit_property(unit, "ExecMainStatus") == str(signal.SIGKILL.value)
             else:
                 assert _unit_property(unit, "ActiveState") == "inactive"
                 assert _unit_property(unit, "Result") == "success"
-            expected = 0 if forced else 1
+            expected = 0 if interrupted else 1
             wait_receipts(expected)
+            if parent_loss:
+                # A prompt parent exit may leave a still-live durable lease.
+                # Wait for its natural expiry without changing lease or clock.
+                deadline = monotonic() + 60
+                while True:
+                    with intents.alerts.connect(outbox) as check:
+                        lease = check.execute(
+                            "SELECT event_id, lease_token, "
+                            "leased_until <= clock_timestamp() AS expired "
+                            "FROM shadow_alert_delivery WHERE tenant_id = 'tenant-a' "
+                            "AND state = 'pending' AND attempts = 1"
+                        ).fetchall()
+                    assert len(lease) == 1
+                    assert lease[0]["event_id"] == claimed[0]["event_id"]
+                    assert lease[0]["lease_token"] == claimed[0]["lease_token"]
+                    if lease[0]["expired"]:
+                        break
+                    assert monotonic() < deadline, "original lease did not expire"
+                    sleep(0.1)
             with intents.alerts.connect(outbox) as check:
                 assert intents.count(check, "evaluation_alerts") == expected
                 assert intents.count(check, "analyst_case_events") == expected
@@ -942,7 +993,7 @@ def _exercise_systemd_graceful_service(
                     "SELECT count(*) AS n FROM security_audit_events "
                     "WHERE action = 'alert.generate'"
                 ).fetchone()["n"] == expected
-                if forced:
+                if interrupted:
                     expired = check.execute(
                         "SELECT event_id, lease_token FROM shadow_alert_delivery "
                         "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
@@ -962,7 +1013,8 @@ def _exercise_systemd_graceful_service(
                 sleep(0.05)
             assert foreign_rows() == foreign_before
             print("synthetic systemd stop:", {
-                "forced": forced, "committed": expected, "unclaimed": 1,
+                "forced": forced, "parent_loss": parent_loss,
+                "committed": expected, "unclaimed": 1,
             })
     # A separate owner invocation reconciles the remaining intent through
     # the same witnessed route; outer assertions require one deduped case.
@@ -984,7 +1036,7 @@ def _exercise_systemd_graceful_service(
             for delivery in deliveries:
                 assert delivery["state"] == "delivered" and delivery["lease_token"] is None
                 assert delivery["attempts"] == (
-                    2 if forced and delivery["event_id"] == claimed[0]["event_id"] else 1
+                    2 if interrupted and delivery["event_id"] == claimed[0]["event_id"] else 1
                 )
         assert foreign_rows() == foreign_before
         _root("systemctl", "stop", unit)
@@ -1917,6 +1969,7 @@ def _exercise_concurrent_terminal_outcomes(
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
              "installed-service", "installed-systemd-graceful", "installed-systemd-forced",
+             "installed-systemd-parent-loss",
              "installed-revocation",
              "installed-revocation-delayed", "installed-revocation-retiring",
               "installed-revocation-late-upstream",
@@ -2347,6 +2400,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             _exercise_systemd_graceful_service(
                                 root, p, delivery_config, uid, gid, outbox, upstream,
                                 delivery_login, forced=mode == "installed-systemd-forced",
+                                parent_loss=mode == "installed-systemd-parent-loss",
                             )
                         elif installed:
                             _exercise_installed_service(
