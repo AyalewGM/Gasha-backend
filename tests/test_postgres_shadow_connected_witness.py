@@ -1145,6 +1145,106 @@ def _exercise_witness_crash(
         ).fetchone()["n"] == 2
 
 
+class _ConcurrentAdmissionTrace:
+    """Pin the complete append-only test trace across all overlap rounds."""
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = None
+        self.prefix = b""
+
+    def read(self):
+        try:
+            stream = self.path.open("rb")
+        except FileNotFoundError:
+            assert self.identity is None, "admission trace disappeared after creation"
+            # Only the bounded initial readiness poll may see no file yet.
+            return []
+        with stream:
+            info = os.fstat(stream.fileno())
+            identity = (info.st_dev, info.st_ino)
+            if self.identity is None:
+                self.identity = identity
+            assert identity == self.identity, "admission trace replaced"
+            raw = stream.read()
+        current = self.path.stat()
+        assert (current.st_dev, current.st_ino) == identity, "admission trace replaced"
+        assert raw.startswith(self.prefix), "admission trace prefix changed or truncated"
+        assert not raw or raw.endswith(b"\n"), "incomplete admission trace record"
+        rows = []
+        attempts = set()
+        for line in raw.splitlines():
+            assert line.strip(), "empty admission trace record"
+            row = json.loads(line)
+            assert isinstance(row, dict), "malformed admission trace record"
+            assert isinstance(row.get("event"), str) and row["event"].strip()
+            assert type(row.get("pid")) is int and row["pid"] > 0
+            assert type(row.get("port")) is int and 0 <= row["port"] <= 65535
+            if row["event"] in ("cancel-peer-accepted", "forced-peer-accepted"):
+                attempt = row.get("attempt")
+                assert type(attempt) is int and attempt > 0
+                assert attempt not in attempts, "duplicate admission attempt"
+                attempts.add(attempt)
+            elif "attempt" in row:
+                assert type(row["attempt"]) is int and row["attempt"] in attempts
+            rows.append(row)
+        self.prefix = raw
+        return rows
+
+
+def _trace_record(attempt=1):
+    return (json.dumps({
+        "event": "cancel-peer-accepted", "pid": 10, "port": 0, "attempt": attempt,
+    }) + "\n").encode()
+
+
+def test_concurrent_trace_initial_creation_and_append(tmp_path):
+    path = tmp_path / "admission-trace"
+    trace = _ConcurrentAdmissionTrace(path)
+    assert trace.read() == []
+    path.touch()
+    assert trace.read() == []
+    path.write_bytes(_trace_record())
+    assert [row["attempt"] for row in trace.read()] == [1]
+    with path.open("ab") as stream:
+        stream.write(_trace_record(2))
+    assert [row["attempt"] for row in trace.read()] == [1, 2]
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "truncated", "rewritten", "replaced", "incomplete",
+    "empty-record", "malformed", "bad-shape", "duplicate-attempt",
+])
+def test_concurrent_trace_rejects_changed_evidence(tmp_path, damage):
+    path = tmp_path / "admission-trace"
+    trace = _ConcurrentAdmissionTrace(path)
+    initial = _trace_record()
+    path.write_bytes(initial)
+    assert len(trace.read()) == 1
+    if damage == "missing":
+        path.unlink()
+    elif damage == "truncated":
+        path.write_bytes(b"")
+    elif damage == "rewritten":
+        path.write_bytes(_trace_record(2))
+    elif damage == "replaced":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(initial)
+        replacement.replace(path)
+    else:
+        additions = {
+            "incomplete": b'{"event":',
+            "empty-record": b"\n",
+            "malformed": b"not-json\n",
+            "bad-shape": b"{}\n",
+            "duplicate-attempt": initial,
+        }
+        with path.open("ab") as stream:
+            stream.write(additions[damage])
+    with pytest.raises((AssertionError, ValueError)):
+        trace.read()
+
+
 def _exercise_concurrent_terminal_outcomes(
     scratch, gate, worker_args, journal, header, observer, upstream,
     worker_login, delivery_login, outbox, read_trace, drain_accept_queue, worker_password,
@@ -1153,7 +1253,7 @@ def _exercise_concurrent_terminal_outcomes(
     """A live or reserved-aborted relay overlaps closed peers and a denied UID."""
     from psycopg import sql
 
-    trace_offset = len(read_trace()) if (scratch / "admission-trace").exists() else 0
+    trace_offset = len(read_trace())
     full_trace = read_trace
 
     def read_trace():
@@ -1177,13 +1277,16 @@ def _exercise_concurrent_terminal_outcomes(
             "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
         ).fetchall()
 
-    def wait_for(predicate):
+    def wait_for(predicate, *, live=None):
         deadline = monotonic() + 5
         while True:
+            assert gate.poll() is None, "admission gateway exited"
+            if live is not None:
+                assert live.poll() is None, "initial peer exited before readiness"
             rows = read_trace()
             if predicate(rows):
                 return rows
-            assert gate.poll() is None and monotonic() < deadline, rows
+            assert monotonic() < deadline, rows
             sleep(0.02)
 
     def events_for(rows, attempt):
@@ -1232,7 +1335,9 @@ def _exercise_concurrent_terminal_outcomes(
                 live.stdin.flush()
             peer_or_backend_pid = int(_line(live))
             boundary = "reserved-abort-paused" if abort else "connected"
-            rows = wait_for(lambda rows: any(row["event"] == boundary for row in rows))
+            rows = wait_for(
+                lambda rows: any(row["event"] == boundary for row in rows), live=live,
+            )
             state = journal.read_bytes()
             assert state.startswith(initial)
             port = int(state[len(initial):].strip())
@@ -1628,12 +1733,14 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         if mode in ("restricted-concurrent-terminal",
                                     "restricted-concurrent-reserved-abort"):
                             abort = mode == "restricted-concurrent-reserved-abort"
+                            trace = _ConcurrentAdmissionTrace(p / "admission-trace")
                             for _ in range(2 if abort else 1):
                                 _exercise_concurrent_terminal_outcomes(
                                     p, gate, worker_args, journal, header, observer, upstream,
-                                    worker_login, delivery_login, outbox, read_trace,
+                                    worker_login, delivery_login, outbox, trace.read,
                                     drain_accept_queue, worker_password, abort=abort,
                                 )
+                            assert trace.read(), "missing concurrent admission evidence"
                             with connect("work_b") as foreign:
                                 assert foreign.execute("SELECT 1 AS n").fetchone()["n"] == 1
                             return
