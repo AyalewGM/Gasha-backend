@@ -199,7 +199,7 @@ def _server_connection_evidence(upstream, container, *, enabled):
                     # reader must have consumed preceding pipe writes before
                     # the marker is visible. Process exit alone is insufficient.
                     marker = "gasha_ci_log_barrier_" + uuid4().hex
-                    upstream.execute(sql.SQL("DO $ BEGIN RAISE LOG {}; END $").format(
+                    upstream.execute(sql.SQL("DO $$ BEGIN RAISE LOG {}; END $$").format(
                         sql.Literal(marker),
                     ))
                     while True:
@@ -2171,7 +2171,9 @@ def _startup_fixture_logs():
 def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
     prefix, lines = _startup_fixture_logs()
     lines.insert(1, f"{prefix} 102 172.18.0.1(42002) 00000 LOG:  connection authorized: user=other")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
     assert [record[:3] for record in records] == [
         (101, "00000", "received"), (101, "00000", "authenticated"),
         (101, "00000", "authorization-log"), (101, "28000", "login-denied"),
@@ -2211,7 +2213,9 @@ def test_server_startup_denial_rejects_ambiguous_evidence(damage):
     else:
         unknown = f"{prefix} 101 172.18.0.1(42001) 00000 LOG:  synthetic unknown detail"
         lines.insert(2 if damage == "unknown" else len(lines), unknown)
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
     assert "synthetic unknown detail" not in repr(records)
     with pytest.raises(AssertionError):
         _check_server_startup(records, outcome="denied", complete=True)
@@ -2225,7 +2229,9 @@ def test_server_allowed_teardown(terminal):
     if terminal == "reset":
         lines.append(f"{prefix} 101 172.18.0.1(42001) 08006 LOG:  "
                      "could not receive data from client: Connection reset by peer")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
     for count in range(len(records) + 1):
         _check_server_startup(records[:count], outcome="allowed", complete=False)
     _check_server_startup(records, outcome="allowed", complete=True)
@@ -2264,7 +2270,9 @@ def test_server_allowed_teardown_rejects_ambiguous_evidence(damage):
         lines.append(reset.replace("Connection reset by peer", "unknown"))
     else:
         lines.insert(-1, denial)
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
     for outcome in ("allowed", "denied", "dead"):
         with pytest.raises(AssertionError):
             _check_server_startup(records, outcome=outcome, complete=True)
@@ -2275,7 +2283,9 @@ def test_server_reset_on_foreign_tuple_is_not_attributed():
     lines.pop()
     lines.append(f"{prefix} 101 172.18.0.1(42002) 08006 LOG:  "
                  "could not receive data from client: Connection reset by peer")
-    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic")
+    records = _server_attempt_records(
+        "\n".join(lines), prefix, "172.18.0.1", 42001, "fixture", "synthetic",
+    )
     assert len(records) == 3 and all(kind != "peer-reset" for _, _, kind, _ in records)
     _check_server_startup(records, outcome="allowed", complete=True)
 
