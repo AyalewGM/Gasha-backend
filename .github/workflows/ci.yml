@@ -123,7 +123,6 @@ jobs:
         options: >-
           --log-driver json-file
           --log-opt mode=blocking
-          --log-opt max-size=-1
           --log-opt max-file=1
           --health-cmd "pg_isready -U gasha_test -d gasha_test"
           --health-interval 5s
