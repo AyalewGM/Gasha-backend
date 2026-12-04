@@ -51,20 +51,41 @@ def _server_attempt_records(logs, prefix, source, port, login):
         assert pid.isdecimal() and len(state) == 5
         level, _, detail = message.partition(":")
         detail = detail.strip()
-        if detail.startswith("connection received:"):
+        if level == "LOG" and detail == f"connection received: host={source} port={port}":
             kind = "received"
-        elif detail.startswith("connection authenticated:"):
+        elif level == "LOG" and detail.startswith(
+            f'connection authenticated: identity="{login}" method=scram-sha-256 ',
+        ):
             kind = "authenticated"
-        elif detail.startswith("connection authorized:"):
-            kind = "authorized"
+        elif level == "LOG" and detail.startswith(
+            f"connection authorized: user={login} database=",
+        ):
+            # PG16 logs authorization before InitializeSessionUserId checks
+            # rolcanlogin. This is not ReadyForQuery or SQL admission.
+            kind = "authorization-log"
         elif level == "FATAL" and detail == f'role "{login}" is not permitted to log in':
             kind = "login-denied"
-        elif level == "FATAL":
-            kind = "other-fatal"
         else:
-            continue
+            # Keep unknown or wrong-role evidence without retaining raw text.
+            kind = "unclassified"
         records.append((int(pid), state, kind))
     return records
+
+
+def _check_server_startup(records, *, outcome, complete):
+    """Check an exact ordered same-backend prefix or complete startup sequence."""
+    expected = {
+        "dead": [("00000", "received")],
+        "allowed": [("00000", "received"), ("00000", "authenticated"),
+                    ("00000", "authorization-log")],
+        "denied": [("00000", "received"), ("00000", "authenticated"),
+                   ("00000", "authorization-log"), ("28000", "login-denied")],
+    }[outcome]
+    assert len({pid for pid, _, _ in records}) <= 1, records
+    actual = [(state, kind) for _, state, kind in records]
+    assert actual == (expected if complete else expected[:len(actual)]), (
+        "unexpected startup sequence", records
+    )
 
 
 @contextmanager
@@ -94,44 +115,59 @@ def _server_connection_evidence(upstream, container, *, enabled):
             assert monotonic() < deadline, "server evidence settings did not converge"
             sleep(0.05)
 
-    def observe(source, port, login, *, denied):
-        deadline = monotonic() + 8
-        while True:
+    def observe(source, port, login, *, denied, admitted_pid=None):
+        assert not denied or admitted_pid is None
+        outcome = "denied" if denied else ("allowed" if admitted_pid is not None else "dead")
+
+        def read_records():
             result = subprocess.run(
                 ["docker", "logs", container], check=True, capture_output=True,
                 text=True, timeout=5,
             )
-            records = _server_attempt_records(
+            return _server_attempt_records(
                 result.stderr + "\n" + result.stdout, prefix, source, port, login,
             )
-            received = [pid for pid, _, kind in records if kind == "received"]
-            assert len(received) <= 1, records
-            if received:
-                pid = received[0]
-                assert all(record[0] == pid for record in records), records
-                assert not any(kind == "authorized" for _, _, kind in records), records
+
+        deadline = monotonic() + 8
+        previous_records = []
+        while True:
+            records = read_records()
+            assert records[:len(previous_records)] == previous_records, records
+            previous_records = records
+            _check_server_startup(records, outcome=outcome, complete=False)
+            if records:
+                pid = records[0][0]
+                assert admitted_pid is None or pid == admitted_pid
                 gone = subprocess.run(
                     ["docker", "exec", container, "test", "!", "-d", f"/proc/{pid}"],
                     check=False, capture_output=True, timeout=5,
                 )
                 assert gone.returncode in (0, 1)
-                denial = [state for _, state, kind in records if kind == "login-denied"]
-                if gone.returncode == 0 and (not denied or denial):
-                    if denied:
-                        assert denial == ["28000"], records
-                    else:
-                        assert not denial and not any(
-                            kind == "authenticated" for _, _, kind in records
-                        ), records
-                    assert upstream.execute(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE client_addr = %s::inet AND client_port = %s",
-                        (source, port),
-                    ).fetchone() == (0,)
-                    print("synthetic server connection outcome:", {
-                        "port": port, "backend_pid": pid, "records": records,
-                    })
-                    return
+                if gone.returncode == 0:
+                    # Re-read after process exit to include terminal FATAL
+                    # records not yet visible in the earlier snapshot.
+                    final = read_records()
+                    assert final[:len(records)] == records, final
+                    _check_server_startup(final, outcome=outcome, complete=False)
+                    previous_records = final
+                    required = 4 if denied else (3 if admitted_pid is not None else 1)
+                    if len(final) == required:
+                        _check_server_startup(final, outcome=outcome, complete=True)
+                        if admitted_pid is not None:
+                            # Real SQL-ready connection, already proven by the
+                            # caller's query and active tuple, then closed.
+                            with pytest.raises(AssertionError, match="unexpected startup sequence"):
+                                _check_server_startup(final, outcome="denied", complete=True)
+                        assert upstream.execute(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE client_addr = %s::inet AND client_port = %s",
+                            (source, port),
+                        ).fetchone() == (0,)
+                        print("synthetic server connection outcome:", {
+                            "port": port, "backend_pid": pid, "records": final,
+                            "expected": outcome,
+                        })
+                        return
             assert monotonic() < deadline, "missing terminal server evidence"
             sleep(0.05)
 
@@ -427,6 +463,7 @@ for address in (sys.argv[3], sys.argv[4]):
     except OSError:
         pass
 transport._GATEWAY_DIR = p / "socket"
+connected = False
 try:
     with transport.open_worker_route(transport.WorkerGatewayRoute(15432, os.getuid())) as port:
         with psycopg.connect(host="localhost", hostaddr="127.0.0.1", port=port,
@@ -435,6 +472,7 @@ try:
             sslcertmode="disable", require_auth="scram-sha-256",
             channel_binding="require", gssencmode="disable", connect_timeout=5,
             autocommit=True) as db:
+            connected = True
             row = db.execute("SELECT session_user, "
                 "(SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid())").fetchone()
             assert row == (sys.argv[6], True)
@@ -442,8 +480,11 @@ try:
             sys.stdin.readline()
 except psycopg.OperationalError as exc:
     if sys.argv[7] == "revoked":
-        # A broken relay or exhausted journal cannot satisfy this assertion.
-        assert "is not permitted to log in" in str(exc)
+        # A broken relay, exhausted journal or SQL failure after admission
+        # cannot satisfy this startup-denial assertion.
+        assert not connected
+        assert f'role "{sys.argv[6]}" is not permitted to log in' in str(exc)
+        assert exc.sqlstate in (None, "28000")
     elif sys.argv[7] != "denied":
         raise
     if sys.argv[7] == "revoked":
@@ -2052,19 +2093,62 @@ class _ConcurrentAdmissionTrace:
         return rows
 
 
-def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
+def _startup_fixture_logs():
     prefix = "gasha_ci_conn_fixture"
-    logs = "\n".join((
-        f'{prefix} 101 172.18.0.1(42001) 00000 LOG:  connection received: host=172.18.0.1 port=42001',
-        f'{prefix} 102 172.18.0.1(42002) 00000 LOG:  connection authorized: user=other',
-        f'{prefix} 101 172.18.0.1(42001) 00000 LOG:  connection authenticated: identity="fixture"',
-        f'{prefix} 101 172.18.0.1(42001) 28000 FATAL:  role "fixture" is not permitted to log in',
-        f'{prefix} 101 172.18.0.1(42001) 00000 DETAIL:  synthetic raw detail not returned',
-    ))
-    assert _server_attempt_records(logs, prefix, "172.18.0.1", 42001, "fixture") == [
-        (101, "00000", "received"), (101, "00000", "authenticated"),
-        (101, "28000", "login-denied"),
+    head = f"{prefix} 101 172.18.0.1(42001)"
+    return prefix, [
+        f"{head} 00000 LOG:  connection received: host=172.18.0.1 port=42001",
+        f'{head} 00000 LOG:  connection authenticated: identity="fixture" method=scram-sha-256 (hba:1)',
+        f"{head} 00000 LOG:  connection authorized: user=fixture database=synthetic",
+        f'{head} 28000 FATAL:  role "fixture" is not permitted to log in',
     ]
+
+
+def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
+    prefix, lines = _startup_fixture_logs()
+    lines.insert(1, f"{prefix} 102 172.18.0.1(42002) 00000 LOG:  connection authorized: user=other")
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    assert records == [
+        (101, "00000", "received"), (101, "00000", "authenticated"),
+        (101, "00000", "authorization-log"), (101, "28000", "login-denied"),
+    ]
+    for count in range(len(records) + 1):
+        _check_server_startup(records[:count], outcome="denied", complete=False)
+    _check_server_startup(records, outcome="denied", complete=True)
+    _check_server_startup(records[:1], outcome="dead", complete=True)
+    _check_server_startup(records[:3], outcome="allowed", complete=True)
+
+
+@pytest.mark.parametrize("damage", [
+    "wrong-role-auth", "wrong-role-authorization", "wrong-role-denial",
+    "wrong-state", "missing-terminal", "duplicate", "reordered",
+    "different-pid", "unknown", "extra-after-denial",
+])
+def test_server_startup_denial_rejects_ambiguous_evidence(damage):
+    prefix, lines = _startup_fixture_logs()
+    if damage == "wrong-role-auth":
+        lines[1] = lines[1].replace('"fixture"', '"other"')
+    elif damage == "wrong-role-authorization":
+        lines[2] = lines[2].replace("user=fixture ", "user=other ")
+    elif damage == "wrong-role-denial":
+        lines[3] = lines[3].replace('"fixture"', '"other"')
+    elif damage == "wrong-state":
+        lines[3] = lines[3].replace("28000", "28P01")
+    elif damage == "missing-terminal":
+        lines.pop()
+    elif damage == "duplicate":
+        lines.insert(2, lines[1])
+    elif damage == "reordered":
+        lines[1], lines[2] = lines[2], lines[1]
+    elif damage == "different-pid":
+        lines[3] = lines[3].replace(" 101 ", " 102 ")
+    else:
+        unknown = f"{prefix} 101 172.18.0.1(42001) 00000 LOG:  synthetic unknown detail"
+        lines.insert(2 if damage == "unknown" else len(lines), unknown)
+    records = _server_attempt_records("\n".join(lines), prefix, "172.18.0.1", 42001, "fixture")
+    assert "synthetic unknown detail" not in repr(records)
+    with pytest.raises(AssertionError):
+        _check_server_startup(records, outcome="denied", complete=True)
 
 
 def _trace_record(attempt=1):
@@ -2688,6 +2772,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             worker.stdin.write("\n")
                             worker.stdin.flush()
                             assert worker.wait(timeout=10) == 0
+                        if late_upstream:
+                            assert server_evidence is not None
+                            server_evidence(source, port, worker_login, denied=False, admitted_pid=pid)
                         # The same real witness and private namespace now carry
                         # actual restricted materialization, not raw test SQL.
                         if revoked:
