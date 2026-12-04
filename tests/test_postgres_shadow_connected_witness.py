@@ -395,6 +395,38 @@ def publish_fixture_pid(path, install, require_readonly):
 """
 
 
+# Test-only observation after the actual launcher termination call and actual
+# worker relay Event.set. Do not replace the signal handler, relay loop or
+# supervisor, and do not publish from a signal callback.
+_STOP_MARKER_OBSERVER = """
+import threading
+
+original_wait = config["_wait_for_worker"]
+def observed_wait(child, requested):
+    terminate = child.terminate
+    def observed_terminate():
+        terminate()
+        publish_fixture_pid(owner_relay_path, install_path, True)
+    child.terminate = observed_terminate
+    return original_wait(child, requested)
+
+original_event = config["Event"]
+def observed_event():
+    event = original_event()
+    set_event = event.set
+    def observed_set():
+        set_event()
+        if threading.current_thread().name == "shadow-stop":
+            assert event.is_set()
+            publish_fixture_pid(worker_stop_path, install_path, True)
+    event.set = observed_set
+    return event
+
+config["_wait_for_worker"] = observed_wait
+config["Event"] = observed_event
+"""
+
+
 def _read_fixture_pid(path, uid, gid):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -462,6 +494,11 @@ def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
         _root("chmod", "-R", "go-w", staged)
         _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", worker_pid)
         _root("install", "-m", "0644", "/dev/null", owner_pid)
+        owner_relay = evidence / "owner.relay"
+        worker_stop = evidence / "worker.stop"
+        if systemd:
+            _root("install", "-m", "0644", "/dev/null", owner_relay)
+            _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", worker_stop)
 
         entry = staged / "entry.py"
         marker = staged / "enabled"
@@ -484,6 +521,12 @@ def _installed_service(repo, scratch, values, uid, gid, *, systemd=False):
             + f"config['_identity'] = lambda: ({uid}, {gid})\n"
             + f"if not sys.argv[1:] and Path({str(marker)!r}).exists():\n"
             + f"    publish_fixture_pid({str(owner_pid)!r}, {str(staged)!r}, {systemd!r})\n"
+            + (
+                f"install_path = {str(staged)!r}\n"
+                f"owner_relay_path = {str(owner_relay)!r}\n"
+                f"worker_stop_path = {str(worker_stop)!r}\n"
+                + _STOP_MARKER_OBSERVER if systemd else ""
+            )
             + "sys.exit(main())\n"
         )
         # Generated fictional credentials exist only in a private temporary
@@ -792,7 +835,7 @@ def _exercise_systemd_graceful_service(
             deadline = monotonic() + 20
             while True:
                 blocked = upstream.execute(
-                    "SELECT pid FROM pg_stat_activity WHERE usename = %s "
+                    "SELECT pid, backend_start FROM pg_stat_activity WHERE usename = %s "
                     "AND query LIKE '%%shadow_complete_claimed_alert%%' "
                     "AND %s = ANY(pg_blocking_pids(pid))", (login, blocker_pid),
                 ).fetchall()
@@ -814,6 +857,16 @@ def _exercise_systemd_graceful_service(
                     "AND lease_token IS NOT NULL AND attempts = 1"
                 ).fetchall()
                 assert len(claimed) == 1
+                untouched = check.execute(
+                    "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                    "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
+                    "AND attempts = 0 AND lease_token IS NULL"
+                ).fetchall()
+                assert len(untouched) == 1
+            owner_relay = owner.with_name("owner.relay")
+            worker_stop = worker.with_name("worker.stop")
+            assert _read_fixture_pid(owner_relay, 0, 0) is None
+            assert _read_fixture_pid(worker_stop, uid, gid) is None
             assert owner_id is not None and worker_id is not None
             assert owner_id != worker_id
             assert int(_unit_property(unit, "MainPID")) == owner_id
@@ -912,8 +965,32 @@ def _exercise_systemd_graceful_service(
                             assert monotonic() < deadline, "launcher did not forward TERM"
                             sleep(0.02)
                     else:
-                        # Ordinary-stop relay observation is a separate evidence gap.
-                        sleep(0.4)
+                        # Observe the real launcher relay and the worker's actual
+                        # stop Event becoming set, while the original SQL is blocked.
+                        deadline = monotonic() + 2
+                        while True:
+                            relayed = _read_fixture_pid(owner_relay, 0, 0)
+                            acknowledged = _read_fixture_pid(worker_stop, uid, gid)
+                            assert relayed in (None, owner_id)
+                            assert acknowledged in (None, worker_id)
+                            assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
+                            assert _unit_property(unit, "InvocationID") == invocation
+                            if relayed == owner_id and acknowledged == worker_id:
+                                break
+                            assert monotonic() < deadline, "ordinary stop not acknowledged"
+                            sleep(0.02)
+                        assert upstream.execute(
+                            "SELECT pid, backend_start FROM pg_stat_activity "
+                            "WHERE pid = %s AND backend_start = %s AND usename = %s "
+                            "AND %s = ANY(pg_blocking_pids(pid))",
+                            (*blocked[0], login, blocker_pid),
+                        ).fetchall() == blocked
+                        with intents.alerts.connect(outbox) as check:
+                            assert check.execute(
+                                "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                                "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
+                                "AND attempts = 0 AND lease_token IS NULL"
+                            ).fetchall() == untouched
                     assert not select.select([owner_fd, worker_fd], [], [], 0)[0]
                     # The launcher retains the lock while draining.
                     assert_owner_lock()
@@ -1005,6 +1082,12 @@ def _exercise_systemd_graceful_service(
                     "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
                     "AND attempts = 0 AND lease_token IS NULL"
                 ).fetchone()["n"] == 1
+                if not interrupted:
+                    assert check.execute(
+                        "SELECT to_jsonb(d) AS row FROM shadow_alert_delivery d "
+                        "WHERE tenant_id = 'tenant-a' AND state = 'pending' "
+                        "AND attempts = 0 AND lease_token IS NULL"
+                    ).fetchall() == untouched
             deadline = monotonic() + 5
             while upstream.execute(
                 "SELECT count(*) FROM pg_stat_activity WHERE usename = %s", (login,),
