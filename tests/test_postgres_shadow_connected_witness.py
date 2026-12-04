@@ -38,6 +38,136 @@ def _docker(*args):
     return subprocess.check_output(["docker", *args], text=True, timeout=45).strip()
 
 
+def _server_attempt_records(logs, prefix, source, port, login):
+    """Return allowlisted evidence only; never publish raw server diagnostics."""
+    records = []
+    for line in logs.splitlines():
+        if not line.startswith(prefix + " "):
+            continue
+        parts = line.split(" ", 4)
+        if len(parts) != 5 or parts[2] != f"{source}({port})":
+            continue
+        _, pid, _, state, message = parts
+        assert pid.isdecimal() and len(state) == 5
+        level, _, detail = message.partition(":")
+        detail = detail.strip()
+        if detail.startswith("connection received:"):
+            kind = "received"
+        elif detail.startswith("connection authenticated:"):
+            kind = "authenticated"
+        elif detail.startswith("connection authorized:"):
+            kind = "authorized"
+        elif level == "FATAL" and detail == f'role "{login}" is not permitted to log in':
+            kind = "login-denied"
+        elif level == "FATAL":
+            kind = "other-fatal"
+        else:
+            continue
+        records.append((int(pid), state, kind))
+    return records
+
+
+@contextmanager
+def _server_connection_evidence(upstream, container, *, enabled):
+    """Pin connection logs on the disposable server and restore fixture settings."""
+    if not enabled:
+        yield None
+        return
+    import psycopg
+    from psycopg import sql
+
+    prefix = "gasha_ci_conn_" + uuid4().hex
+    settings = {"log_connections": "on", "log_line_prefix": prefix + " %p %r %e "}
+    previous = {}
+    changed = []
+
+    def wait_settings(expected):
+        deadline = monotonic() + 5
+        while True:
+            with psycopg.connect(intents.alerts.DSN, autocommit=True) as probe:
+                actual = {name: probe.execute(sql.SQL("SHOW {}").format(
+                    sql.Identifier(name),
+                )).fetchone()[0] for name in expected}
+                assert probe.execute("SHOW log_hostname").fetchone() == ("off",)
+            if actual == expected:
+                return
+            assert monotonic() < deadline, "server evidence settings did not converge"
+            sleep(0.05)
+
+    def observe(source, port, login, *, denied):
+        deadline = monotonic() + 8
+        while True:
+            result = subprocess.run(
+                ["docker", "logs", container], check=True, capture_output=True,
+                text=True, timeout=5,
+            )
+            records = _server_attempt_records(
+                result.stderr + "\n" + result.stdout, prefix, source, port, login,
+            )
+            received = [pid for pid, _, kind in records if kind == "received"]
+            assert len(received) <= 1, records
+            if received:
+                pid = received[0]
+                assert all(record[0] == pid for record in records), records
+                assert not any(kind == "authorized" for _, _, kind in records), records
+                gone = subprocess.run(
+                    ["docker", "exec", container, "test", "!", "-d", f"/proc/{pid}"],
+                    check=False, capture_output=True, timeout=5,
+                )
+                assert gone.returncode in (0, 1)
+                denial = [state for _, state, kind in records if kind == "login-denied"]
+                if gone.returncode == 0 and (not denied or denial):
+                    if denied:
+                        assert denial == ["28000"], records
+                    else:
+                        assert not denial and not any(
+                            kind == "authenticated" for _, _, kind in records
+                        ), records
+                    assert upstream.execute(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE client_addr = %s::inet AND client_port = %s",
+                        (source, port),
+                    ).fetchone() == (0,)
+                    print("synthetic server connection outcome:", {
+                        "port": port, "backend_pid": pid, "records": records,
+                    })
+                    return
+            assert monotonic() < deadline, "missing terminal server evidence"
+            sleep(0.05)
+
+    try:
+        for name, value in settings.items():
+            active = upstream.execute(sql.SQL("SHOW {}").format(
+                sql.Identifier(name),
+            )).fetchone()[0]
+            auto = upstream.execute(
+                "SELECT setting FROM pg_file_settings WHERE name = %s "
+                "AND sourcefile LIKE '%%/postgresql.auto.conf' ORDER BY seqno", (name,),
+            ).fetchall()
+            assert len(auto) <= 1
+            previous[name] = (active, auto[0][0] if auto else None)
+            upstream.execute(sql.SQL("ALTER SYSTEM SET {} = {}").format(
+                sql.Identifier(name), sql.Literal(value),
+            ))
+            changed.append(name)
+        assert upstream.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+        wait_settings(settings)
+        yield observe
+    finally:
+        for name in reversed(changed):
+            prior = previous[name][1]
+            if prior is None:
+                statement = sql.SQL("ALTER SYSTEM RESET {}").format(sql.Identifier(name))
+            else:
+                statement = sql.SQL("ALTER SYSTEM SET {} = {}").format(
+                    sql.Identifier(name), sql.Literal(prior),
+                )
+            upstream.execute(statement)
+        if changed:
+            assert upstream.execute("SELECT pg_reload_conf()").fetchone() == (True,)
+            wait_settings({name: previous[name][0] for name in changed})
+
+
 _GATE = """
 import json, os, socket, struct, sys
 from pathlib import Path
@@ -101,7 +231,8 @@ class TracedListener(socket.socket):
         forced_attempt = None
         cancel_attempt = None
         forced = (p / "force-retained-port").exists()
-        cancelling = (p / "cancel-before-reservation").exists()
+        cancelling = ((p / "cancel-before-reservation").exists()
+                      or (p / "track-late-retirement").exists())
         if forced or cancelling:
             pid, uid, gid = struct.unpack(
                 "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
@@ -246,6 +377,7 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
 
     def traced_append(state, reservation, count):
         port = int(reservation)
+        details = {"attempt": cancel_attempt[1]} if cancel_attempt is not None else {}
         # Retain the deliberate late-disconnect case on the reserved path:
         # the cancellation observation has already returned live.
         if (p / "delay-admission").exists():
@@ -259,13 +391,12 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
         # actual witness append. A peer-identity pause alone cannot guarantee
         # a unique source port will be selected.
         if (p / "delay-reservation").exists():
-            record("reservation-paused", pending_pid, 0, candidate_port=port)
+            record("reservation-paused", pending_pid, 0, candidate_port=port, **details)
             deadline = monotonic() + 10
             while (p / "delay-reservation").exists():
                 if monotonic() >= deadline:
                     raise TimeoutError("test reservation barrier expired")
                 sleep(0.01)
-        details = {"attempt": cancel_attempt[1]} if cancel_attempt is not None else {}
         record("reserve-start", pending_pid, port, **details)
         original_append(state, reservation, count)
         record("reserve-committed", pending_pid, port, **details)
@@ -445,7 +576,8 @@ def _read_fixture_pid(path, uid, gid):
 
 
 @contextmanager
-def _installed_service(repo, scratch, values, uid, gid, *, systemd=False, observe_reap=False):
+def _installed_service(repo, scratch, values, uid, gid, *, systemd=False, observe_reap=False,
+                       queue_retirement=False):
     """Disposable owner-staged paths; exercise real launcher, worker and supervisor.
 
     The CI operator remains the fixture identity issuer. The base interpreter
@@ -563,6 +695,8 @@ def configuration():
         "synthetic-alerts-v1", 0.7, (("HIGH_DEVICE_SESSION_RISK", "ATO-02"),),
     ))
     publish_fixture_pid(pid_file, install_path, require_readonly)
+    if queue_retirement:
+        start_retirement_peer()
     return dict(policy=policy, credential=lambda: principal, endpoint=endpoint,
                 gateway_route=transport.WorkerGatewayRoute(15432, os.getuid()),
                 login=values["login"], schema=values["schema"],
@@ -574,7 +708,34 @@ def configuration():
             f"socket_dir = {str(scratch / 'socket')!r}\n"
             f"ca_file = {str(ca)!r}\nca_digest = {sha256(ca.read_bytes()).hexdigest()!r}\n"
             f"pid_file = {str(worker_pid)!r}\n"
+            f"queue_retirement = {queue_retirement!r}\n"
         )
+        if queue_retirement:
+            adapter += f"\nqueue_request = {str(scratch / 'queue-retirement-peer')!r}\n" + (
+                f"queue_ready = {str(scratch / 'queued-retirement-pid')!r}\n"
+            ) + """
+# Only the disposable provider creates this extra peer. It is a real socket
+# from the installed worker process, not a synthetic kernel PID or DB login.
+def start_retirement_peer():
+    import socket
+    from threading import Event, Thread
+    from time import monotonic, sleep
+
+    def queued():
+        deadline = monotonic() + 30
+        while not Path(queue_request).exists():
+            if monotonic() >= deadline:
+                raise TimeoutError("retirement queue request missing")
+            sleep(0.02)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(5)
+            peer.connect(str(Path(socket_dir) / ".s.PGSQL.15432"))
+            publish_fixture_pid(queue_ready, install_path, False)
+            # Hold the peer in the real listen backlog until process death.
+            Event().wait(15)
+
+    Thread(target=queued, daemon=True).start()
+"""
         if observe_reap:
             adapter += f"\nreap_repeat_path = {str(reap_repeat)!r}\n" + """
 # Observe committed reap calls; never substitute a recovery result.
@@ -1215,7 +1376,7 @@ def _exercise_systemd_graceful_service(
 def _exercise_retiring_service(
     repo, scratch, values, uid, gid, outbox, upstream, login, operator, binding,
     *, journal, header, observer, read_trace, drain_accept_queue,
-    cancel_before_reservation=False, late_upstream=False,
+    cancel_before_reservation=False, late_upstream=False, server_evidence=None,
 ):
     """Pause the actual installed worker at a selected admission boundary.
 
@@ -1255,7 +1416,15 @@ def _exercise_retiring_service(
     release = scratch / "release-cancellation"
     abort = scratch / "abort-before-connect"
     cancellation = scratch / "cancel-before-reservation"
-    with _installed_service(repo, scratch, values, uid, gid) as (parent, owner, worker):
+    tracking = scratch / "track-late-retirement"
+    queue_request = scratch / "queue-retirement-peer"
+    queue_ready = scratch / "queued-retirement-pid"
+    if late_upstream:
+        tracking.touch()
+        _root("install", "-o", uid, "-g", gid, "-m", "0644", "/dev/null", queue_ready)
+    with _installed_service(
+        repo, scratch, values, uid, gid, queue_retirement=late_upstream,
+    ) as (parent, owner, worker):
         deadline = monotonic() + 20
         while True:
             with intents.alerts.connect(outbox) as check:
@@ -1296,6 +1465,23 @@ def _exercise_retiring_service(
                     assert candidate not in {
                         int(line) for line in before[len(header):].splitlines()
                     }, trace
+                if late_upstream:
+                    selected_attempt = trace[pause_index]["attempt"]
+                    selected = [row for row in trace if row.get("attempt") == selected_attempt]
+                    assert selected[0]["event"] == "cancel-peer-accepted", selected
+                    assert selected[0]["uid"] == uid and selected[0]["gid"] == gid
+                    assert all(row["pid"] == installed_pid for row in selected), selected
+                    assert any(row["event"] == "cancel-check-live" for row in selected), selected
+                    queue_request.touch()
+                    deadline = monotonic() + 5
+                    while _read_fixture_pid(queue_ready, uid, gid) != installed_pid:
+                        assert parent.poll() is None and monotonic() < deadline
+                        sleep(0.02)
+                    # The installed worker has connected a second peer while the
+                    # first attempt is still paused before the witness append.
+                    assert journal.read_bytes() == before
+                    assert not any(row["event"] == "reserve-start"
+                                   for row in read_trace() if row.get("attempt") == selected_attempt)
                 # The actual service child is alive; no new witness append has occurred.
                 assert not select.select([pidfd], [], [], 0)[0]
                 upstream.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(
@@ -1418,6 +1604,19 @@ def _exercise_retiring_service(
                         ("start", installed_pid), ("connected", installed_pid),
                         ("end", installed_pid),
                     ], trace
+                    reserved = [row for row in trace if row.get("attempt") == selected_attempt]
+                    assert all(row["pid"] == installed_pid for row in reserved), reserved
+                    assert [row["event"] for row in reserved] == [
+                        "cancel-peer-accepted", "cancel-check-paused", "cancel-check-live",
+                        "cancel-upstream-bind", "reservation-paused", "reserve-start",
+                        "reserve-committed", "start", "cancel-upstream-connect", "connected",
+                        "cancel-peer-closed", "end",
+                    ], reserved
+                    queued = [row for row in tail if row["event"] == "cancel-peer-accepted"
+                              and row["uid"] == uid]
+                    assert queued, "required installed-worker queue branch missing"
+                    assert all(selected_attempt < row["attempt"] < denied[0]["attempt"]
+                               for row in queued), queued
                     for peer in (row for row in tail if row["event"] == "cancel-peer-accepted"):
                         events = [row for row in tail if row.get("attempt") == peer["attempt"]]
                         assert all(row["pid"] == peer["pid"] for row in events), events
@@ -1453,11 +1652,15 @@ def _exercise_retiring_service(
                     assert upstream.execute(
                         "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (login,),
                     ).fetchone() == (False,)
+                    assert server_evidence is not None
+                    server_evidence(os.environ["GASHA_TEST_PG_DIRECT_SOURCE"], candidate,
+                                    login, denied=False)
                     assert effects() == snapshot
                     assert journal.read_bytes() == after
                     assert observer.execute(query).fetchall() == witness_after
                     print("synthetic late-upstream retirement:", {
-                        "pid": installed_pid, "port": candidate, "trace": tail,
+                        "pid": installed_pid, "port": candidate, "reserved": reserved,
+                        "queued_attempts": [row["attempt"] for row in queued], "trace": tail,
                     })
                     return installed_pid
                 # Release only after owner and worker exit, with each queued
@@ -1590,6 +1793,9 @@ def _exercise_retiring_service(
                 release.unlink(missing_ok=True)
                 abort.unlink(missing_ok=True)
                 cancellation.unlink(missing_ok=True)
+                tracking.unlink(missing_ok=True)
+                queue_request.unlink(missing_ok=True)
+                queue_ready.unlink(missing_ok=True)
         finally:
             os.close(pidfd)
     return installed_pid
@@ -1844,6 +2050,21 @@ class _ConcurrentAdmissionTrace:
             rows.append(row)
         self.prefix = raw
         return rows
+
+
+def test_server_attempt_records_filters_other_ports_and_redacts_raw_messages():
+    prefix = "gasha_ci_conn_fixture"
+    logs = "\n".join((
+        f'{prefix} 101 172.18.0.1(42001) 00000 LOG:  connection received: host=172.18.0.1 port=42001',
+        f'{prefix} 102 172.18.0.1(42002) 00000 LOG:  connection authorized: user=other',
+        f'{prefix} 101 172.18.0.1(42001) 00000 LOG:  connection authenticated: identity="fixture"',
+        f'{prefix} 101 172.18.0.1(42001) 28000 FATAL:  role "fixture" is not permitted to log in',
+        f'{prefix} 101 172.18.0.1(42001) 00000 DETAIL:  synthetic raw detail not returned',
+    ))
+    assert _server_attempt_records(logs, prefix, "172.18.0.1", 42001, "fixture") == [
+        (101, "00000", "received"), (101, "00000", "authenticated"),
+        (101, "28000", "login-denied"),
+    ]
 
 
 def _trace_record(attempt=1):
@@ -2307,9 +2528,13 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 except psycopg.OperationalError:
                     assert monotonic() < deadline, "witness TLS did not become ready"
                     sleep(0.2)
-            with witness_admin as observer, psycopg.connect(
-                intents.alerts.DSN, autocommit=True,
-            ) as upstream:
+            with (
+                witness_admin as observer,
+                psycopg.connect(intents.alerts.DSN, autocommit=True) as upstream,
+                _server_connection_evidence(
+                    upstream, upstream_container, enabled=late_upstream,
+                ) as server_evidence,
+            ):
                 observer.execute("CREATE ROLE witness_owner NOLOGIN")
                 for login, password in (
                     ("witness_gateway", witness_password),
@@ -2485,6 +2710,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                         drain_accept_queue=drain_accept_queue,
                                         cancel_before_reservation=cancelled,
                                         late_upstream=late_upstream,
+                                        server_evidence=server_evidence,
                                     )
                                 else:
                                     installed_pid = _exercise_installed_service(
@@ -2588,6 +2814,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     ("start", pid), ("connected", pid), ("end", pid),
                                 ], diagnostic
                             assert set(new_ports) <= ended and not active, diagnostic
+                            if late_upstream:
+                                assert server_evidence is not None
+                                server_evidence(source, new_ports[0], delivery_login, denied=True)
                             assert journal.read_bytes() == after, diagnostic
                             prefixes = [header]
                             for line in after[len(header):].splitlines(keepends=True):
