@@ -334,6 +334,31 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.provision(
 ) FROM PUBLIC;
 
 
+-- Reconciliation is a prerequisite to admitting more connections, including
+-- after a gateway restart. A matching tip alone is insufficient if historical
+-- reservations lack their original scoped writer. Never backfill or free slots.
+CREATE FUNCTION gasha_physical_witness.complete_writer_history(
+    p_installation uuid, p_generation uuid
+) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1
+        FROM gasha_physical_witness.bindings b
+        JOIN gasha_physical_witness.reservations s USING (installation, generation)
+        LEFT JOIN gasha_physical_witness.reservation_writers w
+            USING (installation, generation, reservation_count)
+        WHERE b.installation = p_installation AND b.generation = p_generation
+        GROUP BY b.capacity, b.login_oid
+        HAVING min(s.reservation_count) = 0
+           AND max(s.reservation_count) <= b.capacity
+           AND count(*) = max(s.reservation_count) + 1
+           AND count(*) FILTER (
+               WHERE s.reservation_count > 0 AND w.login_oid = b.login_oid
+           ) = max(s.reservation_count)
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.complete_writer_history(uuid, uuid) FROM PUBLIC;
+
 CREATE FUNCTION gasha_physical_witness.latest(p_installation uuid, p_generation uuid)
 RETURNS TABLE (reservation_count integer, journal_sha256 text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
@@ -357,6 +382,9 @@ BEGIN
           AND b.installation = p_installation AND b.generation = p_generation
     ) THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
+    END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
+        RAISE EXCEPTION 'incomplete witness writer history' USING ERRCODE = '22023';
     END IF;
     RETURN QUERY
         SELECT s.reservation_count, s.journal_sha256
@@ -400,6 +428,9 @@ BEGIN
     FOR UPDATE OF b;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
+    END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
+        RAISE EXCEPTION 'incomplete witness writer history' USING ERRCODE = '22023';
     END IF;
     SELECT s.reservation_count, s.journal_sha256 INTO v_count, v_digest
     FROM gasha_physical_witness.reservations s
