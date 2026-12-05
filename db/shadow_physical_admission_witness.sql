@@ -169,6 +169,30 @@ CREATE TRIGGER immutable_route_quarantine_intent
     BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.route_quarantine_intents
     FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
+-- Durable writer provenance for each successful scoped append. This records
+-- the independently authenticated witness database session, not the worker's
+-- upstream PostgreSQL session, physical peer, lease or retirement authority.
+-- No gateway, observer or provisioner receives direct table access.
+CREATE TABLE gasha_physical_witness.reservation_writers (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 1 AND 32),
+    login_oid oid NOT NULL,
+    backend_pid integer NOT NULL CHECK (backend_pid > 0),
+    server_started_at timestamptz NOT NULL,
+    transaction_id xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL,
+    PRIMARY KEY (installation, generation, reservation_count),
+    FOREIGN KEY (installation, generation, reservation_count)
+        REFERENCES gasha_physical_witness.reservations
+            (installation, generation, reservation_count)
+        ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+REVOKE ALL ON gasha_physical_witness.reservation_writers FROM PUBLIC;
+CREATE TRIGGER immutable_reservation_writers
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.reservation_writers
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Dedicated witness logins have no role memberships or raw witness object
 -- privileges. Deny even NOINHERIT memberships: SET ROLE may still be possible.
 -- This is a point-in-time database check, not a deployment-wide grant manifest
@@ -198,6 +222,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
           )
           AND NOT pg_catalog.has_any_column_privilege(
               r.oid, 'gasha_physical_witness.reservations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
           AND NOT pg_catalog.has_table_privilege(
               r.oid, 'gasha_physical_witness.retirement_observers',
@@ -303,6 +334,31 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.provision(
 ) FROM PUBLIC;
 
 
+-- Reconciliation is a prerequisite to admitting more connections, including
+-- after a gateway restart. A matching tip alone is insufficient if historical
+-- reservations lack their original scoped writer. Never backfill or free slots.
+CREATE FUNCTION gasha_physical_witness.complete_writer_history(
+    p_installation uuid, p_generation uuid
+) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1
+        FROM gasha_physical_witness.bindings b
+        JOIN gasha_physical_witness.reservations s USING (installation, generation)
+        LEFT JOIN gasha_physical_witness.reservation_writers w
+            USING (installation, generation, reservation_count)
+        WHERE b.installation = p_installation AND b.generation = p_generation
+        GROUP BY b.capacity, b.login_oid
+        HAVING min(s.reservation_count) = 0
+           AND max(s.reservation_count) <= b.capacity
+           AND count(*) = max(s.reservation_count) + 1
+           AND count(*) FILTER (
+               WHERE s.reservation_count > 0 AND w.login_oid = b.login_oid
+           ) = max(s.reservation_count)
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.complete_writer_history(uuid, uuid) FROM PUBLIC;
+
 CREATE FUNCTION gasha_physical_witness.latest(p_installation uuid, p_generation uuid)
 RETURNS TABLE (reservation_count integer, journal_sha256 text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
@@ -327,6 +383,9 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
     END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
+        RAISE EXCEPTION 'incomplete witness writer history' USING ERRCODE = '22023';
+    END IF;
     RETURN QUERY
         SELECT s.reservation_count, s.journal_sha256
         FROM gasha_physical_witness.reservations s
@@ -345,10 +404,11 @@ CREATE FUNCTION gasha_physical_witness.append(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
 DECLARE
     v_capacity integer;
+    v_login_oid oid;
     v_count integer;
     v_digest text;
 BEGIN
-    SELECT b.capacity INTO v_capacity
+    SELECT b.capacity, r.oid INTO v_capacity, v_login_oid
     FROM gasha_physical_witness.bindings b
     JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
     WHERE r.rolname = session_user
@@ -369,6 +429,9 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'unbound witness login' USING ERRCODE = '42501';
     END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
+        RAISE EXCEPTION 'incomplete witness writer history' USING ERRCODE = '22023';
+    END IF;
     SELECT s.reservation_count, s.journal_sha256 INTO v_count, v_digest
     FROM gasha_physical_witness.reservations s
     WHERE s.installation = p_installation AND s.generation = p_generation
@@ -382,6 +445,14 @@ BEGIN
     INSERT INTO gasha_physical_witness.reservations
         (installation, generation, reservation_count, journal_sha256)
     VALUES (p_installation, p_generation, v_count + 1, p_next);
+    -- Capture server-side session identity inside the same transaction as the
+    -- reservation. If this cannot be recorded, roll back the entire append.
+    INSERT INTO gasha_physical_witness.reservation_writers
+        (installation, generation, reservation_count, login_oid, backend_pid,
+         server_started_at, transaction_id, recorded_at)
+    VALUES (p_installation, p_generation, v_count + 1, v_login_oid,
+            pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time(),
+            pg_catalog.pg_current_xact_id(), clock_timestamp());
     RETURN v_count + 1;
 END;
 $witness$;

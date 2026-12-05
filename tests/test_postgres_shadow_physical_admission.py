@@ -783,7 +783,7 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             # before PostgreSQL can invoke the immutable-history trigger.
             tables = (
                 "bindings", "reservations", "retirement_observers", "retirement_observations",
-                "route_fence_bindings", "route_quarantine_intents",
+                "route_fence_bindings", "route_quarantine_intents", "reservation_writers",
             )
 
             def history():
@@ -810,8 +810,12 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 (
                     "TRUNCATE gasha_physical_witness.reservations, "
                     "gasha_physical_witness.retirement_observations, "
-                    "gasha_physical_witness.route_quarantine_intents"
+                    "gasha_physical_witness.route_quarantine_intents, "
+                    "gasha_physical_witness.reservation_writers"
                 ),
+                "UPDATE gasha_physical_witness.reservation_writers SET login_oid = 0",
+                "DELETE FROM gasha_physical_witness.reservation_writers",
+                "TRUNCATE gasha_physical_witness.reservation_writers",
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):
@@ -950,13 +954,13 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             other_identity = (str(uuid4()), str(uuid4()))
             admin.execute(
                 "INSERT INTO gasha_physical_witness.bindings "
-                "SELECT oid, %s, %s, 1, '192.0.2.1'::inet, %s, '192.0.2.2'::inet "
+                "SELECT oid, %s, %s, 3, '192.0.2.1'::inet, %s, '192.0.2.2'::inet "
                 "FROM pg_catalog.pg_roles WHERE rolname = %s",
                 (*other_identity, upstream_port, other_login),
             )
             other_header = (
                 f"v3 {other_identity[0]} {other_identity[1]} "
-                f"192.0.2.1 {upstream_port} 192.0.2.2 1\n"
+                f"192.0.2.1 {upstream_port} 192.0.2.2 3\n"
             ).encode()
             other_digest = sha256(other_header).hexdigest()
             admin.execute(
@@ -990,7 +994,7 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
             ):
                 restricted.execute(append, (*other_identity, 0, other_digest, "a" * 64))
 
-            # Two live sessions of the second login race for its only slot.
+            # Two live sessions race for the same next reservation ordinal.
             # One may commit; the other must observe the new count and fail.
             start = Barrier(2)
 
@@ -1006,8 +1010,12 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                         return False
                     return True
 
+            candidates = {
+                sha256(other_header + b"12345\n").hexdigest(): other_header + b"12345\n",
+                sha256(other_header + b"23456\n").hexdigest(): other_header + b"23456\n",
+            }
             with ThreadPoolExecutor(max_workers=2) as pool:
-                assert sorted(pool.map(compete, ("c" * 64, "d" * 64))) == [False, True]
+                assert sorted(pool.map(compete, candidates)) == [False, True]
             assert admin.execute(
                 "SELECT reservation_count FROM gasha_physical_witness.reservations "
                 "WHERE installation = %s ORDER BY reservation_count",
@@ -1022,6 +1030,61 @@ def test_witness_rejects_same_inode_rollback_and_preserves_next_reservation(tmp_
                 (0, sha256(header).hexdigest()), (1, sha256(committed).hexdigest()),
                 (2, final_digest),
             ]
+            # Model a legacy/unattributed committed row. Even when the local
+            # journal matches its digest and capacity remains, no read/append
+            # can accept it as authoritative or synthesize a writer.
+            with psycopg.connect(other_dsn, autocommit=True) as peer:
+                tip = peer.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", other_identity,
+                ).fetchone()
+                assert tip[0] == 1
+                restored = candidates[tip[1]] + b"34567\n"
+                restored_digest = sha256(restored).hexdigest()
+                admin.execute(
+                    "INSERT INTO gasha_physical_witness.reservations VALUES (%s, %s, 2, %s)",
+                    (*other_identity, restored_digest),
+                )
+                snapshot = history()
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="incomplete witness"):
+                    peer.execute("SELECT * FROM gasha_physical_witness.latest(%s, %s)", other_identity)
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="incomplete witness"):
+                    peer.execute(
+                        append, (*other_identity, 2, restored_digest, sha256(restored + b"45678\n").hexdigest()),
+                    )
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    peer.execute(
+                        "SELECT gasha_physical_witness.complete_writer_history(%s, %s)",
+                        other_identity,
+                    )
+                assert history() == snapshot
+            # Restart with the exact matching local bytes must fail before
+            # listening, even though the restored journal has an unused slot.
+            restored_path = tmp_path / "unattributed.state"
+            restored_path.write_bytes(restored)
+            restored_path.chmod(0o600)
+            restored_info = restored_path.stat()
+            restart_args = [
+                sys.executable, "-u", str(root / "scripts/shadow_physical_admission.py"),
+                "--listen-ip", "127.0.0.1", "--listen-port", "0",
+                "--upstream-ip", "192.0.2.1", "--upstream-port", str(upstream_port),
+                "--source-ip", "192.0.2.2", "--capacity", "3", "--journal", str(restored_path),
+                "--installation", other_identity[0], "--generation", other_identity[1],
+                "--journal-device", str(restored_info.st_dev),
+                "--journal-inode", str(restored_info.st_ino), "--witness",
+            ]
+            failed = subprocess.run(
+                restart_args, env=dict(os.environ, GASHA_PHYSICAL_WITNESS_DSN=other_dsn),
+                capture_output=True, timeout=10, check=False,
+            )
+            assert failed.returncode != 0 and not failed.stdout
+            assert b"incomplete witness writer history" in failed.stderr
+            assert restored_path.read_bytes() == restored
+            assert history() == snapshot
+            with psycopg.connect(dsn, autocommit=True) as restricted:
+                assert restricted.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)",
+                    (identity[1], identity[3]),
+                ).fetchall() == [(2, final_digest)]
         finally:
             admin.execute("DROP SCHEMA IF EXISTS gasha_physical_witness CASCADE")
             for login in (owner_login, other_login):
@@ -1103,6 +1166,12 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                     raw_binding,
                     raw_history,
                     "ALTER TABLE gasha_physical_witness.reservations DISABLE TRIGGER ALL",
+                    "SELECT * FROM gasha_physical_witness.reservation_writers",
+                    "INSERT INTO gasha_physical_witness.reservation_writers DEFAULT VALUES",
+                    "UPDATE gasha_physical_witness.reservation_writers SET login_oid = 0",
+                    "DELETE FROM gasha_physical_witness.reservation_writers",
+                    "TRUNCATE gasha_physical_witness.reservation_writers",
+                    "ALTER TABLE gasha_physical_witness.reservation_writers DISABLE TRIGGER ALL",
                     "SELECT * FROM gasha_physical_witness.reservations",
                     "SELECT * FROM gasha_physical_witness.bindings",
                     raw_append,
@@ -1154,6 +1223,24 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                                     operator.execute(provision, args)
                             finally:
                                 admin.execute(revoke)
+                # Writer history is not a raw runtime privilege, even for a provisioner.
+                for login in (provisioner, gateway):
+                    for privilege in ("SELECT", "SELECT (login_oid)", "INSERT", "INSERT (installation)"):
+                        grant = sql.SQL("GRANT {} ON gasha_physical_witness.reservation_writers TO {}").format(
+                            sql.SQL(privilege), sql.Identifier(login),
+                        )
+                        revoke = sql.SQL("REVOKE {} ON gasha_physical_witness.reservation_writers FROM {}").format(
+                            sql.SQL(privilege), sql.Identifier(login),
+                        )
+                        admin.execute(grant)
+                        try:
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                operator.execute(provision, args)
+                            assert admin.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.reservations"
+                            ).fetchone() == (0,)
+                        finally:
+                            admin.execute(revoke)
                 # An explicit rollback must remove both the binding and seed.
                 with operator.transaction(force_rollback=True):
                     assert operator.execute(provision, args).fetchone() == (digest,)
@@ -1292,6 +1379,27 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                             admin.execute(sql.SQL("REVOKE {} ON gasha_physical_witness.{} FROM {}").format(
                                 sql.SQL(privilege), sql.Identifier(table), sql.Identifier(gateway),
                             ))
+                for privilege in ("SELECT", "SELECT (login_oid)", "INSERT", "INSERT (installation)"):
+                    admin.execute(sql.SQL("GRANT {} ON gasha_physical_witness.reservation_writers TO {}").format(
+                        sql.SQL(privilege), sql.Identifier(gateway),
+                    ))
+                    try:
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            client.execute(
+                                "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                            )
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            client.execute(
+                                "SELECT gasha_physical_witness.append(%s, %s, 0, %s, %s)",
+                                (*identity, digest, "b" * 64),
+                            )
+                        assert admin.execute(
+                            "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+                        ).fetchone() == (0,)
+                    finally:
+                        admin.execute(sql.SQL(
+                            "REVOKE {} ON gasha_physical_witness.reservation_writers FROM {}"
+                        ).format(sql.SQL(privilege), sql.Identifier(gateway)))
                 # Revalidate on the already-authenticated session, not only at provision.
                 grant_membership = sql.SQL("GRANT {} TO {}").format(
                     sql.Identifier(peer), sql.Identifier(gateway),
@@ -1505,6 +1613,42 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                             admin.execute(sql.SQL("REVOKE SELECT (installation) ON gasha_physical_witness.{} "
                                                   "FROM {}").format(sql.Identifier(table), sql.Identifier(login)))
                 args = (*identity, 2, second, "123456789", started)
+                for connection, login in ((gate, gateway), (witness, observer)):
+                    for statement in (
+                        "SELECT * FROM gasha_physical_witness.reservation_writers",
+                        "INSERT INTO gasha_physical_witness.reservation_writers DEFAULT VALUES",
+                        "UPDATE gasha_physical_witness.reservation_writers SET login_oid = 0",
+                        "DELETE FROM gasha_physical_witness.reservation_writers",
+                        "TRUNCATE gasha_physical_witness.reservation_writers",
+                        "ALTER TABLE gasha_physical_witness.reservation_writers DISABLE TRIGGER ALL",
+                    ):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                            connection.execute(statement)
+                    for privilege in ("SELECT", "SELECT (login_oid)", "INSERT", "INSERT (installation)"):
+                        admin.execute(sql.SQL(
+                            "GRANT {} ON gasha_physical_witness.reservation_writers TO {}"
+                        ).format(sql.SQL(privilege), sql.Identifier(login)))
+                        try:
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                if login == gateway:
+                                    connection.execute(
+                                        "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                                    )
+                                else:
+                                    connection.execute(record, args)
+                            assert admin.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+                            ).fetchone() == (2,)
+                            assert admin.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.retirement_observations"
+                            ).fetchone() == (0,)
+                        finally:
+                            admin.execute(sql.SQL(
+                                "REVOKE {} ON gasha_physical_witness.reservation_writers FROM {}"
+                            ).format(sql.SQL(privilege), sql.Identifier(login)))
+                assert gate.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s, %s)", identity,
+                ).fetchall() == [(2, digest(second))]
                 for connection in (gate, denied):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         connection.execute(record, args)
@@ -1577,12 +1721,12 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                                   .format(sql.Identifier(table))).fetchall()
                     for table in (
                         "bindings", "reservations", "retirement_observers", "retirement_observations",
-                        "route_fence_bindings", "route_quarantine_intents",
+                        "route_fence_bindings", "route_quarantine_intents", "reservation_writers",
                     )
                 ]
 
             before = history()
-            assert [len(rows) for rows in before] == [1, 3, 1, 2, 1, 2]
+            assert [len(rows) for rows in before] == [1, 3, 1, 2, 1, 2, 2]
             with pytest.raises(psycopg.errors.FeatureNotSupported, match="foreign key"):
                 admin.execute("TRUNCATE gasha_physical_witness.reservations")
             assert history() == before
@@ -1598,8 +1742,12 @@ def test_retirement_observations_are_scoped_monotonic_and_never_release_capacity
                 (
                     "TRUNCATE gasha_physical_witness.reservations, "
                     "gasha_physical_witness.retirement_observations, "
-                    "gasha_physical_witness.route_quarantine_intents"
+                    "gasha_physical_witness.route_quarantine_intents, "
+                    "gasha_physical_witness.reservation_writers"
                 ),
+                "UPDATE gasha_physical_witness.reservation_writers SET login_oid = 0",
+                "DELETE FROM gasha_physical_witness.reservation_writers",
+                "TRUNCATE gasha_physical_witness.reservation_writers",
                 "TRUNCATE gasha_physical_witness.bindings CASCADE",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable"):

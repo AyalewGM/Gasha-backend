@@ -39,6 +39,71 @@ print(install(json.loads(sys.argv[3]), int(sys.argv[4])))
 """
 
 
+# Read-only diagnostics in the disposable server namespace. Never rewrite the
+# live lockfile or relax the production identity predicate.
+_PROBE_POSTMASTER = """
+import io, json, runpy, sys
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+module = runpy.run_path(sys.argv[1])
+policy = json.loads(sys.argv[2])
+proc = Path("/proc") / str(policy["postmaster_pid"])
+lockfile = str(proc / "root") + policy["data_directory"] + "/postmaster.pid"
+def snapshot():
+    status = (proc / "status").read_text().splitlines()
+    pids = [line.split()[1:] for line in status if line.startswith("NSpid:")]
+    with open(lockfile, encoding="utf-8") as stream:
+        raw = stream.read(4097)
+    fields = raw.splitlines()
+    assert len(pids) == 1 and pids[0] and len(fields) >= 4
+    return pids[0][-1], fields
+
+pid, fields = snapshot()
+expected_start = int(datetime.fromisoformat(policy["postmaster_started"]).timestamp())
+diagnostics = {
+    "namespace_pid_matches": fields[0] == pid,
+    "directory_matches": fields[1] == policy["data_directory"],
+    "startup_epoch_matches": int(fields[2]) == expected_start,
+    "startup_epoch_delta_seconds": int(fields[2]) - expected_start,
+    "port_matches": int(fields[3]) == policy["target_port"],
+}
+print(json.dumps(diagnostics, sort_keys=True), flush=True)
+verify = module["_verify_live_postmaster"]
+verify(policy)
+module["_verify_local_listener"](policy)
+
+# Exercise each individual lockfile predicate against the live baseline.
+# Only the verifier's lockfile read is substituted, in this subprocess.
+# No database, process, packet filter or filesystem state is modified.
+real_open = open
+for index, replacement in enumerate((
+    str(int(fields[0]) + 1),
+    fields[1] + "/wrong",
+    str(int(fields[2]) + 1),
+    str(int(fields[3]) + 1),
+)):
+    altered = fields.copy()
+    altered[index] = replacement
+    def substituted_open(path, *args, **kwargs):
+        if str(path) == lockfile:
+            return io.StringIO("\\n".join(altered) + "\\n")
+        return real_open(path, *args, **kwargs)
+    with patch("builtins.open", side_effect=substituted_open):
+        try:
+            verify(policy)
+        except PermissionError as exc:
+            assert str(exc) == "live PostgreSQL postmaster file mismatch", str(exc)
+        else:
+            raise AssertionError(f"lockfile predicate {index} did not reject")
+# The identity fields, not the changing readiness/status tail, must be stable.
+after_pid, after_fields = snapshot()
+assert (after_pid, after_fields[:4]) == (pid, fields[:4])
+verify(policy)
+"""
+
+
 def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
     import psycopg
     from psycopg.conninfo import conninfo_to_dict
@@ -339,6 +404,31 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                     assert denied.returncode != 0 and "live postmaster identity mismatch" in (
                         denied.stderr
                     )
+                    # Separate the live-instance positive control from the
+                    # wrong-local negative so an earlier denial cannot mask it.
+                    probe = subprocess.run(
+                        ["sudo", "-n", sys.executable, "-I", "-c", _PROBE_POSTMASTER,
+                         str(script), json.dumps(attestation)],
+                        check=False, capture_output=True, text=True, timeout=15,
+                    )
+                    assert probe.returncode == 0, (
+                        f"postmaster identity probe: {probe.stdout}\n{probe.stderr}"
+                    )
+                    diagnostic = json.loads(probe.stdout)
+                    assert diagnostic == {
+                        "namespace_pid_matches": True,
+                        "directory_matches": True,
+                        "startup_epoch_matches": True,
+                        "startup_epoch_delta_seconds": 0,
+                        "port_matches": True,
+                    }
+                    for db in (writer, reader):
+                        assert db.execute(
+                            "SELECT system_identifier::text, pg_postmaster_start_time(), "
+                            "current_setting('data_directory'), current_setting('port')::int "
+                            "FROM pg_control_system()"
+                        ).fetchone() == (system_id, started, data_dir, 5432)
+                    assert authenticated.execute("SELECT 1").fetchone() == (1,)
                     wrong_local = {**attestation, "target": wrong_target}
                     write_policy(wrong_local, route_path)
                     denied = install_attested(wrong_local, raw_port, check=False)
