@@ -64,7 +64,8 @@ BEGIN
     -- Select from the live authenticated binding, never caller tenant/actor.
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'delivery requires bound materializer login' USING ERRCODE = '42501';
@@ -88,7 +89,8 @@ BEGIN
         JOIN pg_roles r ON r.oid = m.role_oid
         WHERE s.pid = pg_backend_pid() AND s.datname = current_database()
           AND s.backend_type = 'client backend'
-          AND m.binding_id = bound_id AND m.role_oid = session_user::regrole::oid
+          AND m.binding_id = bound_id AND m.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
           AND m.registered_xid <> pg_current_xact_id()
           AND r.rolcanlogin
           AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
@@ -412,7 +414,8 @@ RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $checkout$
 DECLARE
-    login_oid oid := session_user::regrole::oid;
+    login_oid oid := (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user);
     live_started_at timestamptz;
     actual_binding uuid;
     capacity_limit integer;
@@ -524,7 +527,8 @@ LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $scope$
 DECLARE
-    login_oid oid := session_user::regrole::oid;
+    login_oid oid := (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user);
     installed_max_age integer;
 BEGIN
     SELECT o.max_age_seconds INTO installed_max_age
@@ -590,7 +594,8 @@ BEGIN
     END IF;
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'recovery requires bound materializer login' USING ERRCODE = '42501';
@@ -610,7 +615,8 @@ BEGIN
         JOIN pg_roles r ON r.oid = m.role_oid
         WHERE s.pid = pg_backend_pid() AND s.datname = current_database()
           AND s.backend_type = 'client backend'
-          AND m.binding_id = bound_id AND m.role_oid = session_user::regrole::oid
+          AND m.binding_id = bound_id AND m.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
           AND m.registered_xid <> pg_current_xact_id()
           AND r.rolcanlogin
           AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole

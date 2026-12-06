@@ -15,6 +15,40 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev,ml]"
+      - name: Verify installed compatibility pair and reproduce dependency regression
+        run: |
+          set -euo pipefail
+          python -m pip check
+          python -m pytest -q tests/test_runtime_dependency_smoke.py
+          python - <<'PY'
+          from importlib.metadata import version
+          assert version("fastapi") == "0.165.1"
+          assert version("opentelemetry-api") == "1.45.3"
+          print("Resolved runtime pair:", version("fastapi"), version("opentelemetry-api"))
+          PY
+          # Isolated negative control: keep the same installed dependencies and
+          # replace only the API package in a disposable child virtualenv.
+          comparison="$(mktemp -d)"
+          trap 'rm -rf "$comparison"' EXIT
+          python -m venv --system-site-packages "$comparison/venv"
+          "$comparison/venv/bin/python" -m pip install --ignore-installed --no-deps opentelemetry-api==1.46.0
+          "$comparison/venv/bin/python" - <<'PY'
+          from importlib.metadata import version
+          import runpy
+          import traceback
+
+          assert version("fastapi") == "0.165.1"
+          assert version("opentelemetry-api") == "1.46.0"
+          smoke = runpy.run_path("tests/test_runtime_dependency_smoke.py")
+          try:
+              smoke["test_default_fastapi_request"]()
+          except TypeError as error:
+              assert "get_logger()" in str(error) and "positional argument" in str(error), str(error)
+              assert any("fastapi" in frame.filename for frame in traceback.extract_tb(error.__traceback__))
+              print("Reproduced incompatible request:", str(error))
+          else:
+              raise AssertionError("Expected compatibility regression was not reproduced")
+          PY
       - run: ruff check .
       - run: mypy src
       - run: pytest -q
@@ -101,6 +135,10 @@ jobs:
           tags: gasha-backend:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Verify installed image dependency compatibility
+        run: |
+          docker run --rm gasha-backend:ci python -m pip check
+          docker run --rm gasha-backend:ci python -c 'from importlib.metadata import version; assert version("fastapi") == "0.165.1"; assert version("opentelemetry-api") == "1.45.3"; print(version("fastapi"), version("opentelemetry-api"))'
       - name: Assert bank image excludes synthetic entrypoint
         run: |
           docker run --rm gasha-backend:ci python -c 'from importlib.util import find_spec; assert find_spec("gasha.api.synthetic") is None, "synthetic app present in bank image"'
@@ -121,6 +159,9 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --log-driver json-file
+          --log-opt mode=blocking
+          --log-opt max-file=1
           --health-cmd "pg_isready -U gasha_test -d gasha_test"
           --health-interval 5s
           --health-timeout 5s
@@ -183,9 +224,10 @@ jobs:
           from xml.etree import ElementTree
           root = ElementTree.parse(sys.argv[1]).getroot()
           cases = list(root.iter("testcase"))
-          assert len(cases) == 5
+          assert len(cases) == 6
+          assert any(c.attrib.get("name") == "test_wait_for_worker_drains_after_sigterm" for c in cases)
           assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
-          print("Fixed synthetic worker service: five executed tests, zero skips/failures")
+          print("Fixed synthetic worker service: six executed tests, zero skips/failures")
           PY
       - name: Provision disposable PostgreSQL TLS identity
         env:

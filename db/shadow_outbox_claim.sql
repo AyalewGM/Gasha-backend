@@ -32,7 +32,8 @@ BEGIN
     -- No tenant or token supplied by the caller.
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'claim requires bound materializer login' USING ERRCODE = '42501';
@@ -121,7 +122,8 @@ BEGIN
 
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'retry requires bound materializer login' USING ERRCODE = '42501';
@@ -198,7 +200,8 @@ BEGIN
 
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'terminal failure requires bound materializer login'
@@ -297,7 +300,8 @@ BEGIN
 
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'expiry recovery requires bound materializer login'
@@ -399,7 +403,8 @@ BEGIN
 
     SELECT b.tenant_id, b.binding_id INTO bound_tenant, bound_id
     FROM shadow_outbox_role_bindings b
-    WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer'
+    WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer'
     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'delivery input requires bound materializer login'
@@ -488,7 +493,8 @@ BEGIN
        OR intent->>'event_id' IS DISTINCT FROM p_event_id::text
        OR NOT EXISTS (
            SELECT 1 FROM shadow_outbox_role_bindings b
-           WHERE b.role_oid = session_user::regrole::oid
+           WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
              AND b.lane = 'materializer' AND b.tenant_id = bound_tenant
        ) THEN
         RAISE EXCEPTION 'invalid canonical case lock identity' USING ERRCODE = '55000';
@@ -588,7 +594,8 @@ BEGIN
     IF selected IS NOT NULL THEN
         SELECT b.tenant_id INTO STRICT bound_tenant
         FROM shadow_outbox_role_bindings b
-        WHERE b.role_oid = session_user::regrole::oid AND b.lane = 'materializer';
+        WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user) AND b.lane = 'materializer';
         RETURN QUERY
         SELECT c.* FROM analyst_case_events c
         WHERE c.tenant_id = bound_tenant AND c.case_id = selected

@@ -30,7 +30,8 @@ REVOKE ALL ON shadow_outbox_role_bindings FROM PUBLIC;
 ALTER TABLE shadow_outbox_role_bindings ENABLE ROW LEVEL SECURITY;
 CREATE POLICY outbox_binding_self ON shadow_outbox_role_bindings
     FOR SELECT USING (
-        current_user = session_user AND role_oid = session_user::regrole::oid
+        current_user = session_user AND role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
     );
 
 -- Protected append-only lifecycle registry. DB binding attribution is distinct
@@ -139,7 +140,8 @@ CREATE POLICY outbox_intent_read ON shadow_alert_intents
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
+            WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
               AND current_user = session_user AND b.tenant_id = shadow_alert_intents.tenant_id
         )
     );
@@ -147,7 +149,8 @@ CREATE POLICY outbox_intent_append ON shadow_alert_intents
     FOR INSERT WITH CHECK (
         EXISTS (
             SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
+            WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
               AND current_user = session_user AND b.tenant_id = shadow_alert_intents.tenant_id
               AND b.lane = 'scorer'
         )
@@ -157,7 +160,8 @@ CREATE POLICY outbox_delivery_read ON shadow_alert_delivery
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
+            WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
               AND current_user = session_user AND b.tenant_id = shadow_alert_delivery.tenant_id
         )
     );
@@ -165,7 +169,8 @@ CREATE POLICY outbox_delivery_append ON shadow_alert_delivery
     FOR INSERT WITH CHECK (
         EXISTS (
             SELECT 1 FROM shadow_outbox_role_bindings b
-            WHERE b.role_oid = session_user::regrole::oid
+            WHERE b.role_oid = (SELECT login_role.oid FROM pg_catalog.pg_roles login_role
+                WHERE login_role.rolname = session_user)
               AND current_user = session_user AND b.tenant_id = shadow_alert_delivery.tenant_id
               AND b.lane = 'scorer'
         )

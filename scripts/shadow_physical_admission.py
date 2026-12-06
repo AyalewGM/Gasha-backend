@@ -144,6 +144,19 @@ def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
     return pid > 0 and uid == worker_uid
 
 
+def _peer_disconnected(client: socket.socket) -> bool:
+    """Observe a terminal socket state without reading startup data.
+
+    Linux AF_UNIX POLLHUP includes a fully closed peer with buffered data.
+    A live peer or write-half shutdown is not a cancellation. Once the
+    reservation boundary is crossed, even a later disconnect consumes a slot.
+    """
+    poller = select.poll()
+    terminal = select.POLLHUP | select.POLLERR | select.POLLNVAL
+    poller.register(client, terminal)
+    return any(events & terminal for _, events in poller.poll(0))
+
+
 def run(
     listen: tuple[str, int] | str, target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
@@ -207,6 +220,11 @@ def run(
                         raise ValueError("physical admission journal state changed")
                     if witness is not None:
                         witness.check(state, len(ports))
+                    if worker_uid is not None and _peer_disconnected(client):
+                        # No upstream socket or durable reservation exists yet.
+                        # This is cancellation, never authority to reclaim a slot.
+                        client.close()
+                        continue
                     if len(ports) >= capacity:
                         client.close()
                         continue

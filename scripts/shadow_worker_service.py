@@ -19,7 +19,8 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from types import FrameType
 
 _ROOT = Path("/opt/gasha-shadow")
 _ENTRY = _ROOT / "scripts/shadow_worker_service.py"
@@ -186,7 +187,56 @@ def _require_owner_launch(uid: int, gid: int) -> bytes:
         return provider
 
 
+class _StopRequest:
+    """A monotonic flag; signal callbacks must never acquire an Event lock."""
+
+    def __init__(self) -> None:
+        self._requested = False
+
+    def request(self, _signum: int, _frame: FrameType | None) -> None:
+        # Python invokes this on the main thread, potentially inside Event
+        # internals or another signal callback. Only assign a plain flag.
+        self._requested = True
+
+    def is_set(self) -> bool:
+        return self._requested
+
+    def relay(self, stop: Event) -> None:
+        # Ordinary thread context may safely acquire the Event condition.
+        # Wake both lanes promptly, including during long failure backoff.
+        while not stop.is_set():
+            if self.is_set():
+                stop.set()
+                return
+            stop.wait(0.1)
+
+
+def _wait_for_worker(child: subprocess.Popen, stop: _StopRequest) -> int:
+    # The systemd mixed-mode hard-stop deadline owns forced termination.
+    # During an ordinary stop the launcher remains alive and holds its lock.
+    requested = False
+    while True:
+        if stop.is_set() and not requested:
+            child.terminate()
+            requested = True
+        try:
+            return child.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def _launch() -> int:
+    stop = _StopRequest()
+    previous_term = signal.signal(signal.SIGTERM, stop.request)
+    previous_int = signal.signal(signal.SIGINT, stop.request)
+    try:
+        return _launch_with_stop(stop)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+
+
+def _launch_with_stop(stop: _StopRequest) -> int:
     if os.getuid() != 0 or os.geteuid() != 0:
         raise PermissionError("owner service required")
     uid, gid = _identity()
@@ -205,6 +255,8 @@ def _launch() -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _assert_unused_uid(uid)
         provider = _read_provider()
+        if stop.is_set():
+            return 0
         # Fixed argv, no caller-selected code or ambient environment. The
         # child gets only controlled null stdio, not service-manager sockets.
         address = _RUN / "admission.sock"
@@ -215,6 +267,8 @@ def _launch() -> int:
                 address.chmod(0o660)
                 listener.listen(1)
                 listener.settimeout(10)
+                if stop.is_set():
+                    return 0
                 child = subprocess.Popen(
                     [
                         "/bin/sh", str(_NAMESPACE), str(uid), str(gid),
@@ -225,11 +279,13 @@ def _launch() -> int:
                     env={"PATH": "/usr/bin:/bin"}, cwd="/",
                 )
                 try:
+                    if stop.is_set():
+                        return 0  # no admission, no in-flight delivery
                     _admit_worker(listener, child.pid, uid, gid, provider)
                     # No other caller can receive a launch admission.
                     listener.close()
                     address.unlink()
-                    return child.wait()
+                    return _wait_for_worker(child, stop)
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -241,6 +297,11 @@ def _launch() -> int:
 
 
 def _run_worker() -> int:
+    # Install the stop handler before admission, so the parent can request
+    # shutdown immediately after the handshake without killing this worker.
+    requested = _StopRequest()
+    signal.signal(signal.SIGTERM, requested.request)
+    signal.signal(signal.SIGINT, requested.request)
     uid, gid = _identity()
     if (
         os.getuid() != uid or os.geteuid() != uid
@@ -253,6 +314,8 @@ def _run_worker() -> int:
     if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:
         raise PermissionError("worker dumpability restriction failed")
     provider = _require_owner_launch(uid, gid)
+    if requested.is_set():
+        return 0
     # -S suppresses site startup hooks before admission. Only the admitted
     # worker initializes the separately owner-protected virtualenv/import tree.
     # Isolated mode disables user site and ambient Python configuration.
@@ -284,14 +347,17 @@ def _run_worker() -> int:
     )
     if supervisor is None:
         raise RuntimeError("protected worker unavailable")
+    if requested.is_set():
+        return 0
     stop = Event()
-
-    def shutdown(_signum, _frame):
+    relay = Thread(target=requested.relay, args=(stop,), name="shadow-stop", daemon=False)
+    relay.start()
+    try:
+        # The supervisor joins both delivery lanes before returning.
+        supervisor.run(stop)
+    finally:
         stop.set()
-
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
-    supervisor.run(stop)
+        relay.join()
     return 0
 
 
