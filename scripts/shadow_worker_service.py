@@ -354,7 +354,7 @@ def _run_worker() -> int:
     relay.start()
     try:
         # The supervisor joins both delivery lanes before returning.
-        supervisor.run(stop)
+        supervisor.run(stop, stop_requested=requested.is_set)
     finally:
         stop.set()
         relay.join()

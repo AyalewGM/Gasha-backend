@@ -26,6 +26,12 @@ from gasha.security.access import TrustedPrincipal
 _PROCESS_SUPERVISOR = Lock()
 
 
+def _stop_observed(stop: Event, stop_requested: Callable[[], bool] | None) -> bool:
+    # The signal callback records a monotonic flag before the relay can wake
+    # Event waits. Both lanes must consult it at the dispatch boundary.
+    return stop.is_set() or (stop_requested is not None and stop_requested())
+
+
 @dataclass(frozen=True, slots=True)
 class LaneProgress:
     successes: int = 0
@@ -86,8 +92,11 @@ class ShadowDeliverySupervisor:
                 self._poll = new
             return streak
 
-    def _loop(self, stop: Event, *, reap: bool) -> None:
-        while not stop.is_set():
+    def _loop(
+        self, stop: Event, *, reap: bool,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
+        while not _stop_observed(stop, stop_requested):
             try:
                 effect = (
                     self._checkout.reap_once() if reap
@@ -102,29 +111,40 @@ class ShadowDeliverySupervisor:
                 delay = 0.1 if effect else 0.25
             stop.wait(delay)
 
-    def _run_lane(self, stop: Event, *, reap: bool) -> None:
+    def _run_lane(
+        self, stop: Event, *, reap: bool,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
         # Contain abnormal termination at the thread boundary; even a
         # BaseException must not escape through threading.excepthook with
         # potentially sensitive exception text.
         try:
-            self._loop(stop, reap=reap)
+            self._loop(stop, reap=reap, stop_requested=stop_requested)
+            if not _stop_observed(stop, stop_requested):
+                self._mark_fatal(reap=reap)
         except BaseException:  # noqa: BLE001 - fatal boundary, no exception payload
             self._mark_fatal(reap=reap)
+        finally:
+            # Ordinary lane context, never the signal callback. Wake the peer
+            # promptly even if the relay has not yet observed the flag.
             stop.set()
-        else:
-            if not stop.is_set():
-                self._mark_fatal(reap=reap)
-                stop.set()
 
-    def run(self, stop: Event) -> None:
-        """Join both lanes, raising a redacted error after fatal termination."""
+    def run(
+        self, stop: Event, *, stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
+        """Join both lanes; an optional monotonic stop flag gates new dispatch.
+
+        The callback must be thread-safe and nonblocking. An operation that
+        passed the dispatch check may drain; shutdown does not cancel it.
+        """
         if not _PROCESS_SUPERVISOR.acquire(blocking=False):
             raise RuntimeError("shadow delivery supervisor already active")
         try:
             if self.fatal_lanes():
                 raise RuntimeError("shadow delivery supervisor fatal lane")
             reap = Thread(
-                target=self._run_lane, kwargs={"stop": stop, "reap": True},
+                target=self._run_lane,
+                kwargs={"stop": stop, "reap": True, "stop_requested": stop_requested},
                 name="shadow-reap", daemon=False,
             )
             started = False
@@ -135,7 +155,7 @@ class ShadowDeliverySupervisor:
                     self._mark_fatal(reap=True)
                     raise RuntimeError("shadow delivery supervisor fatal lane") from None
                 started = True
-                self._run_lane(stop, reap=False)
+                self._run_lane(stop, reap=False, stop_requested=stop_requested)
             finally:
                 stop.set()
                 if started:

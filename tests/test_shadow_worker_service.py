@@ -340,3 +340,69 @@ def test_fixed_service_launch_real_namespace_and_occupied_uid(monkeypatch):
                             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                     finally:
                         os.close(pidfd)
+
+
+@pytest.mark.parametrize("reap", [False, True])
+@pytest.mark.parametrize("request_stop", [False, True])
+def test_dispatch_observes_stop_flag_before_relay(reap, request_stop):
+    from gasha.cases.shadow_delivery_supervisor import ShadowDeliverySupervisor
+
+    requested = service._StopRequest()
+    pending = [1, 2]
+    processed = []
+
+    class Checkout:
+        def poll_once(self):
+            assert not reap
+            processed.append(pending.pop(0))
+            return object()
+
+        def reap_once(self):
+            assert reap
+            processed.append(pending.pop(0))
+            return True
+
+    class DelayedRelayEvent(threading.Event):
+        def wait(self, timeout=None):
+            # No relay runs in this test. Deterministically model the wait
+            # expiring after the signal handler ran but before Event.set().
+            if len(processed) == 1 and request_stop:
+                requested.request(signal.SIGTERM, None)
+                assert requested.is_set() and not self.is_set()
+            else:
+                # Normal dispatch control, and bounded failure on regression.
+                self.set()
+            return self.is_set()
+
+    stop = DelayedRelayEvent()
+    supervisor = ShadowDeliverySupervisor(Checkout())
+    supervisor._run_lane(stop, reap=reap, stop_requested=requested.is_set)
+    expected = [1] if request_stop else [1, 2]
+    assert processed == expected
+    assert pending == ([2] if request_stop else [])
+    progress = supervisor.progress()[int(reap)]
+    assert progress.successes == progress.effects == len(expected)
+    assert progress.failures == 0
+    assert not supervisor.fatal_lanes()
+    assert stop.is_set()
+
+
+def test_supervisor_preexisting_signal_flag_stops_both_lanes_without_relay():
+    from gasha.cases.shadow_delivery_supervisor import ShadowDeliverySupervisor
+
+    class Checkout:
+        def poll_once(self):
+            pytest.fail("poll dispatched after stop")
+
+        def reap_once(self):
+            pytest.fail("reap dispatched after stop")
+
+    requested = service._StopRequest()
+    requested.request(signal.SIGTERM, None)
+    stop = threading.Event()
+    assert not stop.is_set()
+    supervisor = ShadowDeliverySupervisor(Checkout())
+    supervisor.run(stop, stop_requested=requested.is_set)
+    assert not supervisor.fatal_lanes()
+    assert all(item.successes == item.failures == item.effects == 0 for item in supervisor.progress())
+    assert stop.is_set()
