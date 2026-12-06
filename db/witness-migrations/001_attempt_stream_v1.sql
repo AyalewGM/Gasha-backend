@@ -1,0 +1,232 @@
+-- v1 additive migration for the independently provisioned witness database.
+-- Install once as the same protected non-login owner as the base witness.
+-- No grants, backfill, runtime activation, or capacity reclamation.
+-- The gateway's authenticated writer is not proof of kernel/upstream observation.
+CREATE TABLE gasha_physical_witness.attempt_streams_v1 (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    stream_id uuid NOT NULL UNIQUE,
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.bindings (installation, generation)
+);
+CREATE TABLE gasha_physical_witness.attempt_events_v1 (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    sequence bigint NOT NULL CHECK (sequence > 0),
+    attempt bigint NOT NULL CHECK (attempt > 0),
+    pid integer NOT NULL CHECK (pid > 0),
+    uid bigint NOT NULL CHECK (uid BETWEEN 0 AND 4294967294),
+    gid bigint NOT NULL CHECK (gid BETWEEN 0 AND 4294967294),
+    phase text NOT NULL CHECK (phase IN (
+        'accepted', 'denied-before-admission', 'cancelled-before-reservation',
+        'reserve-started', 'reserved', 'reserved-then-terminated'
+    )),
+    reservation integer,
+    port integer,
+    writer_oid oid NOT NULL,
+    writer_backend_pid integer NOT NULL,
+    witness_started timestamptz NOT NULL,
+    writer_xid xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation, generation, sequence),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.attempt_streams_v1 (installation, generation),
+    CHECK (
+        (phase IN ('accepted', 'denied-before-admission', 'cancelled-before-reservation')
+         AND reservation IS NULL AND port IS NULL)
+        OR (phase IN ('reserve-started', 'reserved', 'reserved-then-terminated')
+            AND reservation IS NOT NULL AND port IS NOT NULL
+            AND reservation BETWEEN 1 AND 32 AND port BETWEEN 1 AND 65535)
+    )
+);
+CREATE INDEX attempt_events_v1_attempt ON gasha_physical_witness.attempt_events_v1
+    (installation, generation, attempt, sequence DESC);
+CREATE UNIQUE INDEX attempt_events_v1_reserved_port ON gasha_physical_witness.attempt_events_v1
+    (installation, generation, port) WHERE phase = 'reserved';
+CREATE UNIQUE INDEX attempt_events_v1_reserved_ordinal ON gasha_physical_witness.attempt_events_v1
+    (installation, generation, reservation) WHERE phase = 'reserved';
+REVOKE ALL ON gasha_physical_witness.attempt_streams_v1,
+    gasha_physical_witness.attempt_events_v1 FROM PUBLIC;
+CREATE TRIGGER immutable_attempt_stream_v1
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_streams_v1
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+CREATE TRIGGER immutable_attempt_events_v1
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_events_v1
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
+-- Provision only an empty reservation generation. Historical ports lacking
+-- physical attribution stay quarantined; no inferred events or reset.
+CREATE FUNCTION gasha_physical_witness.validate_attempt_stream_v1()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+BEGIN
+    PERFORM 1 FROM gasha_physical_witness.bindings
+        WHERE installation = NEW.installation AND generation = NEW.generation
+        FOR UPDATE;
+    IF NOT FOUND OR NOT gasha_physical_witness.complete_writer_history(
+        NEW.installation, NEW.generation
+    ) OR EXISTS (
+        SELECT 1 FROM gasha_physical_witness.reservations
+        WHERE installation = NEW.installation AND generation = NEW.generation
+          AND reservation_count > 0
+    ) THEN
+        RAISE EXCEPTION 'attempt stream requires pristine witness generation' USING ERRCODE = '22023';
+    END IF;
+    RETURN NEW;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.validate_attempt_stream_v1() FROM PUBLIC;
+CREATE TRIGGER validate_attempt_stream_v1
+    BEFORE INSERT ON gasha_physical_witness.attempt_streams_v1
+    FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_attempt_stream_v1();
+
+-- The caller must commit each append before crossing the relevant physical
+-- boundary. A failed/ambiguous append must stop the gateway, not retry blindly.
+-- Binding, phase, ordinals and witness digests are enforced here. Actual
+-- kernel/lease/upstream session attribution and external quiescence are NOT
+-- established by this function. It is not a restart or retirement certificate.
+CREATE FUNCTION gasha_physical_witness.append_attempt_v1(
+    p_installation uuid, p_generation uuid, p_stream uuid,
+    p_sequence bigint, p_attempt bigint, p_pid integer, p_uid bigint, p_gid bigint,
+    p_phase text, p_reservation integer, p_port integer
+) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+    v_previous gasha_physical_witness.attempt_events_v1%ROWTYPE;
+    v_sequence bigint;
+    v_accepted bigint;
+    v_reserved integer;
+    v_digest text;
+    v_header text;
+    v_ports text;
+BEGIN
+    SELECT b.* INTO v_binding
+    FROM gasha_physical_witness.bindings b
+    JOIN gasha_physical_witness.attempt_streams_v1 s USING (installation, generation)
+    JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
+    WHERE b.installation = p_installation AND b.generation = p_generation
+      AND s.stream_id = p_stream AND r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)', 'EXECUTE')
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+          'EXECUTE')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1', 'SELECT,INSERT,UPDATE,REFERENCES')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1', 'SELECT,INSERT,UPDATE,REFERENCES')
+    FOR UPDATE OF b;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unbound attempt writer' USING ERRCODE = '42501';
+    END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
+        RAISE EXCEPTION 'incomplete reservation writer history' USING ERRCODE = '22023';
+    END IF;
+    SELECT coalesce(max(sequence), 0), count(*) FILTER (WHERE phase = 'accepted'),
+        count(*) FILTER (WHERE phase = 'reserved')::integer
+    INTO v_sequence, v_accepted, v_reserved
+    FROM gasha_physical_witness.attempt_events_v1
+    WHERE installation = p_installation AND generation = p_generation;
+    IF p_sequence IS DISTINCT FROM v_sequence + 1 OR p_attempt IS NULL OR p_attempt < 1
+        OR p_pid IS NULL OR p_pid < 1 OR p_uid IS NULL OR p_uid NOT BETWEEN 0 AND 4294967294
+        OR p_gid IS NULL OR p_gid NOT BETWEEN 0 AND 4294967294
+        OR p_phase IS NULL OR p_phase NOT IN (
+            'accepted', 'denied-before-admission', 'cancelled-before-reservation',
+            'reserve-started', 'reserved', 'reserved-then-terminated'
+        ) THEN
+        RAISE EXCEPTION 'invalid attempt ordinal or identity' USING ERRCODE = '22023';
+    END IF;
+    IF p_phase IN ('accepted', 'denied-before-admission', 'cancelled-before-reservation') THEN
+        IF p_reservation IS NOT NULL OR p_port IS NOT NULL THEN
+            RAISE EXCEPTION 'unexpected reservation' USING ERRCODE = '22023';
+        END IF;
+    ELSIF p_reservation IS NULL OR p_reservation NOT BETWEEN 1 AND v_binding.capacity
+        OR p_port IS NULL OR p_port NOT BETWEEN 1 AND 65535 THEN
+        RAISE EXCEPTION 'invalid reservation' USING ERRCODE = '22023';
+    END IF;
+    -- No new transitions while the independent reservation journal is ahead,
+    -- except recording the exact already-witnessed reservation itself.
+    IF (SELECT max(reservation_count) FROM gasha_physical_witness.reservations
+        WHERE installation = p_installation AND generation = p_generation)
+        IS DISTINCT FROM v_reserved + CASE WHEN p_phase = 'reserved' THEN 1 ELSE 0 END THEN
+        RAISE EXCEPTION 'unattributed reservation history' USING ERRCODE = '22023';
+    END IF;
+    SELECT * INTO v_previous
+    FROM gasha_physical_witness.attempt_events_v1
+    WHERE installation = p_installation AND generation = p_generation AND attempt = p_attempt
+    ORDER BY sequence DESC LIMIT 1;
+    IF p_phase = 'accepted' THEN
+        IF FOUND OR p_attempt <> v_accepted + 1 THEN
+            RAISE EXCEPTION 'invalid acceptance ordinal' USING ERRCODE = '22023';
+        END IF;
+    ELSE
+        IF NOT FOUND OR (p_pid, p_uid, p_gid) IS DISTINCT FROM
+            (v_previous.pid, v_previous.uid, v_previous.gid) THEN
+            RAISE EXCEPTION 'unbound physical peer' USING ERRCODE = '22023';
+        END IF;
+        IF p_phase IN ('denied-before-admission', 'cancelled-before-reservation') THEN
+            IF v_previous.phase <> 'accepted' THEN
+                RAISE EXCEPTION 'invalid pre-reservation terminal' USING ERRCODE = '22023';
+            END IF;
+        ELSIF p_phase = 'reserve-started' THEN
+            IF v_previous.phase <> 'accepted' OR p_reservation <> v_reserved + 1
+                OR EXISTS (
+                    SELECT 1 FROM gasha_physical_witness.attempt_events_v1 e
+                    WHERE e.installation = p_installation AND e.generation = p_generation
+                      AND ((e.phase = 'reserved' AND e.port = p_port)
+                        OR (e.phase = 'reserve-started' AND e.reservation = p_reservation))
+                ) THEN
+                RAISE EXCEPTION 'invalid reservation start' USING ERRCODE = '22023';
+            END IF;
+        ELSE
+            IF (p_reservation, p_port) IS DISTINCT FROM (v_previous.reservation, v_previous.port)
+                OR (p_phase = 'reserved' AND v_previous.phase <> 'reserve-started')
+                OR (p_phase = 'reserved-then-terminated' AND v_previous.phase <> 'reserved') THEN
+                RAISE EXCEPTION 'invalid reservation transition' USING ERRCODE = '22023';
+            END IF;
+            IF p_phase = 'reserved' THEN
+                IF p_reservation <> v_reserved + 1 THEN
+                    RAISE EXCEPTION 'invalid reservation ordinal' USING ERRCODE = '22023';
+                END IF;
+                v_header := format('v3 %s %s %s %s %s %s%s',
+                    p_installation, p_generation, host(v_binding.upstream_ip),
+                    v_binding.upstream_port, host(v_binding.source_ip), v_binding.capacity, chr(10));
+                SELECT coalesce(string_agg(e.port::text || chr(10), '' ORDER BY e.reservation), '')
+                INTO v_ports FROM gasha_physical_witness.attempt_events_v1 e
+                WHERE e.installation = p_installation AND e.generation = p_generation
+                    AND e.phase = 'reserved';
+                SELECT s.journal_sha256 INTO v_digest
+                FROM gasha_physical_witness.reservations s
+                WHERE s.installation = p_installation AND s.generation = p_generation
+                    AND s.reservation_count = p_reservation;
+                IF v_digest IS DISTINCT FROM encode(sha256(convert_to(
+                    v_header || v_ports || p_port::text || chr(10), 'UTF8')), 'hex') THEN
+                    RAISE EXCEPTION 'reservation digest mismatch' USING ERRCODE = '22023';
+                END IF;
+            END IF;
+        END IF;
+    END IF;
+    INSERT INTO gasha_physical_witness.attempt_events_v1 (
+        installation, generation, sequence, attempt, pid, uid, gid, phase, reservation, port,
+        writer_oid, writer_backend_pid, witness_started, writer_xid
+    ) VALUES (
+        p_installation, p_generation, p_sequence, p_attempt, p_pid, p_uid, p_gid,
+        p_phase, p_reservation, p_port, v_binding.login_oid,
+        pg_catalog.pg_backend_pid(), pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_current_xact_id()
+    );
+    RETURN p_sequence;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.append_attempt_v1(
+    uuid, uuid, uuid, bigint, bigint, integer, bigint, bigint, text, integer, integer
+) FROM PUBLIC;
