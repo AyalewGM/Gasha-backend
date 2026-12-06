@@ -224,10 +224,23 @@ jobs:
           from xml.etree import ElementTree
           root = ElementTree.parse(sys.argv[1]).getroot()
           cases = list(root.iter("testcase"))
-          assert len(cases) == 6
-          assert any(c.attrib.get("name") == "test_wait_for_worker_drains_after_sigterm" for c in cases)
+          expected = {
+              "test_default_off_never_launches_or_loads_adapter",
+              "test_unprotected_activation_is_rejected_before_launch",
+              "test_occupied_uid_in_any_kernel_identity_slot_is_rejected",
+              "test_service_unit_is_fixed_and_not_auto_enabled",
+              "test_wait_for_worker_drains_after_sigterm",
+              "test_fixed_service_launch_real_namespace_and_occupied_uid",
+              "test_dispatch_observes_stop_flag_before_relay[False-False]",
+              "test_dispatch_observes_stop_flag_before_relay[False-True]",
+              "test_dispatch_observes_stop_flag_before_relay[True-False]",
+              "test_dispatch_observes_stop_flag_before_relay[True-True]",
+              "test_supervisor_preexisting_signal_flag_stops_both_lanes_without_relay",
+          }
+          assert len(cases) == len(expected)
+          assert {c.attrib.get("name") for c in cases} == expected
           assert not any(list(root.iter(tag)) for tag in ("skipped", "failure", "error"))
-          print("Fixed synthetic worker service: six executed tests, zero skips/failures")
+          print("Fixed synthetic worker service: eleven executed tests, zero skips/failures")
           PY
       - name: Provision disposable PostgreSQL TLS identity
         env:
