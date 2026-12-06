@@ -14,7 +14,6 @@ import select
 import stat
 import subprocess
 import sys
-from datetime import datetime
 from hashlib import sha256
 from ipaddress import IPv4Address
 
@@ -209,6 +208,7 @@ def _require_route_policy(installation, generation, incarnation, pid, route, dur
         "generation": str(generation),
         "system_identifier": incarnation[0],
         "postmaster_started": incarnation[1].isoformat(),
+        "postmaster_lockfile_epoch": policy.get("postmaster_lockfile_epoch"),
         "boot_id": incarnation[2],
         "namespace_device": incarnation[3],
         "namespace_inode": incarnation[4],
@@ -223,7 +223,7 @@ def _require_route_policy(installation, generation, incarnation, pid, route, dur
         type(reference) is not str or not reference.strip() or len(reference) > 512
         or any(type(policy.get(key)) is not int or policy[key] <= 0 for key in (
             "namespace_device", "namespace_inode", "postmaster_pid",
-            "process_start_ticks", "target_port",
+            "process_start_ticks", "target_port", "postmaster_lockfile_epoch",
         ))
         or type(pid) is not int or policy != expected
     ):
@@ -261,14 +261,20 @@ def _verify_live_postmaster(policy):
         or len(namespace_pids) != 1 or not namespace_pids[0]
     ):
         raise PermissionError("live postmaster directory or PID namespace mismatch")
+    # PostgreSQL records MyStartTime in the lockfile before setting the
+    # later PgStartTime returned by pg_postmaster_start_time(). These are
+    # independent observations, not rounded versions of the same timestamp.
+    # The root-owned declaration must pin the former exactly; the owner
+    # connections and committed incarnation continue to pin the latter.
+    lockfile_epoch = policy.get("postmaster_lockfile_epoch")
+    if type(lockfile_epoch) is not int or lockfile_epoch <= 0:
+        raise PermissionError("invalid postmaster lockfile epoch")
     with open(f"{proc}/root{directory}/postmaster.pid", encoding="utf-8") as stream:
         fields = stream.read(4097).splitlines()
     if (
         len(fields) < 4 or fields[0] != namespace_pids[0][-1]
         or fields[1] != directory
-        or int(fields[2]) != int(
-            datetime.fromisoformat(policy["postmaster_started"]).timestamp(),
-        )
+        or fields[2] != str(lockfile_epoch)
         or int(fields[3]) != policy["target_port"]
     ):
         raise PermissionError("live PostgreSQL postmaster file mismatch")
