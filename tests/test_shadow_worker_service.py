@@ -407,3 +407,20 @@ def test_supervisor_preexisting_signal_flag_stops_both_lanes_without_relay():
     assert not supervisor.fatal_lanes()
     assert all(item.successes == item.failures == item.effects == 0 for item in supervisor.progress())
     assert stop.is_set()
+
+    # A lane has already woken the Event before the relay runs. The relay
+    # must still acknowledge the recorded signal, unlike a normal lane exit.
+    class ObservedEvent(threading.Event):
+        wakes = 0
+
+        def set(self):
+            super().set()
+            self.wakes += 1
+
+    observed = ObservedEvent()
+    observed.set()
+    requested.relay(observed)
+    assert observed.wakes == 2
+    normal = service._StopRequest()
+    normal.relay(observed)
+    assert observed.wakes == 2

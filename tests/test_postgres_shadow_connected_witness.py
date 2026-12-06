@@ -1780,16 +1780,18 @@ def _exercise_retiring_service(
                         "queued_attempts": [row["attempt"] for row in queued], "trace": tail,
                     })
                     return installed_pid
-                # Release only after owner and worker exit, with each queued
-                # attempt forced to abort after reservation but before TCP SYN.
+                # The selected attempt passed the disconnect check before
+                # retirement and must consume exactly one reservation. Peers
+                # still queued after producer exit must cancel before reserve.
+                # Track their actual kernel identity and socket close, not
+                # merely a missing bind. Keep tracking through the FIFO drain.
+                tracking.touch()
                 abort.touch()
                 marker.unlink()
-                drain_accept_queue()
+                drain_pid = drain_accept_queue()
                 after = journal.read_bytes()
-                assert after.startswith(before)
-                ports = [int(line) for line in after[len(before):].splitlines()]
-                assert 1 <= len(ports) <= 2 and len(set(ports)) == len(ports), read_trace()
-                assert ports[0] == candidate, read_trace()
+                assert after == before + f"{candidate}\n".encode("ascii"), read_trace()
+                ports = [candidate]
                 deadline = monotonic() + 5
                 while True:
                     trace = read_trace()
@@ -1798,28 +1800,49 @@ def _exercise_retiring_service(
                         break
                     assert monotonic() < deadline, trace
                     sleep(0.05)
-                tail = trace[pause_index + 1:]
-                drains = [i for i, row in enumerate(tail) if row["event"] == "drain-denied"]
-                assert len(drains) == 1, trace
-                accepted = [i for i, row in enumerate(tail) if row["event"] == "accepted"]
-                assert len(accepted) <= 1 and all(i < drains[0] for i in accepted), trace
-                # A queued peer can bind a previously journaled ephemeral port.
-                # That is a distinct, explicitly observed denial, not a lost
-                # reservation. Keep the first unique reservation mandatory.
-                for start in accepted:
-                    assert tail[start]["pid"] == installed_pid, trace
-                    bound = [row for row in tail[start:drains[0]]
-                             if row["event"] in {"bound-new", "bound-reused"}]
-                    assert len(bound) == 1 and bound[0]["pid"] == installed_pid, trace
-                    queued_port = bound[0]["candidate_port"]
-                    if bound[0]["event"] == "bound-new":
-                        assert ports[1:] == [queued_port], trace
+                deadline = monotonic() + 5
+                while True:
+                    trace = read_trace()
+                    tail = trace[pause_index + 1:]
+                    drain = [row for row in tail if row["event"] == "cancel-peer-accepted"
+                             and row["pid"] == drain_pid and row["uid"] == 62003]
+                    if len(drain) == 1 and any(
+                        row["event"] == "cancel-peer-closed"
+                        and row.get("attempt") == drain[0]["attempt"] for row in tail
+                    ):
+                        break
+                    assert monotonic() < deadline, trace
+                    sleep(0.02)
+                drains = [row for row in tail if row["event"] == "drain-denied"]
+                assert drains == [{"event": "drain-denied", "pid": drain_pid, "port": 0}], trace
+                peers = [row for row in tail if row["event"] == "cancel-peer-accepted"]
+                queued = [row for row in peers if row != drain[0]]
+                accepted = [row for row in tail if row["event"] == "accepted"]
+                assert len(accepted) == len(queued) <= 1, trace
+                assert peers[-1] == drain[0] and drain[0]["gid"] == gid, trace
+                for peer in peers:
+                    attempt = peer["attempt"]
+                    events = [row for row in tail if row.get("attempt") == attempt]
+                    assert all(row["pid"] == peer["pid"] for row in events), trace
+                    assert all(row["port"] == 0 for row in events), trace
+                    if peer == drain[0]:
+                        expected = ["cancel-peer-accepted", "cancel-peer-closed"]
                     else:
-                        assert ports == [candidate] and queued_port in {
-                            int(line) for line in before[len(header):].splitlines()
-                        } | {candidate}, trace
-                if not accepted:
-                    assert ports == [candidate], trace
+                        assert (peer["pid"], peer["uid"], peer["gid"]) == (
+                            installed_pid, uid, gid,
+                        ), trace
+                        assert accepted == [
+                            {"event": "accepted", "pid": installed_pid, "port": 0},
+                        ], trace
+                        assert attempt < drain[0]["attempt"], trace
+                        expected = [
+                            "cancel-peer-accepted", "cancel-check-paused",
+                            "cancelled-before-reservation", "cancel-peer-closed",
+                        ]
+                    assert [row["event"] for row in events] == expected, trace
+                assert not any(row["event"] in {"bound-new", "bound-reused"}
+                               for row in tail), trace
+                tracking.unlink()
                 print("synthetic retirement reservation boundary:", {
                     "candidate": candidate, "ports": ports, "trace": trace,
                 })
