@@ -204,16 +204,16 @@ class _StopRequest:
     def relay(self, stop: Event) -> None:
         # Ordinary thread context may safely acquire the Event condition.
         # Wake both lanes promptly, including during long failure backoff.
-        while True:
-            # A lane can wake the Event first after observing the signal.
-            # Still acknowledge an observed request in relay context; Event.set
-            # is idempotent. A normal (non-signal) exit needs no second wake.
+        while not stop.is_set():
             if self.is_set():
                 stop.set()
                 return
-            if stop.is_set():
-                return
             stop.wait(0.1)
+        # A lane can wake the Event first after observing the signal.
+        # Recheck after observing that wake, not before it: a signal may
+        # arrive between the two observations. Event.set is idempotent.
+        if self.is_set():
+            stop.set()
 
 
 def _wait_for_worker(child: subprocess.Popen, stop: _StopRequest) -> int:

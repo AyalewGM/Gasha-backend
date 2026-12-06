@@ -424,3 +424,17 @@ def test_supervisor_preexisting_signal_flag_stops_both_lanes_without_relay():
     normal = service._StopRequest()
     normal.relay(observed)
     assert observed.wakes == 2
+
+    # Signal and lane wake occur during the relay's Event observation.
+    racing = service._StopRequest()
+
+    class RacingEvent(ObservedEvent):
+        def is_set(self):
+            if self.wakes == 0:
+                racing.request(signal.SIGTERM, None)
+                self.set()
+            return super().is_set()
+
+    racing_event = RacingEvent()
+    racing.relay(racing_event)
+    assert racing_event.wakes == 2
