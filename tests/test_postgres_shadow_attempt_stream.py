@@ -64,6 +64,22 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
             admin.execute(sql.SQL(
                 "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append(uuid,uuid,integer,text,text) TO {}"
             ).format(sql.Identifier(writer)))
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION gasha_physical_witness.latest(uuid,uuid) TO {}"
+            ).format(sql.Identifier(writer)))
+
+            def reserve(db, next_port=12345):
+                return db.execute(
+                    "SELECT gasha_physical_witness.append(%s,%s,0,%s,%s)",
+                    (*identity, sha256(header).hexdigest(),
+                     sha256(header + f"{next_port}\n".encode()).hexdigest()),
+                ).fetchone()
+
+            def latest(db):
+                return db.execute(
+                    "SELECT * FROM gasha_physical_witness.latest(%s,%s)", identity,
+                ).fetchone()
+
             with connect(provisioner) as owner:
                 assert owner.execute(
                     "SELECT gasha_physical_witness.provision(%s,%s,%s,2,'127.0.0.1',5432,'127.0.0.1')",
@@ -73,14 +89,34 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
                 "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
                 (*identity, stream),
             )
-            with connect(foreign) as db:
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                    append(db, 1, 1, "accepted")
+            with connect(foreign) as db, pytest.raises(psycopg.errors.InsufficientPrivilege):
+                append(db, 1, 1, "accepted")
             with connect(writer) as db:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     append(db, 1, 1, "accepted", sid=str(uuid4()))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     db.execute("SELECT * FROM gasha_physical_witness.attempt_events_v1")
+                assert latest(db) == (0, sha256(header).hexdigest())
+                for relation in ("attempt_streams_v1", "attempt_events_v1"):
+                    for privilege in ("SELECT", "SELECT (installation)"):
+                        grant = sql.SQL(
+                            "GRANT {} ON gasha_physical_witness.{} TO {}"
+                        ).format(sql.SQL(privilege), sql.Identifier(relation), sql.Identifier(writer))
+                        revoke = sql.SQL(
+                            "REVOKE {} ON gasha_physical_witness.{} FROM {}"
+                        ).format(sql.SQL(privilege), sql.Identifier(relation), sql.Identifier(writer))
+                        admin.execute(grant)
+                        try:
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                append(db, 1, 1, "accepted")
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                latest(db)
+                            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                                reserve(db)
+                        finally:
+                            admin.execute(revoke)
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    reserve(db)
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 2, 1, "accepted")
                 with db.transaction(force_rollback=True):
@@ -90,13 +126,18 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
                     append(db, 2, 1, "cancelled-before-reservation", pid=124)
                 assert append(db, 2, 1, "cancelled-before-reservation") == (2,)
                 assert append(db, 3, 2, "accepted") == (3,)
+                with db.transaction(force_rollback=True):
+                    assert append(db, 4, 2, "reserve-started", 1, 12345) == (4,)
+                    with pytest.raises(psycopg.errors.InvalidParameterValue), db.transaction():
+                        reserve(db)
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    reserve(db)
                 assert append(db, 4, 2, "reserve-started", 1, 12345) == (4,)
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    reserve(db, 12346)
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 5, 2, "reserved", 1, 12345)
-                assert db.execute(
-                    "SELECT gasha_physical_witness.append(%s,%s,0,%s,%s)",
-                    (*identity, sha256(header).hexdigest(), sha256(header + b"12345\n").hexdigest()),
-                ).fetchone() == (1,)
+                assert reserve(db) == (1,)
                 first_backend = db.info.backend_pid
             # New authenticated witness session; no caller-side ordinal reset.
             with connect(writer) as db:
