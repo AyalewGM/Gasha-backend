@@ -55,6 +55,86 @@ CREATE TRIGGER immutable_attempt_events_v1
     BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_events_v1
     FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
+-- Extend the shared login gate for both legacy and v1 entry points.
+-- CREATE OR REPLACE preserves the original owner and ACL.
+CREATE OR REPLACE FUNCTION gasha_physical_witness.restricted_login(p_oid oid)
+RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.oid = p_oid AND r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                   OR r.rolreplication OR r.rolbypassrls)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid
+          )
+          AND NOT pg_catalog.has_schema_privilege(r.oid, 'gasha_physical_witness', 'CREATE')
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.bindings',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.reservations',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.bindings', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.reservations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.reservation_writers', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observers',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observations',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observers', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.retirement_observations', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.route_fence_bindings',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.route_fence_bindings', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.route_quarantine_intents',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.route_quarantine_intents', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.attempt_streams_v1',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.attempt_streams_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.attempt_events_v1',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.attempt_events_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+    );
+$witness$;
+
 -- Provision only an empty reservation generation. Historical ports lacking
 -- physical attribution stay quarantined; no inferred events or reset.
 CREATE FUNCTION gasha_physical_witness.validate_attempt_stream_v1()
@@ -158,7 +238,7 @@ BEGIN
     -- except recording the exact already-witnessed reservation itself.
     IF (SELECT max(reservation_count) FROM gasha_physical_witness.reservations
         WHERE installation = p_installation AND generation = p_generation)
-        IS DISTINCT FROM v_reserved + CASE WHEN p_phase = 'reserved' THEN 1 ELSE 0 END THEN
+        IS DISTINCT FROM (v_reserved + (CASE WHEN p_phase = 'reserved' THEN 1 ELSE 0 END)) THEN
         RAISE EXCEPTION 'unattributed reservation history' USING ERRCODE = '22023';
     END IF;
     SELECT * INTO v_previous
@@ -230,3 +310,66 @@ $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.append_attempt_v1(
     uuid, uuid, uuid, bigint, bigint, integer, bigint, bigint, text, integer, integer
 ) FROM PUBLIC;
+
+-- Require a prior committed reserve-started record and exact next digest at
+-- the shared reservation write boundary, including legacy append. Generations
+-- without a v1 stream retain the legacy protocol and are not v1 evidence.
+-- No claim of restart safety or independent physical observation.
+CREATE FUNCTION gasha_physical_witness.validate_v1_reservation()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+    v_start gasha_physical_witness.attempt_events_v1%ROWTYPE;
+    v_reserved integer;
+    v_ports text;
+    v_header text;
+BEGIN
+    IF NEW.reservation_count = 0 THEN
+        RETURN NEW;
+    END IF;
+    SELECT * INTO STRICT v_binding
+    FROM gasha_physical_witness.bindings
+    WHERE installation = NEW.installation AND generation = NEW.generation
+    FOR UPDATE;
+    IF NOT EXISTS (
+        SELECT 1 FROM gasha_physical_witness.attempt_streams_v1
+        WHERE installation = NEW.installation AND generation = NEW.generation
+    ) THEN
+        RETURN NEW;
+    END IF;
+    SELECT count(*)::integer,
+        coalesce(string_agg(port::text || chr(10), '' ORDER BY reservation), '')
+    INTO v_reserved, v_ports
+    FROM gasha_physical_witness.attempt_events_v1
+    WHERE installation = NEW.installation AND generation = NEW.generation
+      AND phase = 'reserved';
+    IF NEW.reservation_count <> v_reserved + 1 THEN
+        RAISE EXCEPTION 'unreconciled v1 reservation' USING ERRCODE = '22023';
+    END IF;
+    SELECT e.* INTO v_start
+    FROM gasha_physical_witness.attempt_events_v1 e
+    WHERE e.installation = NEW.installation AND e.generation = NEW.generation
+      AND e.phase = 'reserve-started' AND e.reservation = NEW.reservation_count
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.attempt_events_v1 later
+          WHERE later.installation = e.installation AND later.generation = e.generation
+            AND later.attempt = e.attempt AND later.sequence > e.sequence
+      );
+    IF NOT FOUND OR v_start.writer_oid <> v_binding.login_oid
+        OR v_start.writer_xid = pg_catalog.pg_current_xact_id() THEN
+        RAISE EXCEPTION 'missing committed v1 reservation start' USING ERRCODE = '22023';
+    END IF;
+    v_header := format('v3 %s %s %s %s %s %s%s',
+        NEW.installation, NEW.generation, host(v_binding.upstream_ip),
+        v_binding.upstream_port, host(v_binding.source_ip), v_binding.capacity, chr(10));
+    IF NEW.journal_sha256 IS DISTINCT FROM encode(sha256(convert_to(
+        v_header || v_ports || v_start.port::text || chr(10), 'UTF8')), 'hex') THEN
+        RAISE EXCEPTION 'incorrect v1 reservation digest' USING ERRCODE = '22023';
+    END IF;
+    RETURN NEW;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.validate_v1_reservation() FROM PUBLIC;
+CREATE TRIGGER validate_v1_reservation
+    BEFORE INSERT ON gasha_physical_witness.reservations
+    FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_v1_reservation();
