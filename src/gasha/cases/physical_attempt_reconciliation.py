@@ -54,6 +54,12 @@ def reconcile_attempts(
     """
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid capacity")
+    if (
+        type(events) is not tuple or type(header) is not bytes
+        or type(journal) is not bytes or type(witnessed_prefixes) is not tuple
+        or any(type(digest) is not str for digest in witnessed_prefixes)
+    ):
+        raise ValueError("invalid evidence types")
     if not header or not header.endswith(b"\n") or not journal.startswith(header):
         raise ValueError("invalid journal header")
     prefix = header
@@ -65,25 +71,34 @@ def reconcile_attempts(
     pending: int | None = None
     for sequence, event in enumerate(events, 1):
         if (
-            type(event.version) is not int or event.version != 1
+            type(event) is not AttemptEvent
+            or type(event.version) is not int or event.version != 1
             or type(event.sequence) is not int or event.sequence != sequence
             or type(event.attempt) is not int or event.attempt < 1
             or type(event.pid) is not int or event.pid < 1
             or type(event.uid) is not int or not 0 <= event.uid < 2**32 - 1
             or type(event.gid) is not int or not 0 <= event.gid < 2**32 - 1
-            or not isinstance(event.phase, Phase)
+            or type(event.phase) is not Phase
         ):
             raise ValueError("invalid attempt event")
         previous = latest.get(event.attempt)
-        if event.phase in (Phase.ACCEPTED, Phase.DENIED, Phase.CANCELLED):
+        if (
+            event.phase is Phase.ACCEPTED or event.phase is Phase.DENIED
+            or event.phase is Phase.CANCELLED
+        ):
             if event.reservation is not None or event.port is not None:
                 raise ValueError("unexpected reservation")
-        else:
+        elif (
+            event.phase is Phase.RESERVE_STARTED or event.phase is Phase.RESERVED
+            or event.phase is Phase.TERMINATED
+        ):
             if (
                 type(event.reservation) is not int or not 1 <= event.reservation <= capacity
                 or type(event.port) is not int or not 1 <= event.port <= 65535
             ):
                 raise ValueError("invalid reservation")
+        else:
+            raise ValueError("invalid attempt event")
         if event.phase is Phase.ACCEPTED:
             if previous is not None or event.attempt != len(latest) + 1:
                 raise ValueError("invalid acceptance ordinal")
@@ -92,7 +107,7 @@ def reconcile_attempts(
                 previous.pid, previous.uid, previous.gid,
             ):
                 raise ValueError("unbound physical peer")
-            if event.phase in (Phase.DENIED, Phase.CANCELLED):
+            if event.phase is Phase.DENIED or event.phase is Phase.CANCELLED:
                 if previous.phase is not Phase.ACCEPTED:
                     raise ValueError("invalid pre-reservation terminal")
                 denied += int(event.phase is Phase.DENIED)
@@ -104,7 +119,7 @@ def reconcile_attempts(
                 ):
                     raise ValueError("invalid reservation start")
                 pending = event.attempt
-            else:
+            elif event.phase is Phase.RESERVED or event.phase is Phase.TERMINATED:
                 if (event.reservation, event.port) != (previous.reservation, previous.port):
                     raise ValueError("reservation identity changed")
                 if event.phase is Phase.RESERVED:
@@ -120,12 +135,19 @@ def reconcile_attempts(
                     ):
                         raise ValueError("witness prefix mismatch")
                     pending = None
-                elif previous.phase is not Phase.RESERVED:
-                    raise ValueError("invalid reserved terminal")
+                elif event.phase is Phase.TERMINATED:
+                    if previous.phase is not Phase.RESERVED:
+                        raise ValueError("invalid reserved terminal")
+            else:
+                raise ValueError("invalid attempt transition")
         latest[event.attempt] = event
-    terminal = (Phase.DENIED, Phase.CANCELLED, Phase.TERMINATED)
-    if any(e.phase not in terminal for e in latest.values()):
+    if pending is not None or any(
+        e.phase is not Phase.DENIED and e.phase is not Phase.CANCELLED
+        and e.phase is not Phase.TERMINATED for e in latest.values()
+    ):
         raise ValueError("unresolved physical attempt")
+    if len(latest) != denied + cancelled + len(ports):
+        raise ValueError("terminal count mismatch")
     if prefix != journal or len(witnessed_prefixes) != len(ports) + 1:
         raise ValueError("unattributed reservation history")
     return ReconciledAttempts(len(latest), denied, cancelled, tuple(ports))
