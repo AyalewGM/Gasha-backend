@@ -135,9 +135,8 @@ def reconcile_attempts(
                     ):
                         raise ValueError("witness prefix mismatch")
                     pending = None
-                elif event.phase is Phase.TERMINATED:
-                    if previous.phase is not Phase.RESERVED:
-                        raise ValueError("invalid reserved terminal")
+                elif event.phase is Phase.TERMINATED and previous.phase is not Phase.RESERVED:
+                    raise ValueError("invalid reserved terminal")
             else:
                 raise ValueError("invalid attempt transition")
         latest[event.attempt] = event
