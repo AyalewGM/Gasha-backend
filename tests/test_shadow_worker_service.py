@@ -366,9 +366,10 @@ def test_dispatch_observes_stop_flag_before_relay(reap, request_stop):
         def wait(self, timeout=None):
             # No relay runs in this test. Deterministically model the wait
             # expiring after the signal handler ran but before Event.set().
-            if len(processed) == 1 and request_stop:
-                requested.request(signal.SIGTERM, None)
-                assert requested.is_set() and not self.is_set()
+            if len(processed) == 1:
+                if request_stop:
+                    requested.request(signal.SIGTERM, None)
+                    assert requested.is_set() and not self.is_set()
             else:
                 # Normal dispatch control, and bounded failure on regression.
                 self.set()
