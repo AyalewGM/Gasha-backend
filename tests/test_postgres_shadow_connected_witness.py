@@ -10,6 +10,7 @@ import os
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -510,6 +511,28 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
             crash_barrier()
 
     w.append = traced_append
+    original_probe = attempt_writer.check_owner
+    original_event = attempt_writer.append_event
+
+    def stalled_witness_call():
+        # Test only: a real query that deliberately outlives the production
+        # timer. Disable the server statement timeout solely on this fixture
+        # session; no change to protected launcher or database grants.
+        attempt_writer._db.execute("SET statement_timeout = 0")
+        attempt_writer._db.execute("SELECT pg_sleep(30)")
+
+    def traced_probe():
+        if (p / "stall-owner-probe").exists():
+            stalled_witness_call()
+        original_probe()
+
+    def traced_event(*args):
+        if (p / "stall-owner-append").exists():
+            stalled_witness_call()
+        original_event(*args)
+
+    attempt_writer.check_owner = traced_probe
+    attempt_writer.append_event = traced_event
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
         m.capacity, p / "journal", m.installation, m.generation,
         m.journal_device, m.journal_inode, m.source_ip, 30,
@@ -2846,6 +2869,7 @@ def _exercise_concurrent_terminal_outcomes(
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
              "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
+             "restricted-owner-stalled-probe", "restricted-owner-stalled-append",
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
@@ -3368,7 +3392,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
                             ).fetchall() == [(0, sha256(header).hexdigest()),
                                              (1, sha256(state).hexdigest())]
-                            if mode == "restricted-owner-idle-loss":
+                            if mode in ("restricted-owner-idle-loss", "restricted-owner-stalled-probe",
+                                        "restricted-owner-stalled-append"):
                                 # No new peer, relay traffic or terminal observation
                                 # stimulates detection. Keep the actual upstream
                                 # PostgreSQL session open until after it is retired.
@@ -3391,10 +3416,38 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     "gasha_physical_witness.attempt_claims_v1"
                                 ).fetchone()[0]
                                 started = monotonic()
-                                assert observer.execute(
-                                    "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
-                                ).fetchone() == (True,)
-                                assert gate.wait(timeout=10) != 0
+                                if mode == "restricted-owner-idle-loss":
+                                    assert observer.execute(
+                                        "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                    ).fetchone() == (True,)
+                                    assert gate.wait(timeout=10) != 0
+                                else:
+                                    # Keep the first genuine upstream session
+                                    # idle while the owner blocks in PostgreSQL.
+                                    # No further input after observing PgSleep.
+                                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+                                        if mode == "restricted-owner-stalled-probe":
+                                            (p / "stall-owner-probe").touch()
+                                        else:
+                                            (p / "stall-owner-append").touch()
+                                            pending.connect(str(p / "socket" / ".s.PGSQL.15432"))
+                                        while observer.execute(
+                                            "SELECT wait_event FROM pg_stat_activity WHERE pid=%s",
+                                            (owner_pid,),
+                                        ).fetchone() != ("PgSleep",):
+                                            assert monotonic() < started + 3, "witness did not stall"
+                                            assert gate.poll() is None
+                                            sleep(0.02)
+                                        assert gate.wait(timeout=8) == -signal.SIGALRM
+                                        assert monotonic() < started + 8
+                                        if mode == "restricted-owner-stalled-append":
+                                            pending.settimeout(1)
+                                            assert pending.recv(1) == b""
+                                    # The blocked database statement may outlive
+                                    # the gateway socket; fixture-only cleanup.
+                                    observer.execute(
+                                        "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                    )
                                 deadline = started + 10
                                 while upstream.execute(
                                     "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
