@@ -371,6 +371,22 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                 assert local_path.read_bytes() == header + b"12346\n"
             finally:
                 os.close(directory)
+            # A direct observer can keep an explicit transaction open. The
+            # comparison must work read-only and cannot retain a binding row
+            # lock that blocks a separate authority's reconciliation.
+            with connect(observer) as db:
+                db.execute("BEGIN READ ONLY")
+                try:
+                    assert db.execute(
+                        match_journal, (*identity, stream, journal),
+                    ).fetchone() == (True,)
+                    assert admin.execute(
+                        "SELECT 1 FROM gasha_physical_witness.bindings "
+                        "WHERE installation = %s AND generation = %s FOR UPDATE NOWAIT",
+                        identity,
+                    ).fetchone() == (1,)
+                finally:
+                    db.execute("ROLLBACK")
             with connect(observer) as db:
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
                 for bad_journal in (header, header + b"12346\n", journal + b"12346\n", None):
