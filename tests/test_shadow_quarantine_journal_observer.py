@@ -2,6 +2,9 @@
 import fcntl
 import json
 import os
+import signal
+import socket
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -166,3 +169,58 @@ def test_observer_command_uses_only_separate_credentials(recovery, monkeypatch, 
     with pytest.raises(SystemExit, match="retain quarantine"):
         recovery.main()
     assert len(observed) == 1
+
+
+def test_observer_deadline_releases_local_lock_on_stalled_io(recovery, journal):
+    _, path, _, state = journal
+    script = """
+import fcntl, os, socket, sys
+sys.path.insert(0, sys.argv[1])
+import shadow_quarantine_journal_observer as observer
+
+peer = socket.socket(fileno=int(sys.argv[2]))
+path = sys.argv[3]
+sys.argv = ["observer"]
+# Substitute the root check and operation; the process deadline and lock are real.
+os.getuid = os.geteuid = lambda: 0
+observer._ObserverDeadline.seconds = 1.0
+
+def stalled():
+    with open(path, "rb") as journal:
+        fcntl.flock(journal.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        peer.sendall(b"ready")
+        peer.recv(1)
+
+observer._observe = stalled
+observer.main()
+"""
+    scripts = str(Path(recovery.__file__).parent)
+    parent, child = socket.socketpair()
+    with parent, child, subprocess.Popen(
+        [sys.executable, "-c", script, scripts, str(child.fileno()), str(path)],
+        pass_fds=(child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        child.close()
+        try:
+            parent.settimeout(5)
+            assert parent.recv(5) == b"ready"
+            assert parent.recv(1) == b""
+            stdout, stderr = process.communicate(timeout=5)
+            assert process.returncode == -signal.SIGALRM
+            assert stdout == stderr == b""
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert path.read_bytes() == state
+    with path.open("rb") as rival:
+        fcntl.flock(rival.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_observer_rejects_existing_timer_before_acquisition(recovery, monkeypatch):
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "argv", ["observer"])
+    monkeypatch.setattr(signal, "getitimer", lambda _timer: (10.0, 0.0))
+    monkeypatch.setattr(recovery, "_observe", lambda: pytest.fail("unsafe timer admitted"))
+    with pytest.raises(SystemExit, match="retain quarantine"):
+        recovery.main()
