@@ -2129,7 +2129,8 @@ def _exercise_witness_crash(
                 observer.execute(sql.SQL(
                     "SELECT to_jsonb(t) FROM gasha_physical_witness.{} t ORDER BY to_jsonb(t)::text"
                 ).format(sql.Identifier(table))).fetchall()
-                for table in ("attempt_events_v1", "reservation_writers", "attempt_streams_v1")
+                for table in ("attempt_events_v1", "reservation_writers", "attempt_streams_v1",
+                              "attempt_claims_v1")
             ]
 
         retained_history = history()
@@ -3052,6 +3053,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 observer.execute(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append_attempt_v1"
                     "(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer) TO witness_gateway"
+                )
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1"
+                    "(uuid,uuid,uuid) TO witness_gateway"
                 )
                 identity = str(uuid4()), str(uuid4())
                 attempt_stream = str(uuid4())

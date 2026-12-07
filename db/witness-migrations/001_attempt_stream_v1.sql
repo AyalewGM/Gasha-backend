@@ -10,6 +10,23 @@ CREATE TABLE gasha_physical_witness.attempt_streams_v1 (
     FOREIGN KEY (installation, generation)
         REFERENCES gasha_physical_witness.bindings (installation, generation)
 );
+-- A claim is never cleared, even after owner death or zero attempts.
+CREATE TABLE gasha_physical_witness.attempt_claims_v1 (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    writer_oid oid NOT NULL,
+    writer_backend_pid integer NOT NULL,
+    witness_started timestamptz NOT NULL,
+    writer_xid xid8 NOT NULL,
+    claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.attempt_streams_v1 (installation, generation)
+);
+REVOKE ALL ON gasha_physical_witness.attempt_claims_v1 FROM PUBLIC;
+CREATE TRIGGER immutable_attempt_claim_v1
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_claims_v1
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 CREATE TABLE gasha_physical_witness.attempt_events_v1 (
     installation uuid NOT NULL,
     generation uuid NOT NULL,
@@ -126,6 +143,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
               r.oid, 'gasha_physical_witness.attempt_streams_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
           AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.attempt_claims_v1',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.attempt_claims_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
               r.oid, 'gasha_physical_witness.attempt_events_v1',
               'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
           )
@@ -177,6 +201,67 @@ BEGIN
 END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.require_v1_durability() FROM PUBLIC;
+
+-- Exclusive irreversible startup claim, serialized by the binding row.
+-- A lost response cannot authorize readiness or subsequent reclamation.
+CREATE FUNCTION gasha_physical_witness.claim_attempt_stream_v1(
+    p_installation uuid, p_generation uuid, p_stream uuid
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+BEGIN
+    SELECT b.* INTO v_binding
+    FROM gasha_physical_witness.bindings b
+    JOIN gasha_physical_witness.attempt_streams_v1 s USING (installation, generation)
+    JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
+    WHERE b.installation = p_installation AND b.generation = p_generation
+      AND s.stream_id = p_stream AND r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)', 'EXECUTE')
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+          'EXECUTE')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1', 'SELECT,INSERT,UPDATE,REFERENCES')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1', 'SELECT,INSERT,UPDATE,REFERENCES')
+    FOR UPDATE OF b;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unbound attempt writer' USING ERRCODE = '42501';
+    END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation)
+        OR (SELECT max(reservation_count) FROM gasha_physical_witness.reservations
+            WHERE installation = p_installation AND generation = p_generation) IS DISTINCT FROM 0
+        OR EXISTS (
+            SELECT 1 FROM gasha_physical_witness.attempt_events_v1
+            WHERE installation = p_installation AND generation = p_generation
+        ) OR EXISTS (
+            SELECT 1 FROM gasha_physical_witness.attempt_claims_v1
+            WHERE installation = p_installation AND generation = p_generation
+        ) THEN
+        RAISE EXCEPTION 'attempt stream is not pristine or already claimed' USING ERRCODE = '22023';
+    END IF;
+    INSERT INTO gasha_physical_witness.attempt_claims_v1 (
+        installation, generation, writer_oid, writer_backend_pid, witness_started, writer_xid
+    ) VALUES (
+        p_installation, p_generation, v_binding.login_oid, pg_catalog.pg_backend_pid(),
+        pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_current_xact_id()
+    );
+    RETURN true;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1(uuid,uuid,uuid) FROM PUBLIC;
 
 -- The caller must commit each append before crossing the relevant physical
 -- boundary. A failed/ambiguous append must stop the gateway, not retry blindly.

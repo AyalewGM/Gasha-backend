@@ -253,6 +253,10 @@ def run(
             raise ValueError("v1 restart with historical reservations is not authorized")
         if witness is not None:
             witness.check(state, len(ports))
+        # Claim only after validating the local journal and independent digest,
+        # but before any bind, listen or readiness.
+        if attempt_writer is not None:
+            attempt_writer.claim_pristine()
         with socket.socket(family, socket.SOCK_STREAM) as listener:
             listener.bind(listen)
             if isinstance(listen, str):

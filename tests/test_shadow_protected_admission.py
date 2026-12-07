@@ -256,6 +256,8 @@ class Witness:
 
 class Writer:
     owner = current_thread()
+    def claim_pristine(self):
+        assert current_thread() is self.owner
     def append_event(self, *event):
         assert current_thread() is self.owner
         with Path(sys.argv[11]).open("a") as output:

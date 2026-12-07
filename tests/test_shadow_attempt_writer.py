@@ -131,3 +131,26 @@ def test_recycled_numeric_thread_id_cannot_inherit_writer(writer_type, monkeypat
         with pytest.raises(RuntimeError, match="quarantined"):
             pool.submit(append, writer).result(timeout=5)
     assert len(db.calls) == 1
+
+
+def test_pristine_claim_exact_acknowledgement(writer_type):
+    db = Connection()
+    db.row = (True,)
+    writer_type(db, "i", "g", "s").claim_pristine()
+    assert db.calls == [(
+        "SELECT gasha_physical_witness.claim_attempt_stream_v1(%s,%s,%s)",
+        ("i", "g", "s"),
+    )]
+
+
+@pytest.mark.parametrize("row", [None, (1,), (False,), (True, True), [True]])
+def test_pristine_claim_invalid_acknowledgement_latches(writer_type, row):
+    db = Connection()
+    db.row = row
+    writer = writer_type(db, "i", "g", "s")
+    with pytest.raises(RuntimeError, match="claim acknowledgement mismatch"):
+        writer.claim_pristine()
+    db.row = (True,)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        writer.claim_pristine()
+    assert len(db.calls) == 1

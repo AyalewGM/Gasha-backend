@@ -63,6 +63,11 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append_attempt_v1"
                     "(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer) TO {}"
                 ).format(sql.Identifier(login)))
+            for login in (writer, foreign):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1"
+                    "(uuid,uuid,uuid) TO {}"
+                ).format(sql.Identifier(login)))
             admin.execute(sql.SQL(
                 "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append(uuid,uuid,integer,text,text) TO {}"
             ).format(sql.Identifier(writer)))
@@ -91,15 +96,43 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
                 (*identity, stream),
             )
-            with connect(foreign) as db, pytest.raises(psycopg.errors.InsufficientPrivilege):
-                append(db, 1, 1, "accepted")
+            with connect(foreign) as db:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    append(db, 1, 1, "accepted")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    AttemptStreamWriter(db, *identity, stream).claim_pristine()
+            with connect(writer) as db:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    AttemptStreamWriter(db, *identity, str(uuid4())).claim_pristine()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    AttemptStreamWriter(db, str(uuid4()), identity[1], stream).claim_pristine()
+                with db.transaction(force_rollback=True):
+                    with pytest.raises(RuntimeError, match="idle autocommit"):
+                        blocked_claim = AttemptStreamWriter(db, *identity, stream)
+                        blocked_claim.claim_pristine()
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                ).fetchone() == (0,)
+                AttemptStreamWriter(db, *identity, stream).claim_pristine()
+                assert admin.execute(
+                    "SELECT writer_backend_pid FROM gasha_physical_witness.attempt_claims_v1"
+                ).fetchone() == (db.info.backend_pid,)
+                with connect(writer) as rival, pytest.raises(
+                    psycopg.errors.InvalidParameterValue, match="not pristine or already claimed",
+                ):
+                    AttemptStreamWriter(rival, *identity, stream).claim_pristine()
+            # A committed claim survives owner disconnect even with no attempts.
+            with connect(writer) as db, pytest.raises(
+                psycopg.errors.InvalidParameterValue, match="not pristine or already claimed",
+            ):
+                AttemptStreamWriter(db, *identity, stream).claim_pristine()
             with connect(writer) as db:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     append(db, 1, 1, "accepted", sid=str(uuid4()))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     db.execute("SELECT * FROM gasha_physical_witness.attempt_events_v1")
                 assert latest(db) == (0, sha256(header).hexdigest())
-                for relation in ("attempt_streams_v1", "attempt_events_v1"):
+                for relation in ("attempt_streams_v1", "attempt_events_v1", "attempt_claims_v1"):
                     for privilege in ("SELECT", "SELECT (installation)"):
                         grant = sql.SQL(
                             "GRANT {} ON gasha_physical_witness.{} TO {}"
