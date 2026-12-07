@@ -513,7 +513,8 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
         m.capacity, p / "journal", m.installation, m.generation,
         m.journal_device, m.journal_inode, m.source_ip, 30,
-        witness=w, worker_uid=m.worker_uid, attempt_writer=attempt_writer)
+        witness=w, worker_uid=m.worker_uid,
+        attempt_writer=None if (p / "legacy-diagnostic").exists() else attempt_writer)
 """
 
 
@@ -1969,7 +1970,8 @@ def _exercise_witness_crash(
     """Real witness commit and journal fsync boundaries, with actual SIGKILL."""
     from psycopg import sql
 
-    nonexhausted = mode == "restricted-journal-crash-nonexhausted"
+    legacy = mode.startswith("restricted-legacy-")
+    nonexhausted = mode.endswith("-nonexhausted")
     synced = mode != "restricted-witness-crash"
     marker = scratch / ("crash-after-journal-sync" if synced else "crash-after-witness")
     endpoint = scratch / "socket" / ".s.PGSQL.15432"
@@ -2035,7 +2037,9 @@ def _exercise_witness_crash(
     # Only the disposable socket name is removed. No journal mutation,
     # witness repair, replacement identity or capacity reset is authorized.
     endpoint.unlink()
-    if synced:
+    if synced and legacy:
+        # Diagnostic protocol only: retain the previous restart/capacity test.
+        # The production v1 launcher cannot select this path.
         with _process(command, env) as restarted:
             assert _line(restarted) == str(endpoint)
             if nonexhausted:
@@ -2118,15 +2122,40 @@ def _exercise_witness_crash(
                 ]
             assert restarted.poll() is None
     else:
-        result = subprocess.run(command, env=env, text=True, capture_output=True,
-                                timeout=10, check=False)
-        assert result.returncode != 0 and not result.stdout
-        assert "physical admission witness mismatch" in result.stderr
-        assert not endpoint.exists()
+        # Both exhausted and nonexhausted v1 histories must fail closed. A
+        # journal matching its reservation witness is not restart authority.
+        def history():
+            return [
+                observer.execute(sql.SQL(
+                    "SELECT to_jsonb(t) FROM gasha_physical_witness.{} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier(table))).fetchall()
+                for table in ("attempt_events_v1", "reservation_writers", "attempt_streams_v1")
+            ]
+
+        retained_history = history()
+        assert retained_history[0], "missing authenticated pre-crash attempt history"
+        trace_before = read_trace()
+        reason = ("v1 restart with historical reservations is not authorized"
+                  if synced else "physical admission witness mismatch")
+        for _ in range(2):
+            result = subprocess.run(command, env=env, text=True, capture_output=True,
+                                    timeout=10, check=False)
+            assert result.returncode != 0 and not result.stdout
+            assert result.stderr.rstrip().splitlines()[-1].endswith(": " + reason)
+            assert not endpoint.exists()
+            assert journal.read_bytes() == expected_journal
+            assert witness_rows() == expected_rows
+            assert history() == retained_history
+            assert read_trace() == trace_before
+            assert upstream.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+                (worker_login, delivery_login),
+            ).fetchone() == (0,)
+            assert effects() == before
     assert journal.read_bytes() == expected_journal
     assert witness_rows() == expected_rows
     assert effects() == before
-    if not nonexhausted:
+    if not (legacy and nonexhausted):
         assert not any(row["event"] in ("start", "connected") for row in read_trace())
     # Scoring remains independent even when the gateway cannot restart or
     # has no capacity. No alert/case/audit effect is invented for the intent.
@@ -2818,6 +2847,7 @@ def _exercise_concurrent_terminal_outcomes(
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
+             "restricted-legacy-journal-crash", "restricted-legacy-journal-crash-nonexhausted",
              "installed-service", "installed-systemd-graceful", "installed-systemd-forced",
              "installed-systemd-parent-loss", "installed-systemd-final-attempt",
              "installed-revocation",
@@ -2832,8 +2862,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     from psycopg import sql
 
     exhaustion = mode == "restricted-exhaustion"
+    legacy_diagnostic = mode.startswith("restricted-legacy-")
     crash = mode in ("restricted-witness-crash", "restricted-journal-crash",
-                     "restricted-journal-crash-nonexhausted")
+                     "restricted-journal-crash-nonexhausted") or legacy_diagnostic
     installed = not mode.startswith("restricted")
     systemd = mode.startswith("installed-systemd-")
     final_attempt = mode == "installed-systemd-final-attempt"
@@ -2919,7 +2950,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
         uuid4().hex for _ in range(4)
     )
     worker_login = "gasha_connected_" + token
-    capacity = 2 if mode == "restricted-journal-crash-nonexhausted" else (
+    capacity = 2 if mode.endswith("-nonexhausted") else (
         1 if crash else (32 if installed else 4)
     )
     uid, gid = 62002, os.getgid()
@@ -3065,10 +3096,15 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 ).fetchone() == (0,)
                 # Seed only after the legacy rollback probe; the v1 shared
                 # reservation guard requires a committed reserve-start event.
-                observer.execute(
-                    "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
-                    (*identity, attempt_stream),
-                )
+                if legacy_diagnostic:
+                    # This marker is consumed only by the test child, never the
+                    # protected launcher. No v1 stream is provisioned.
+                    (p / "legacy-diagnostic").touch()
+                else:
+                    observer.execute(
+                        "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                        (*identity, attempt_stream),
+                    )
                 journal = p / "journal"
                 journal.write_bytes(header)
                 journal.chmod(0o600)
