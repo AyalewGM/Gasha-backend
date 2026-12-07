@@ -23,6 +23,7 @@ import select
 import socket
 import stat
 import struct
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -177,8 +178,46 @@ class _AttemptEvents:
         self.sequence = 0
         self.attempt = 0
         self.terminals = SimpleQueue()
+        # At most capacity (32) reservations per generation; no slot reuse.
+        self.relays = {}
+        self.stopped = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.stopped = True
+        # On owner failure, close every transferred socket, including a relay
+        # still connecting. Do not write terminal evidence with lost authority.
+        for client, upstream, _thread in self.relays.values():
+            for endpoint in (client, upstream):
+                try:
+                    endpoint.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                endpoint.close()
+        deadline = monotonic() + 6
+        for _, _, thread in self.relays.values():
+            if thread.ident is not None:
+                thread.join(max(0, deadline - monotonic()))
+        if any(thread.is_alive() for _, _, thread in self.relays.values()):
+            raise RuntimeError("physical relay did not stop after owner exit")
+
+    def dispatch(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
+        if self.stopped or attempt in self.relays:
+            raise RuntimeError("physical relay dispatch denied")
+        thread = Thread(
+            target=self.serve,
+            args=(client, upstream, target, lifetime, attempt, peer, reservation, port),
+            daemon=True,
+        )
+        # Register before start so even a failed start is covered by cleanup.
+        self.relays[attempt] = (client, upstream, thread)
+        thread.start()
 
     def emit(self, attempt, peer, phase, reservation=None, port=None):
+        if self.stopped:
+            raise RuntimeError("attempt event owner stopped")
         sequence = self.sequence + 1
         self.writer.append_event(sequence, attempt, *peer, phase, reservation, port)
         self.sequence = sequence
@@ -257,7 +296,10 @@ def run(
         # but before any bind, listen or readiness.
         if attempt_writer is not None:
             attempt_writer.claim_pristine()
-        with socket.socket(family, socket.SOCK_STREAM) as listener:
+        with (
+            events if events is not None else nullcontext(),
+            socket.socket(family, socket.SOCK_STREAM) as listener,
+        ):
             listener.bind(listen)
             if isinstance(listen, str):
                 # The protected launcher requires a setgid, non-public directory.
@@ -334,12 +376,9 @@ def run(
                         if events is not None:
                             events.emit(attempt, peer, "reserved", reservation, port)
                             events.drain()
-                            Thread(
-                                target=events.serve,
-                                args=(client, upstream, target, lifetime,
-                                      attempt, peer, reservation, port),
-                                daemon=True,
-                            ).start()
+                            events.dispatch(
+                                client, upstream, target, lifetime, attempt, peer, reservation, port,
+                            )
                         else:
                             Thread(
                                 target=_serve, args=(client, upstream, target, lifetime), daemon=True,
