@@ -39,6 +39,23 @@ class AttemptStreamWriter:
             self._failed = True
             raise
 
+    def check_owner(self) -> None:
+        """Verify the original session without creating attempt evidence."""
+        if self._failed:
+            raise RuntimeError("attempt witness quarantined after failed acknowledgement")
+        try:
+            self._require_idle()
+            row = self._db.execute(
+                "SELECT gasha_physical_witness.check_attempt_owner_v1(%s,%s,%s)",
+                self._identity,
+            ).fetchone()
+            self._require_idle()
+            if type(row) is not tuple or len(row) != 1 or row[0] is not True:
+                raise RuntimeError("attempt owner acknowledgement mismatch")
+        except BaseException:
+            self._failed = True
+            raise
+
     def append_event(
         self, sequence: int, attempt: int, pid: int, uid: int, gid: int,
         phase: str, reservation: int | None = None, port: int | None = None,

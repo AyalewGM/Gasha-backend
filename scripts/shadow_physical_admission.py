@@ -181,6 +181,7 @@ class _AttemptEvents:
         # At most capacity (32) reservations per generation; no slot reuse.
         self.relays = {}
         self.stopped = False
+        self._next_owner_check = 0.0
 
     def __enter__(self):
         return self
@@ -202,6 +203,16 @@ class _AttemptEvents:
                 thread.join(max(0, deadline - monotonic()))
         if any(thread.is_alive() for _, _, thread in self.relays.values()):
             raise RuntimeError("physical relay did not stop after owner exit")
+
+    def check_owner_if_due(self):
+        # The original writer thread performs a non-mutating session check
+        # even without arrivals/terminal observations. The cadence is not a
+        # transport deadline: a stalled database call can still delay exit.
+        if self.stopped:
+            raise RuntimeError("attempt event owner stopped")
+        if monotonic() >= self._next_owner_check:
+            self.writer.check_owner()
+            self._next_owner_check = monotonic() + 0.5
 
     def dispatch(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
         if self.stopped or attempt in self.relays:
@@ -301,6 +312,7 @@ def run(
         # but before any bind, listen or readiness.
         if attempt_writer is not None:
             attempt_writer.claim_pristine()
+            events.check_owner_if_due()
         with (
             events if events is not None else nullcontext(),
             socket.socket(family, socket.SOCK_STREAM) as listener,
@@ -314,9 +326,11 @@ def run(
             print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
                 if events is not None:
+                    events.check_owner_if_due()
                     events.drain()
                     if not select.select([listener], [], [], 0.1)[0]:
                         continue
+                    events.check_owner_if_due()
                     events.drain()
                 client, _ = listener.accept()
                 try:
@@ -380,6 +394,7 @@ def run(
                         ports.add(port)
                         if events is not None:
                             events.emit(attempt, peer, "reserved", reservation, port)
+                            events.check_owner_if_due()
                             events.drain()
                             events.dispatch(
                                 client, upstream, target, lifetime, attempt, peer, reservation, port,

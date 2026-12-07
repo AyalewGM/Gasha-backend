@@ -258,6 +258,8 @@ class Writer:
     owner = current_thread()
     def claim_pristine(self):
         assert current_thread() is self.owner
+    def check_owner(self):
+        assert current_thread() is self.owner
     def append_event(self, *event):
         assert current_thread() is self.owner
         with Path(sys.argv[11]).open("a") as output:
@@ -554,3 +556,30 @@ def test_owner_failure_closes_live_relay_without_terminal_write(protected):
                 gateway_client, upstream, target.getsockname(), 60, 2, peer, 2, port,
             )
         assert len(records) == 3
+
+def test_idle_owner_probe_cadence_without_attempt_events(protected, monkeypatch):
+    import shadow_physical_admission as admission
+
+    now = [1.0]
+    calls = []
+    owner = current_thread()
+
+    class Writer:
+        def check_owner(self):
+            assert current_thread() is owner
+            calls.append(now[0])
+            if len(calls) == 2:
+                raise RuntimeError("owner lost")
+
+    monkeypatch.setattr(admission, "monotonic", lambda: now[0])
+    events = admission._AttemptEvents(Writer())
+    with pytest.raises(RuntimeError, match="owner lost"), events:
+        events.check_owner_if_due()
+        now[0] = 1.49
+        events.check_owner_if_due()
+        assert calls == [1.0]
+        now[0] = 1.5
+        events.check_owner_if_due()
+    assert calls == [1.0, 1.5]
+    assert events.sequence == events.attempt == 0
+    assert events.stopped

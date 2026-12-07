@@ -243,7 +243,7 @@ BEGIN
     IF NOT FOUND OR v_claim.writer_oid <> p_writer
         OR v_claim.writer_backend_pid <> pg_catalog.pg_backend_pid()
         OR v_claim.witness_started <> pg_catalog.pg_postmaster_start_time()
-        OR v_claim.writer_xid = pg_catalog.pg_current_xact_id()
+        OR v_claim.writer_xid IS NOT DISTINCT FROM pg_catalog.pg_current_xact_id_if_assigned()
         OR NOT gasha_physical_witness.valid_attempt_marker_v1(
             v_claim.marker_oid, p_writer) THEN
         RAISE EXCEPTION 'unowned attempt stream session' USING ERRCODE = '42501';
@@ -337,6 +337,51 @@ BEGIN
 END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1(uuid,uuid,uuid) FROM PUBLIC;
+
+-- Read-only liveness acknowledgement on the original claimed session.
+-- Apply the same binding and role checks as append, without locking the
+-- binding or adding evidence. A probe cannot claim, reclaim or advance it.
+CREATE FUNCTION gasha_physical_witness.check_attempt_owner_v1(
+    p_installation uuid, p_generation uuid, p_stream uuid
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+BEGIN
+    SELECT b.* INTO v_binding
+    FROM gasha_physical_witness.bindings b
+    JOIN gasha_physical_witness.attempt_streams_v1 s USING (installation, generation)
+    JOIN pg_catalog.pg_roles r ON r.oid = b.login_oid
+    WHERE b.installation = p_installation AND b.generation = p_generation
+      AND s.stream_id = p_stream AND r.rolname = session_user
+      AND gasha_physical_witness.restricted_login(r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)', 'EXECUTE')
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.retirement_observers o WHERE o.login_oid = r.oid)
+      AND NOT pg_catalog.has_function_privilege(
+          r.oid, 'gasha_physical_witness.record_retirement_observation(uuid,uuid,integer,text,text,timestamptz)',
+          'EXECUTE')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_table_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1',
+          'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_streams_v1', 'SELECT,INSERT,UPDATE,REFERENCES')
+      AND NOT pg_catalog.has_any_column_privilege(
+          r.oid, 'gasha_physical_witness.attempt_events_v1', 'SELECT,INSERT,UPDATE,REFERENCES');
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unbound attempt writer' USING ERRCODE = '42501';
+    END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
+    PERFORM gasha_physical_witness.require_attempt_owner_v1(
+        p_installation, p_generation, v_binding.login_oid);
+    RETURN true;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.check_attempt_owner_v1(uuid,uuid,uuid) FROM PUBLIC;
 
 -- The caller must commit each append before crossing the relevant physical
 -- boundary. A failed/ambiguous append must stop the gateway, not retry blindly.

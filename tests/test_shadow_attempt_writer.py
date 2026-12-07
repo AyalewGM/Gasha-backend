@@ -154,3 +154,39 @@ def test_pristine_claim_invalid_acknowledgement_latches(writer_type, row):
     with pytest.raises(RuntimeError, match="quarantined"):
         writer.claim_pristine()
     assert len(db.calls) == 1
+
+def test_owner_probe_exact_acknowledgement(writer_type):
+    db = Connection()
+    db.row = (True,)
+    writer_type(db, "i", "g", "s").check_owner()
+    assert db.calls == [(
+        "SELECT gasha_physical_witness.check_attempt_owner_v1(%s,%s,%s)",
+        ("i", "g", "s"),
+    )]
+
+
+@pytest.mark.parametrize("row", [None, (1,), (False,), (True, True), [True]])
+def test_owner_probe_invalid_acknowledgement_latches_all_writes(writer_type, row):
+    db = Connection()
+    db.row = row
+    writer = writer_type(db, "i", "g", "s")
+    with pytest.raises(RuntimeError, match="owner acknowledgement mismatch"):
+        writer.check_owner()
+    db.row = (True,)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        writer.check_owner()
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert len(db.calls) == 1
+
+
+def test_owner_probe_transport_failure_latches(writer_type):
+    db = Connection()
+    db.error = OSError("lost owner")
+    writer = writer_type(db, "i", "g", "s")
+    with pytest.raises(OSError, match="lost owner"):
+        writer.check_owner()
+    db.error = None
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert len(db.calls) == 1

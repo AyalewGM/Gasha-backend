@@ -2845,7 +2845,7 @@ def _exercise_concurrent_terminal_outcomes(
 
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
-             "restricted-claim-startup", "restricted-claim-nonpristine",
+             "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
@@ -3065,6 +3065,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 )
                 observer.execute(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1"
+                    "(uuid,uuid,uuid) TO witness_gateway"
+                )
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.check_attempt_owner_v1"
                     "(uuid,uuid,uuid) TO witness_gateway"
                 )
                 identity = str(uuid4()), str(uuid4())
@@ -3364,6 +3368,56 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
                             ).fetchall() == [(0, sha256(header).hexdigest()),
                                              (1, sha256(state).hexdigest())]
+                            if mode == "restricted-owner-idle-loss":
+                                # No new peer, relay traffic or terminal observation
+                                # stimulates detection. Keep the actual upstream
+                                # PostgreSQL session open until after it is retired.
+                                prefix = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                    "ORDER BY sequence"
+                                ).fetchall()
+                                reservation_prefix = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.reservations "
+                                    "ORDER BY reservation_count"
+                                ).fetchall()
+                                # Normal idle control spans multiple probe periods.
+                                sleep(1.2)
+                                assert gate.poll() is None and worker.poll() is None
+                                assert upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
+                                ).fetchone() == (1,)
+                                owner_pid = observer.execute(
+                                    "SELECT writer_backend_pid FROM "
+                                    "gasha_physical_witness.attempt_claims_v1"
+                                ).fetchone()[0]
+                                started = monotonic()
+                                assert observer.execute(
+                                    "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                ).fetchone() == (True,)
+                                assert gate.wait(timeout=10) != 0
+                                deadline = started + 10
+                                while upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
+                                ).fetchone() != (0,):
+                                    assert monotonic() < deadline, "upstream session survived owner loss"
+                                    sleep(0.05)
+                                assert monotonic() < deadline
+                                assert worker.poll() is None
+                                assert journal.read_bytes() == state
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                    "ORDER BY sequence"
+                                ).fetchall() == prefix
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.reservations "
+                                    "ORDER BY reservation_count"
+                                ).fetchall() == reservation_prefix
+                                with intents.alerts.connect(outbox) as check:
+                                    before = intents.count(check, "shadow_alert_delivery")
+                                intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                                with intents.alerts.connect(outbox) as check:
+                                    assert intents.count(check, "shadow_alert_delivery") == before + 1
+                                return
                             worker.stdin.write("\n")
                             worker.stdin.flush()
                             assert worker.wait(timeout=10) == 0

@@ -70,6 +70,10 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1"
                     "(uuid,uuid,uuid) TO {}"
                 ).format(sql.Identifier(login)))
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.check_attempt_owner_v1"
+                    "(uuid,uuid,uuid) TO {}"
+                ).format(sql.Identifier(login)))
             admin.execute(sql.SQL(
                 "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append(uuid,uuid,integer,text,text) TO {}"
             ).format(sql.Identifier(writer)))
@@ -102,6 +106,8 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
             with connect(foreign) as db:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     append(db, 1, 1, "accepted")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    AttemptStreamWriter(db, *identity, stream).check_owner()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     AttemptStreamWriter(db, *identity, stream).claim_pristine()
             with connect(writer) as db:
@@ -145,6 +151,9 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
                 ).fetchone() == (0,)
                 AttemptStreamWriter(db, *identity, stream).claim_pristine()
+                AttemptStreamWriter(db, *identity, stream).check_owner()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    AttemptStreamWriter(db, *identity, str(uuid4())).check_owner()
                 assert admin.execute(
                     "SELECT writer_backend_pid FROM gasha_physical_witness.attempt_claims_v1"
                 ).fetchone() == (db.info.backend_pid,)
@@ -153,6 +162,8 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 ):
                     AttemptStreamWriter(rival, *identity, stream).claim_pristine()
                 with connect(writer) as rival:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                        AttemptStreamWriter(rival, *identity, stream).check_owner()
                     # Caller-owned namesake is not the definer's session marker.
                     rival.execute(
                         "CREATE TEMP TABLE gasha_attempt_owner_v1 "
@@ -269,6 +280,8 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 # even if the physical backend PID has not changed.
                 db.execute("DISCARD TEMP")
                 assert db.info.backend_pid == first_backend
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    AttemptStreamWriter(db, *identity, stream).check_owner()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
                     append(db, 9, 3, "reserved", 2, 12346)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
