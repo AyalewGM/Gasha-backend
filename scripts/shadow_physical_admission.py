@@ -231,6 +231,11 @@ class _AttemptEvents:
     def serve(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
         try:
             _serve(client, upstream, target, lifetime)
+        except ValueError:
+            # select() can observe a descriptor closed by owner teardown.
+            # Do not mask unrelated failures while the owner is active.
+            if not self.stopped:
+                raise
         finally:
             # Only the owner consumes this observation and commits the event.
             self.terminals.put((attempt, peer, reservation, port))
