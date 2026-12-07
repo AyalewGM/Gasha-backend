@@ -1,0 +1,93 @@
+"""Fault injection for the protected attempt-witness transaction boundary."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def writer_type(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from shadow_attempt_writer import AttemptStreamWriter
+
+    return AttemptStreamWriter
+
+
+class Connection:
+    def __init__(self):
+        self.autocommit = True
+        self.info = SimpleNamespace(transaction_status=0)
+        self.calls = []
+        self.row = (1,)
+        self.error = None
+        self.after_status = 0
+
+    def execute(self, statement, parameters):
+        self.calls.append((statement, parameters))
+        return self
+
+    def fetchone(self):
+        self.info.transaction_status = self.after_status
+        if self.error is not None:
+            raise self.error
+        return self.row
+
+
+def append(writer):
+    writer.append_event(1, 1, 123, 1000, 1000, "accepted")
+
+
+def test_fixed_statement_and_exact_acknowledgement(writer_type):
+    db = Connection()
+    append(writer_type(db, "installation", "generation", "stream"))
+    assert db.calls == [(
+        "SELECT gasha_physical_witness.append_attempt_v1(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        ("installation", "generation", "stream", 1, 1, 123, 1000, 1000, "accepted", None, None),
+    )]
+
+
+@pytest.mark.parametrize("autocommit,status", [(False, 0), (True, 2), (True, 3), (True, 4)])
+def test_transaction_state_rejected_and_latched(writer_type, autocommit, status):
+    db = Connection()
+    writer = writer_type(db, "i", "g", "s")
+    db.autocommit = autocommit
+    db.info.transaction_status = status
+    with pytest.raises(RuntimeError, match="idle autocommit"):
+        append(writer)
+    db.autocommit = True
+    db.info.transaction_status = 0
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert db.calls == []
+
+
+@pytest.mark.parametrize("row", [None, (True,), (2,), (1, 2), [1]])
+def test_invalid_acknowledgement_never_retried(writer_type, row):
+    db = Connection()
+    db.row = row
+    writer = writer_type(db, "i", "g", "s")
+    with pytest.raises(RuntimeError, match="acknowledgement mismatch"):
+        append(writer)
+    db.row = (1,)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert len(db.calls) == 1
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_ambiguous_response_or_open_transaction_latches(writer_type, lost_response):
+    db = Connection()
+    writer = writer_type(db, "i", "g", "s")
+    if lost_response:
+        db.error = OSError("response lost after write")
+        expected = OSError
+    else:
+        db.after_status = 2
+        expected = RuntimeError
+    with pytest.raises(expected):
+        append(writer)
+    db.error = None
+    db.after_status = db.info.transaction_status = 0
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert len(db.calls) == 1
