@@ -719,3 +719,128 @@ BEGIN
 END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.observe_attempt_quarantine_v1(uuid,uuid) FROM PUBLIC;
+
+-- A separately bound retirement observer can compare a locally acquired
+-- journal to the frozen witness prefix without joining the schema-owner role.
+-- This is a read-only consistency check, NOT proof of local acquisition,
+-- upstream retirement, a lease terminal, or authorization to reuse capacity.
+CREATE FUNCTION gasha_physical_witness.match_attempt_quarantine_journal_v1(
+    p_installation uuid, p_generation uuid, p_stream uuid, p_journal bytea
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_binding gasha_physical_witness.bindings%ROWTYPE;
+    v_quarantine gasha_physical_witness.attempt_quarantine_v1%ROWTYPE;
+    v_claim gasha_physical_witness.attempt_claims_v1%ROWTYPE;
+    v_header text;
+    v_journal text;
+    v_prefix text;
+    v_records text[];
+    v_port integer;
+    v_ports integer[] := ARRAY[]::integer[];
+    v_digest text;
+    v_caller oid;
+BEGIN
+    SELECT r.oid INTO v_caller FROM pg_catalog.pg_roles r WHERE r.rolname = session_user;
+    SELECT b.* INTO v_binding
+    FROM gasha_physical_witness.bindings b
+    JOIN gasha_physical_witness.retirement_observers o USING (installation, generation)
+    JOIN gasha_physical_witness.attempt_streams_v1 s USING (installation, generation)
+    WHERE b.installation = p_installation AND b.generation = p_generation
+      AND s.stream_id = p_stream AND o.login_oid = v_caller
+      AND gasha_physical_witness.restricted_login(v_caller)
+      AND NOT EXISTS (
+          SELECT 1 FROM gasha_physical_witness.bindings other WHERE other.login_oid = v_caller
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          v_caller, 'gasha_physical_witness.provision(name,uuid,uuid,integer,inet,integer,inet)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          v_caller, 'gasha_physical_witness.latest(uuid,uuid)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          v_caller, 'gasha_physical_witness.append(uuid,uuid,integer,text,text)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          v_caller, 'gasha_physical_witness.claim_attempt_stream_v1(uuid,uuid,uuid)', 'EXECUTE'
+      )
+      AND NOT pg_catalog.has_function_privilege(
+          v_caller, 'gasha_physical_witness.append_attempt_v1(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer)', 'EXECUTE'
+      )
+    FOR UPDATE OF b NOWAIT;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unbound quarantine journal observer' USING ERRCODE = '42501';
+    END IF;
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed'
+        OR pg_catalog.current_setting('max_prepared_transactions') <> '0' THEN
+        RAISE EXCEPTION 'quarantine match requires fresh non-prepared transactions' USING ERRCODE = '22023';
+    END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
+    SELECT * INTO v_quarantine FROM gasha_physical_witness.attempt_quarantine_v1 q
+    WHERE q.installation = p_installation AND q.generation = p_generation;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'missing committed quarantine observation' USING ERRCODE = '22023';
+    END IF;
+    SELECT * INTO STRICT v_claim FROM gasha_physical_witness.attempt_claims_v1 c
+    WHERE c.installation = p_installation AND c.generation = p_generation;
+    PERFORM pg_catalog.pg_stat_clear_snapshot();
+    IF v_quarantine.witness_started <> pg_catalog.pg_postmaster_start_time()
+        OR (v_quarantine.writer_backend_pid, v_quarantine.writer_claim_xid, v_quarantine.witness_started)
+            IS DISTINCT FROM (v_claim.writer_backend_pid, v_claim.writer_xid, v_claim.witness_started)
+        OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid = v_claim.writer_backend_pid
+        )
+        OR NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation)
+        OR v_quarantine.event_sequence <> (
+            SELECT coalesce(max(e.sequence), 0) FROM gasha_physical_witness.attempt_events_v1 e
+            WHERE e.installation = p_installation AND e.generation = p_generation
+        )
+        OR v_quarantine.reservation_count + 1 <> (
+            SELECT count(*) FROM gasha_physical_witness.reservations r
+            WHERE r.installation = p_installation AND r.generation = p_generation
+        ) THEN
+        RAISE EXCEPTION 'quarantine observation no longer attributable' USING ERRCODE = '22023';
+    END IF;
+    IF p_journal IS NULL OR octet_length(p_journal) NOT BETWEEN 1 AND 512
+        OR encode(sha256(p_journal), 'hex') <> v_quarantine.journal_sha256 THEN
+        RAISE EXCEPTION 'quarantine journal digest mismatch' USING ERRCODE = '22023';
+    END IF;
+    v_header := format('v3 %s %s %s %s %s %s%s',
+        p_installation, p_generation, host(v_binding.upstream_ip),
+        v_binding.upstream_port, host(v_binding.source_ip), v_binding.capacity, chr(10));
+    v_journal := convert_from(p_journal, 'UTF8');
+    IF left(v_journal, length(v_header)) <> v_header OR right(v_journal, 1) <> chr(10) THEN
+        RAISE EXCEPTION 'quarantine journal header mismatch' USING ERRCODE = '22023';
+    END IF;
+    v_records := string_to_array(
+        substr(v_journal, length(v_header) + 1,
+            greatest(length(v_journal) - length(v_header) - 1, 0)), chr(10));
+    IF cardinality(v_records) <> v_quarantine.reservation_count THEN
+        RAISE EXCEPTION 'quarantine journal ordinal mismatch' USING ERRCODE = '22023';
+    END IF;
+    v_prefix := v_header;
+    FOR i IN 0..v_quarantine.reservation_count LOOP
+        IF i > 0 THEN
+            IF v_records[i] !~ '^[1-9][0-9]{0,4}$' THEN
+                RAISE EXCEPTION 'invalid quarantine journal port' USING ERRCODE = '22023';
+            END IF;
+            v_port := v_records[i]::integer;
+            IF v_port > 65535 OR v_port = ANY(v_ports) THEN
+                RAISE EXCEPTION 'invalid quarantine journal port' USING ERRCODE = '22023';
+            END IF;
+            v_ports := array_append(v_ports, v_port);
+            v_prefix := v_prefix || v_records[i] || chr(10);
+        END IF;
+        SELECT r.journal_sha256 INTO STRICT v_digest FROM gasha_physical_witness.reservations r
+        WHERE r.installation = p_installation AND r.generation = p_generation
+          AND r.reservation_count = i;
+        IF encode(sha256(convert_to(v_prefix, 'UTF8')), 'hex') <> v_digest THEN
+            RAISE EXCEPTION 'quarantine journal prefix mismatch' USING ERRCODE = '22023';
+        END IF;
+    END LOOP;
+    RETURN true;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.match_attempt_quarantine_journal_v1(
+    uuid,uuid,uuid,bytea
+) FROM PUBLIC;
