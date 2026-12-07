@@ -22,8 +22,8 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
     from psycopg.conninfo import conninfo_to_dict
     from shadow_attempt_writer import AttemptStreamWriter
 
-    names = ["attempt_" + uuid4().hex[:16] for _ in range(3)]
-    writer, foreign, provisioner = names
+    names = ["attempt_" + uuid4().hex[:16] for _ in range(4)]
+    writer, foreign, provisioner, observer = names
     password = uuid4().hex
     identity = (str(uuid4()), str(uuid4()))
     stream = str(uuid4())
@@ -103,7 +103,25 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
                 (*identity, stream),
             )
+            match_journal = (
+                "SELECT gasha_physical_witness.match_attempt_quarantine_journal_v1(%s,%s,%s,%s)"
+            )
+            for login in (observer, foreign, writer):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                    "match_attempt_quarantine_journal_v1(uuid,uuid,uuid,bytea) TO {}"
+                ).format(sql.Identifier(login)))
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.retirement_observers "
+                "SELECT %s, %s, oid FROM pg_roles WHERE rolname = %s",
+                (*identity, observer),
+            )
+            with connect(observer) as db:
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="missing committed"):
+                    db.execute(match_journal, (*identity, stream, header))
             with connect(foreign) as db:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
+                    db.execute(match_journal, (*identity, stream, header))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     append(db, 1, 1, "accepted")
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -320,6 +338,35 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 "SELECT writer_backend_pid, event_sequence, reservation_count, "
                 "journal_sha256, unresolved_attempts FROM gasha_physical_witness.attempt_quarantine_v1"
             ).fetchone() == (first_backend, 8, 1, sha256(header + b"12345\n").hexdigest(), 1)
+            journal = header + b"12345\n"
+            with connect(observer) as db:
+                assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
+                for bad_journal in (header, header + b"12346\n", journal + b"12346\n", None):
+                    with pytest.raises(psycopg.errors.InvalidParameterValue, match="digest mismatch"):
+                        db.execute(match_journal, (*identity, stream, bad_journal))
+                for bad_identity in ((str(uuid4()), identity[1], stream), (*identity, str(uuid4()))):
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
+                        db.execute(match_journal, (*bad_identity, journal))
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute("SELECT * FROM gasha_physical_witness.attempt_quarantine_v1")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute(observe, identity)
+                grant = sql.SQL(
+                    "GRANT SELECT ON gasha_physical_witness.attempt_quarantine_v1 TO {}"
+                ).format(sql.Identifier(observer))
+                revoke = sql.SQL(
+                    "REVOKE SELECT ON gasha_physical_witness.attempt_quarantine_v1 FROM {}"
+                ).format(sql.Identifier(observer))
+                admin.execute(grant)
+                try:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
+                        db.execute(match_journal, (*identity, stream, journal))
+                finally:
+                    admin.execute(revoke)
+                assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
+            with connect(writer) as db:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
+                    db.execute(match_journal, (*identity, stream, journal))
             with pytest.raises(psycopg.errors.UniqueViolation):
                 admin.execute(observe, identity)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
