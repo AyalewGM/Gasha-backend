@@ -118,9 +118,11 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                 "SELECT %s::uuid, %s::uuid, oid FROM pg_roles WHERE rolname = %s",
                 (*identity, observer),
             )
-            with connect(observer) as db:
-                with pytest.raises(psycopg.errors.InvalidParameterValue, match="missing committed"):
-                    db.execute(match_journal, (*identity, stream, header))
+            with (
+                connect(observer) as db,
+                pytest.raises(psycopg.errors.InvalidParameterValue, match="missing committed"),
+            ):
+                db.execute(match_journal, (*identity, stream, header))
             with connect(foreign) as db:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
                     db.execute(match_journal, (*identity, stream, header))
@@ -412,9 +414,11 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                 finally:
                     admin.execute(revoke)
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
-            with connect(writer) as db:
-                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
-                    db.execute(match_journal, (*identity, stream, journal))
+            with (
+                connect(writer) as db,
+                pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"),
+            ):
+                db.execute(match_journal, (*identity, stream, journal))
             with pytest.raises(psycopg.errors.UniqueViolation):
                 admin.execute(observe, identity)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
