@@ -75,11 +75,12 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 "GRANT EXECUTE ON FUNCTION gasha_physical_witness.latest(uuid,uuid) TO {}"
             ).format(sql.Identifier(writer)))
 
-            def reserve(db, next_port=12345):
+            def reserve(db, next_port=12345, *, previous=0):
+                prefix = header if previous == 0 else header + b"12345\n"
                 return db.execute(
-                    "SELECT gasha_physical_witness.append(%s,%s,0,%s,%s)",
-                    (*identity, sha256(header).hexdigest(),
-                     sha256(header + f"{next_port}\n".encode()).hexdigest()),
+                    "SELECT gasha_physical_witness.append(%s,%s,%s,%s,%s)",
+                    (*identity, previous, sha256(prefix).hexdigest(),
+                     sha256(prefix + f"{next_port}\n".encode()).hexdigest()),
                 ).fetchone()
 
             def latest(db):
@@ -115,6 +116,32 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 assert admin.execute(
                     "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
                 ).fetchone() == (0,)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    append(db, 1, 1, "accepted")
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    reserve(db)
+                assert latest(db) == (0, sha256(header).hexdigest())
+                claim_sql = "SELECT gasha_physical_witness.claim_attempt_stream_v1(%s,%s,%s)"
+                # Claim and temporary marker must roll back together; an
+                # uncommitted claim never authorizes either write boundary.
+                with db.transaction(force_rollback=True):
+                    assert db.execute(claim_sql, (*identity, stream)).fetchone() == (True,)
+                    with db.transaction(), pytest.raises(
+                        psycopg.errors.InsufficientPrivilege, match="unowned attempt",
+                    ):
+                        append(db, 1, 1, "accepted")
+                    with db.transaction(), pytest.raises(
+                        psycopg.errors.InsufficientPrivilege, match="unowned attempt",
+                    ):
+                        reserve(db)
+                    # The second genuine session contends on the binding row.
+                    with connect(writer) as rival:
+                        rival.execute("SET lock_timeout = '200ms'")
+                        with pytest.raises(psycopg.errors.LockNotAvailable):
+                            rival.execute(claim_sql, (*identity, stream))
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                ).fetchone() == (0,)
                 AttemptStreamWriter(db, *identity, stream).claim_pristine()
                 assert admin.execute(
                     "SELECT writer_backend_pid FROM gasha_physical_witness.attempt_claims_v1"
@@ -123,12 +150,19 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     psycopg.errors.InvalidParameterValue, match="not pristine or already claimed",
                 ):
                     AttemptStreamWriter(rival, *identity, stream).claim_pristine()
-            # A committed claim survives owner disconnect even with no attempts.
-            with connect(writer) as db, pytest.raises(
-                psycopg.errors.InvalidParameterValue, match="not pristine or already claimed",
-            ):
-                AttemptStreamWriter(db, *identity, stream).claim_pristine()
-            with connect(writer) as db:
+                with connect(writer) as rival:
+                    # Caller-owned namesake is not the definer's session marker.
+                    rival.execute(
+                        "CREATE TEMP TABLE gasha_attempt_owner_v1 "
+                        "(installation uuid, generation uuid, claim_xid xid8)"
+                    )
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                        append(rival, 1, 1, "accepted")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                        reserve(rival)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                ).fetchone() == (0,)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     append(db, 1, 1, "accepted", sid=str(uuid4()))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -195,6 +229,12 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     reserve(db)
                 assert append(db, 4, 2, "reserve-started", 1, 12345) == (4,)
+                with connect(writer) as rival:
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                        reserve(rival)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                        append(rival, 5, 2, "reserved", 1, 12345)
+                assert latest(db) == (0, sha256(header).hexdigest())
                 db.execute("SET synchronous_commit = off")
                 try:
                     with pytest.raises(psycopg.errors.InvalidParameterValue, match="durable primary"):
@@ -214,21 +254,32 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 finally:
                     db.execute("SET synchronous_commit = on")
                 first_backend = db.info.backend_pid
-            # New authenticated witness session; no caller-side ordinal reset.
-            with connect(writer) as db:
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 1, 1, "accepted")
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 5, 2, "reserved", 1, 12346)
                 assert append(db, 5, 2, "reserved", 1, 12345) == (5,)
                 assert append(db, 6, 2, "reserved-then-terminated", 1, 12345) == (6,)
-                second_backend = db.info.backend_pid
+                # Owner loss while a valid next reservation is pending.
+                assert append(db, 7, 3, "accepted") == (7,)
+                assert append(db, 8, 3, "reserve-started", 2, 12346) == (8,)
+            with connect(writer) as db:
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="not pristine or already claimed"):
+                    AttemptStreamWriter(db, *identity, stream).claim_pristine()
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    reserve(db, 12346, previous=1)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    append(db, 9, 3, "reserved", 2, 12346)
+                assert latest(db) == (1, sha256(header + b"12345\n").hexdigest())
             rows = admin.execute(
                 "SELECT sequence, writer_oid, writer_backend_pid FROM "
                 "gasha_physical_witness.attempt_events_v1 ORDER BY sequence"
             ).fetchall()
             oid = admin.execute("SELECT oid FROM pg_roles WHERE rolname = %s", (writer,)).fetchone()[0]
-            assert rows == [(i, oid, first_backend if i <= 4 else second_backend) for i in range(1, 7)]
+            assert rows == [(i, oid, first_backend) for i in range(1, 9)]
+            assert admin.execute(
+                "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+            ).fetchone() == (1,)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 admin.execute("DELETE FROM gasha_physical_witness.attempt_events_v1")
         finally:

@@ -3190,14 +3190,18 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                       "analyst_case_events", "shadow_delivery_receipts")
                             before = [intents.count(check, table) for table in tables]
                         if mode == "restricted-claim-nonpristine":
-                            with psycopg.connect(
-                                **witness_options, user="witness_gateway", password=witness_password,
-                            ) as writer:
-                                assert writer.execute(
-                                    "SELECT gasha_physical_witness.append_attempt_v1("
-                                    "%s,%s,%s,1,1,123,1000,1000,'accepted',NULL,NULL)",
-                                    (*identity, attempt_stream),
-                                ).fetchone() == (1,)
+                            # Privileged diagnostic fixture only: model an
+                            # unclaimed dirty stream without authorizing a
+                            # production preclaim append or claiming observation.
+                            observer.execute(
+                                "INSERT INTO gasha_physical_witness.attempt_events_v1 "
+                                "(installation,generation,sequence,attempt,pid,uid,gid,phase,"
+                                "writer_oid,writer_backend_pid,witness_started,writer_xid) "
+                                "VALUES (%s,%s,1,1,123,1000,1000,'accepted',"
+                                "(SELECT oid FROM pg_roles WHERE rolname='witness_gateway'),"
+                                "pg_backend_pid(),pg_postmaster_start_time(),pg_current_xact_id())",
+                                identity,
+                            )
                             deny_start("attempt stream is not pristine or already claimed")
                             assert observer.execute(
                                 "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"

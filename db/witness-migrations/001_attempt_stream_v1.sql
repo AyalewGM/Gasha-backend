@@ -18,6 +18,7 @@ CREATE TABLE gasha_physical_witness.attempt_claims_v1 (
     writer_backend_pid integer NOT NULL,
     witness_started timestamptz NOT NULL,
     writer_xid xid8 NOT NULL,
+    marker_oid oid NOT NULL,
     claimed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (installation, generation),
     FOREIGN KEY (installation, generation)
@@ -202,6 +203,51 @@ END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.require_v1_durability() FROM PUBLIC;
 
+-- Require the committed claim and a protected marker in this session's
+-- own temporary namespace. Backend PID and postmaster time alone are
+-- insufficient: the PID may be reused. The marker is created by the
+-- definer, not by the runtime login, and disappears at session termination.
+-- It is never an authority for another stream or another transaction's claim.
+CREATE FUNCTION gasha_physical_witness.require_attempt_owner_v1(
+    p_installation uuid, p_generation uuid, p_writer oid
+) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_claim gasha_physical_witness.attempt_claims_v1%ROWTYPE;
+BEGIN
+    SELECT * INTO v_claim
+    FROM gasha_physical_witness.attempt_claims_v1
+    WHERE installation = p_installation AND generation = p_generation;
+    IF NOT FOUND OR v_claim.writer_oid <> p_writer
+        OR v_claim.writer_backend_pid <> pg_catalog.pg_backend_pid()
+        OR v_claim.witness_started <> pg_catalog.pg_postmaster_start_time()
+        OR v_claim.writer_xid = pg_catalog.pg_current_xact_id()
+        OR NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+            WHERE c.oid = v_claim.marker_oid
+              AND c.relnamespace = pg_catalog.pg_my_temp_schema()
+              AND c.relname = 'gasha_attempt_owner_v1'
+              AND c.relkind = 'r' AND c.relpersistence = 't'
+              AND r.rolname = current_user
+              AND NOT pg_catalog.has_table_privilege(
+                  p_writer, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+              AND NOT pg_catalog.has_any_column_privilege(
+                  p_writer, c.oid, 'INSERT,UPDATE,REFERENCES')
+        ) THEN
+        RAISE EXCEPTION 'unowned attempt stream session' USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_temp.gasha_attempt_owner_v1 m
+        WHERE m.installation = p_installation AND m.generation = p_generation
+          AND m.claim_xid = v_claim.writer_xid
+    ) THEN
+        RAISE EXCEPTION 'unowned attempt stream session' USING ERRCODE = '42501';
+    END IF;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.require_attempt_owner_v1(uuid,uuid,oid) FROM PUBLIC;
+
 -- Exclusive irreversible startup claim, serialized by the binding row.
 -- A lost response cannot authorize readiness or subsequent reclamation.
 CREATE FUNCTION gasha_physical_witness.claim_attempt_stream_v1(
@@ -210,6 +256,7 @@ CREATE FUNCTION gasha_physical_witness.claim_attempt_stream_v1(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
 DECLARE
     v_binding gasha_physical_witness.bindings%ROWTYPE;
+    v_marker oid;
 BEGIN
     SELECT b.* INTO v_binding
     FROM gasha_physical_witness.bindings b
@@ -252,11 +299,25 @@ BEGIN
         ) THEN
         RAISE EXCEPTION 'attempt stream is not pristine or already claimed' USING ERRCODE = '22023';
     END IF;
+    -- No IF NOT EXISTS: a caller-created namesake must deny startup.
+    -- The protected owner needs TEMP on this dedicated witness database.
+    -- No runtime grants or secrets passed through caller-controlled settings.
+    CREATE TEMP TABLE pg_temp.gasha_attempt_owner_v1 (
+        installation uuid NOT NULL, generation uuid NOT NULL, claim_xid xid8 NOT NULL
+    ) ON COMMIT PRESERVE ROWS;
+    REVOKE ALL ON pg_temp.gasha_attempt_owner_v1 FROM PUBLIC;
+    INSERT INTO pg_temp.gasha_attempt_owner_v1 VALUES (
+        p_installation, p_generation, pg_catalog.pg_current_xact_id()
+    );
+    SELECT c.oid INTO STRICT v_marker
+    FROM pg_catalog.pg_class c
+    WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
+      AND c.relname = 'gasha_attempt_owner_v1';
     INSERT INTO gasha_physical_witness.attempt_claims_v1 (
-        installation, generation, writer_oid, writer_backend_pid, witness_started, writer_xid
+        installation, generation, writer_oid, writer_backend_pid, witness_started, writer_xid, marker_oid
     ) VALUES (
         p_installation, p_generation, v_binding.login_oid, pg_catalog.pg_backend_pid(),
-        pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_current_xact_id()
+        pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_current_xact_id(), v_marker
     );
     RETURN true;
 END;
@@ -313,6 +374,8 @@ BEGIN
         RAISE EXCEPTION 'unbound attempt writer' USING ERRCODE = '42501';
     END IF;
     PERFORM gasha_physical_witness.require_v1_durability();
+    PERFORM gasha_physical_witness.require_attempt_owner_v1(
+        p_installation, p_generation, v_binding.login_oid);
     IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
         RAISE EXCEPTION 'incomplete reservation writer history' USING ERRCODE = '22023';
     END IF;
@@ -442,6 +505,8 @@ BEGIN
         RETURN NEW;
     END IF;
     PERFORM gasha_physical_witness.require_v1_durability();
+    PERFORM gasha_physical_witness.require_attempt_owner_v1(
+        NEW.installation, NEW.generation, v_binding.login_oid);
     SELECT count(*)::integer,
         coalesce(string_agg(port::text || chr(10), '' ORDER BY reservation), '')
     INTO v_reserved, v_ports
@@ -461,6 +526,8 @@ BEGIN
             AND later.attempt = e.attempt AND later.sequence > e.sequence
       );
     IF NOT FOUND OR v_start.writer_oid <> v_binding.login_oid
+        OR v_start.writer_backend_pid <> pg_catalog.pg_backend_pid()
+        OR v_start.witness_started <> pg_catalog.pg_postmaster_start_time()
         OR v_start.writer_xid = pg_catalog.pg_current_xact_id() THEN
         RAISE EXCEPTION 'missing committed v1 reservation start' USING ERRCODE = '22023';
     END IF;
