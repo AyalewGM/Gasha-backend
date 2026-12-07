@@ -273,6 +273,18 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     append(db, 5, 2, "reserved", 1, 12346)
                 assert append(db, 5, 2, "reserved", 1, 12345) == (5,)
                 assert append(db, 6, 2, "reserved-then-terminated", 1, 12345) == (6,)
+                observe = "SELECT gasha_physical_witness.observe_attempt_quarantine_v1(%s,%s)"
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    db.execute(observe, identity)
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="PID not retired"):
+                    admin.execute(observe, identity)
+                with db.transaction(force_rollback=True):
+                    assert append(db, 7, 3, "accepted") == (7,)
+                    with pytest.raises(psycopg.errors.LockNotAvailable):
+                        admin.execute(observe, identity)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_quarantine_v1"
+                ).fetchone() == (0,)
                 # Owner loss while a valid next reservation is pending.
                 assert append(db, 7, 3, "accepted") == (7,)
                 assert append(db, 8, 3, "reserve-started", 2, 12346) == (8,)
@@ -294,6 +306,27 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     reserve(db, 12346, previous=1)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
                     append(db, 9, 3, "reserved", 2, 12346)
+                assert latest(db) == (1, sha256(header + b"12345\n").hexdigest())
+            # Observe only after PostgreSQL actually retires the original writer.
+            for _ in range(100):
+                if not admin.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = %s)",
+                    (first_backend,),
+                ).fetchone()[0]:
+                    break
+                admin.execute("SELECT pg_sleep(0.05)")
+            assert admin.execute(observe, identity).fetchone() == (True,)
+            assert admin.execute(
+                "SELECT writer_backend_pid, event_sequence, reservation_count, "
+                "journal_sha256, unresolved_attempts FROM gasha_physical_witness.attempt_quarantine_v1"
+            ).fetchone() == (first_backend, 8, 1, sha256(header + b"12345\n").hexdigest(), 1)
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                admin.execute(observe, identity)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                admin.execute("DELETE FROM gasha_physical_witness.attempt_quarantine_v1")
+            with connect(writer) as db:
+                with pytest.raises(psycopg.errors.InvalidParameterValue, match="already claimed"):
+                    AttemptStreamWriter(db, *identity, stream).claim_pristine()
                 assert latest(db) == (1, sha256(header + b"12345\n").hexdigest())
             rows = admin.execute(
                 "SELECT sequence, writer_oid, writer_backend_pid FROM "

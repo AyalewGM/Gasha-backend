@@ -73,6 +73,27 @@ CREATE TRIGGER immutable_attempt_events_v1
     BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_events_v1
     FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
+-- Durable observation of a quiescent witness prefix, never release authority.
+CREATE TABLE gasha_physical_witness.attempt_quarantine_v1 (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    writer_backend_pid integer NOT NULL,
+    writer_claim_xid xid8 NOT NULL,
+    witness_started timestamptz NOT NULL,
+    event_sequence bigint NOT NULL CHECK (event_sequence >= 0),
+    reservation_count integer NOT NULL CHECK (reservation_count BETWEEN 0 AND 32),
+    journal_sha256 text NOT NULL,
+    unresolved_attempts bigint NOT NULL CHECK (unresolved_attempts >= 0),
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.attempt_claims_v1 (installation, generation)
+);
+REVOKE ALL ON gasha_physical_witness.attempt_quarantine_v1 FROM PUBLIC;
+CREATE TRIGGER immutable_attempt_quarantine_v1
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.attempt_quarantine_v1
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Extend the shared login gate for both legacy and v1 entry points.
 -- CREATE OR REPLACE preserves the original owner and ACL.
 CREATE OR REPLACE FUNCTION gasha_physical_witness.restricted_login(p_oid oid)
@@ -156,6 +177,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
           )
           AND NOT pg_catalog.has_any_column_privilege(
               r.oid, 'gasha_physical_witness.attempt_events_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.attempt_quarantine_v1',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.attempt_quarantine_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
     );
 $witness$;
@@ -604,3 +632,84 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.validate_v1_reservation() FROM PUB
 CREATE TRIGGER validate_v1_reservation
     BEFORE INSERT ON gasha_physical_witness.reservations
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_v1_reservation();
+
+-- Owner-local quarantine observation. The binding lock serializes both
+-- write paths; NOWAIT refuses an in-flight ambiguous transaction.
+-- PID reuse, server restart, prepared transactions and missing evidence
+-- fail closed. READ COMMITTED permits fresh reads after taking the lock.
+-- This is NOT upstream session/lease retirement or capacity disposition.
+CREATE FUNCTION gasha_physical_witness.observe_attempt_quarantine_v1(
+    p_installation uuid, p_generation uuid
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $witness$
+DECLARE
+    v_claim gasha_physical_witness.attempt_claims_v1%ROWTYPE;
+    v_sequence bigint;
+    v_count integer;
+    v_digest text;
+    v_unresolved bigint;
+BEGIN
+    IF current_user IS DISTINCT FROM (
+        SELECT pg_catalog.pg_get_userbyid(nspowner)
+        FROM pg_catalog.pg_namespace WHERE nspname = 'gasha_physical_witness'
+    ) THEN
+        RAISE EXCEPTION 'quarantine requires witness schema owner' USING ERRCODE = '42501';
+    END IF;
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed'
+        OR pg_catalog.current_setting('max_prepared_transactions') <> '0' THEN
+        RAISE EXCEPTION 'quarantine requires fresh non-prepared transactions' USING ERRCODE = '22023';
+    END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
+    PERFORM 1 FROM gasha_physical_witness.bindings
+    WHERE installation = p_installation AND generation = p_generation
+    FOR UPDATE NOWAIT;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'missing quarantine binding' USING ERRCODE = '22023';
+    END IF;
+    SELECT * INTO v_claim FROM gasha_physical_witness.attempt_claims_v1
+    WHERE installation = p_installation AND generation = p_generation;
+    IF NOT FOUND OR v_claim.witness_started <> pg_catalog.pg_postmaster_start_time() THEN
+        RAISE EXCEPTION 'missing attributable live-incarnation claim' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_catalog.pg_stat_clear_snapshot();
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_stat_activity
+        WHERE pid = v_claim.writer_backend_pid
+    ) THEN
+        RAISE EXCEPTION 'original witness PID not retired' USING ERRCODE = '22023';
+    END IF;
+    IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation)
+        OR EXISTS (
+            SELECT 1 FROM gasha_physical_witness.attempt_events_v1 e
+            WHERE e.installation = p_installation AND e.generation = p_generation
+              AND (e.writer_oid, e.writer_backend_pid, e.witness_started)
+                  IS DISTINCT FROM (v_claim.writer_oid, v_claim.writer_backend_pid, v_claim.witness_started)
+        ) THEN
+        RAISE EXCEPTION 'unattributable quarantine history' USING ERRCODE = '22023';
+    END IF;
+    SELECT coalesce(max(sequence), 0) INTO v_sequence
+    FROM gasha_physical_witness.attempt_events_v1
+    WHERE installation = p_installation AND generation = p_generation;
+    SELECT reservation_count, journal_sha256 INTO STRICT v_count, v_digest
+    FROM gasha_physical_witness.reservations
+    WHERE installation = p_installation AND generation = p_generation
+    ORDER BY reservation_count DESC LIMIT 1;
+    SELECT count(*) INTO v_unresolved FROM (
+        SELECT DISTINCT ON (attempt) phase
+        FROM gasha_physical_witness.attempt_events_v1
+        WHERE installation = p_installation AND generation = p_generation
+        ORDER BY attempt, sequence DESC
+    ) latest WHERE phase NOT IN (
+        'denied-before-admission', 'cancelled-before-reservation', 'reserved-then-terminated'
+    );
+    INSERT INTO gasha_physical_witness.attempt_quarantine_v1 (
+        installation, generation, writer_backend_pid, writer_claim_xid, witness_started,
+        event_sequence, reservation_count, journal_sha256, unresolved_attempts
+    ) VALUES (
+        p_installation, p_generation, v_claim.writer_backend_pid, v_claim.writer_xid,
+        v_claim.witness_started, v_sequence, v_count, v_digest, v_unresolved
+    );
+    RETURN true;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.observe_attempt_quarantine_v1(uuid,uuid) FROM PUBLIC;
