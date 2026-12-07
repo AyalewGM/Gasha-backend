@@ -126,13 +126,13 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 # uncommitted claim never authorizes either write boundary.
                 with db.transaction(force_rollback=True):
                     assert db.execute(claim_sql, (*identity, stream)).fetchone() == (True,)
-                    with db.transaction(), pytest.raises(
+                    with pytest.raises(
                         psycopg.errors.InsufficientPrivilege, match="unowned attempt",
-                    ):
+                    ), db.transaction():
                         append(db, 1, 1, "accepted")
-                    with db.transaction(), pytest.raises(
+                    with pytest.raises(
                         psycopg.errors.InsufficientPrivilege, match="unowned attempt",
-                    ):
+                    ), db.transaction():
                         reserve(db)
                     # The second genuine session contends on the binding row.
                     with connect(writer) as rival:
