@@ -2845,6 +2845,7 @@ def _exercise_concurrent_terminal_outcomes(
 
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
+             "restricted-claim-startup", "restricted-claim-nonpristine",
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
@@ -3105,7 +3106,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     # This marker is consumed only by the test child, never the
                     # protected launcher. No v1 stream is provisioned.
                     (p / "legacy-diagnostic").touch()
-                else:
+                elif mode != "restricted-claim-startup":
                     observer.execute(
                         "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
                         (*identity, attempt_stream),
@@ -3154,8 +3155,91 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         str(uid), str(gid), sys.executable, "-I", "-u", "-c", _WORKER,
                         str(p), str(uid), target, witness_ip, upstream.info.dbname, worker_login,
                     ]
+                    if mode in ("restricted-claim-startup", "restricted-claim-nonpristine"):
+                        endpoint = p / "socket" / ".s.PGSQL.15432"
+
+                        def deny_start(reason):
+                            result = subprocess.run(
+                                command, env=env, text=True, capture_output=True,
+                                timeout=10, check=False,
+                            )
+                            assert result.returncode != 0 and not result.stdout
+                            assert result.stderr.rstrip().splitlines()[-1].endswith(": " + reason)
+                            assert not endpoint.exists() and journal.read_bytes() == header
+                            assert observer.execute(
+                                "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
+                            ).fetchone() == (0,)
+                            assert upstream.execute(
+                                "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+                                (worker_login, delivery_login),
+                            ).fetchone() == (0,)
+
+                        with intents.alerts.connect(outbox) as check:
+                            tables = ("shadow_alert_delivery", "evaluation_alerts",
+                                      "analyst_case_events", "shadow_delivery_receipts")
+                            before = [intents.count(check, table) for table in tables]
+                        if mode == "restricted-claim-nonpristine":
+                            with psycopg.connect(
+                                **witness_options, user="witness_gateway", password=witness_password,
+                            ) as writer:
+                                assert writer.execute(
+                                    "SELECT gasha_physical_witness.append_attempt_v1("
+                                    "%s,%s,%s,1,1,123,1000,1000,'accepted',NULL,NULL)",
+                                    (*identity, attempt_stream),
+                                ).fetchone() == (1,)
+                            deny_start("attempt stream is not pristine or already claimed")
+                            assert observer.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                            ).fetchone() == (0,)
+                            assert observer.execute(
+                                "SELECT phase FROM gasha_physical_witness.attempt_events_v1"
+                            ).fetchall() == [("accepted",)]
+                        else:
+                            deny_start("unbound attempt writer")
+                            observer.execute(
+                                "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                                (*identity, attempt_stream),
+                            )
+                            manifest_path = p / "manifest.json"
+                            original_manifest = manifest_path.read_text()
+                            manifest = json.loads(original_manifest)
+                            manifest["attempt_stream"] = str(uuid4())
+                            manifest_path.write_text(json.dumps(manifest))
+                            deny_start("unbound attempt writer")
+                            manifest_path.write_text(original_manifest)
+                            with _process(command, env) as gate:
+                                assert _line(gate) == str(endpoint)
+                                claim = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_claims_v1"
+                                ).fetchall()
+                                assert len(claim) == 1
+                                assert observer.execute(
+                                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                ).fetchone() == (0,)
+                            # Test-owner socket cleanup is not restart authority.
+                            endpoint.unlink(missing_ok=True)
+                            for _ in range(2):
+                                deny_start("attempt stream is not pristine or already claimed")
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_claims_v1"
+                                ).fetchall() == claim
+                                assert observer.execute(
+                                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                ).fetchone() == (0,)
+                        with intents.alerts.connect(outbox) as check:
+                            assert [intents.count(check, table) for table in tables] == before
+                        intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                        with intents.alerts.connect(outbox) as check:
+                            assert [intents.count(check, table) for table in tables] == [
+                                before[0] + 1, *before[1:],
+                            ]
+                        return
                     with _process(command, env) as gate:
                         assert _line(gate) == str(p / "socket" / ".s.PGSQL.15432")
+                        if not legacy_diagnostic:
+                            assert observer.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                            ).fetchone() == (1,)
                         # Group reachability alone must not allocate a slot.
                         outsider = (
                             "import os, socket, sys; "
