@@ -263,6 +263,15 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 # Owner loss while a valid next reservation is pending.
                 assert append(db, 7, 3, "accepted") == (7,)
                 assert append(db, 8, 3, "reserve-started", 2, 12346) == (8,)
+                # A connection reset cannot inherit the committed claim,
+                # even if the physical backend PID has not changed.
+                db.execute("DISCARD TEMP")
+                assert db.info.backend_pid == first_backend
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    append(db, 9, 3, "reserved", 2, 12346)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
+                    reserve(db, 12346, previous=1)
+                assert latest(db) == (1, sha256(header + b"12345\\n").hexdigest())
             with connect(writer) as db:
                 with pytest.raises(psycopg.errors.InvalidParameterValue, match="not pristine or already claimed"):
                     AttemptStreamWriter(db, *identity, stream).claim_pristine()
