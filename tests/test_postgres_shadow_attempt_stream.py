@@ -106,10 +106,12 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     AttemptStreamWriter(db, *identity, str(uuid4())).claim_pristine()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     AttemptStreamWriter(db, str(uuid4()), identity[1], stream).claim_pristine()
-                with db.transaction(force_rollback=True):
-                    with pytest.raises(RuntimeError, match="idle autocommit"):
-                        blocked_claim = AttemptStreamWriter(db, *identity, stream)
-                        blocked_claim.claim_pristine()
+                with (
+                    db.transaction(force_rollback=True),
+                    pytest.raises(RuntimeError, match="idle autocommit"),
+                ):
+                    blocked_claim = AttemptStreamWriter(db, *identity, stream)
+                    blocked_claim.claim_pristine()
                 assert admin.execute(
                     "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
                 ).fetchone() == (0,)

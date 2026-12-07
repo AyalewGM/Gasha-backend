@@ -3164,7 +3164,18 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 timeout=10, check=False,
                             )
                             assert result.returncode != 0 and not result.stdout
-                            assert result.stderr.rstrip().splitlines()[-1].endswith(": " + reason)
+                            error_type = {
+                                "unbound attempt writer": "InsufficientPrivilege",
+                                "attempt stream is not pristine or already claimed": "InvalidParameterValue",
+                            }[reason]
+                            stderr_lines = result.stderr.rstrip().splitlines()
+                            # Psycopg renders the SQLSTATE-specific exception before
+                            # PostgreSQL's multiline CONTEXT diagnostic.
+                            assert stderr_lines[-2] == f"psycopg.errors.{error_type}: {reason}"
+                            assert stderr_lines[-1].startswith(
+                                "CONTEXT:  PL/pgSQL function "
+                                "gasha_physical_witness.claim_attempt_stream_v1(uuid,uuid,uuid)"
+                            )
                             assert not endpoint.exists() and journal.read_bytes() == header
                             assert observer.execute(
                                 "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
