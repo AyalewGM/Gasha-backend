@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread, current_thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -219,8 +220,8 @@ def test_main_requires_witness_and_exact_service_identity(
     not hasattr(socket, "SO_PEERCRED") or os.getuid() == 0,
     reason="requires Linux unprivileged test runner",
 )
-@pytest.mark.parametrize("authorized", [False, True])
-def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized):
+@pytest.mark.parametrize(("authorized", "fail_reserved"), [(False, False), (True, False), (True, True)])
+def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized, fail_reserved):
     # Use a real kernel Unix socket peer and a real TCP upstream listener.
     # The two cases intentionally vary the trusted UID, not client assertions.
     # The witness is a recording double; actual PG witness is tested separately.
@@ -237,10 +238,13 @@ def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized
         info = journal.stat()
         endpoint = str(tmp_path / "sock")
         evidence = tmp_path / "witness"
+        events_path = tmp_path / "events"
         worker_uid = os.getuid() if authorized else (1 if os.getuid() != 1 else 2)
         script = """
+import json
 import sys
 from pathlib import Path
+from threading import current_thread
 sys.path.insert(0, sys.argv[1])
 from shadow_physical_admission import run
 
@@ -250,15 +254,26 @@ class Witness:
     def append(self, state, record, count):
         Path(sys.argv[2]).write_bytes(record)
 
+class Writer:
+    owner = current_thread()
+    def append_event(self, *event):
+        assert current_thread() is self.owner
+        with Path(sys.argv[11]).open("a") as output:
+            output.write(json.dumps(event) + "\\n")
+        if sys.argv[12] == "True" and event[5] == "reserved":
+            raise RuntimeError("ambiguous reserved acknowledgement")
+
 run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
     Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
-    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]),
+    attempt_writer=Writer())
 """
         args = [
             sys.executable, "-c", script,
             str(Path(__file__).resolve().parents[1] / "scripts"),
             str(evidence), endpoint, str(port), str(journal), installation, generation,
-            str(info.st_dev), str(info.st_ino), str(worker_uid),
+            str(info.st_dev), str(info.st_ino), str(worker_uid), str(events_path),
+            str(fail_reserved),
         ]
         with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as gateway:
             try:
@@ -267,8 +282,13 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.settimeout(5)
                     client.connect(endpoint)
-                    if authorized:
+                    if authorized and not fail_reserved:
                         with upstream.accept()[0] as remote:
+                            # The real upstream cannot be reached before the reserved acknowledgement.
+                            rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                            assert [row[5] for row in rows] == ["accepted", "reserve-started", "reserved"]
+                            assert all(row[2:5] == [os.getpid(), os.getuid(), os.getgid()] for row in rows)
+                            assert rows[-1][7] == remote.getpeername()[1]
                             remote.settimeout(5)
                             client.sendall(b"fixture")
                             assert remote.recv(7) == b"fixture"
@@ -276,6 +296,24 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                             assert client.recv(2) == b"ok"
                         assert evidence.read_bytes()
                         assert journal.read_bytes() == header + evidence.read_bytes()
+                        deadline = monotonic() + 5
+                        while monotonic() < deadline:
+                            rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                            if len(rows) == 4:
+                                break
+                            sleep(0.02)
+                        assert [row[5] for row in rows] == [
+                            "accepted", "reserve-started", "reserved", "reserved-then-terminated",
+                        ]
+                        assert rows[-1][6:] == rows[-2][6:]
+                    elif fail_reserved:
+                        assert client.recv(1) == b""
+                        assert gateway.wait(timeout=5) != 0
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert journal.read_bytes() == header + evidence.read_bytes()
+                        rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                        assert [row[5] for row in rows] == ["accepted", "reserve-started", "reserved"]
                     else:
                         assert client.recv(1) == b""
                         with pytest.raises(TimeoutError):
@@ -283,6 +321,8 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                         assert not evidence.exists()
                         assert journal.read_bytes() == header
                         assert gateway.poll() is None
+                        rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                        assert [row[5] for row in rows] == ["accepted", "denied-before-admission"]
             finally:
                 gateway.terminate()
                 gateway.wait(timeout=5)
