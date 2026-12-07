@@ -15,12 +15,14 @@ SCHEMA = "gasha_physical_witness"
 APPEND = f"SELECT {SCHEMA}.append_attempt_v1(" + ",".join(["%s"] * 11) + ")"
 
 
-def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
+def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
     from shadow_attempt_writer import AttemptStreamWriter
+    from shadow_protected_admission import AdmissionManifest
+    from shadow_quarantine_journal_observer import locked_journal
 
     names = ["attempt_" + uuid4().hex[:16] for _ in range(4)]
     writer, foreign, provisioner, observer = names
@@ -113,7 +115,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 ).format(sql.Identifier(login)))
             admin.execute(
                 "INSERT INTO gasha_physical_witness.retirement_observers "
-                "SELECT %s, %s, oid FROM pg_roles WHERE rolname = %s",
+                "SELECT %s::uuid, %s::uuid, oid FROM pg_roles WHERE rolname = %s",
                 (*identity, observer),
             )
             with connect(observer) as db:
@@ -339,6 +341,36 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                 "journal_sha256, unresolved_attempts FROM gasha_physical_witness.attempt_quarantine_v1"
             ).fetchone() == (first_backend, 8, 1, sha256(header + b"12345\n").hexdigest(), 1)
             journal = header + b"12345\n"
+            local_path = tmp_path / "admission.state"
+            local_path.write_bytes(journal)
+            local_path.chmod(0o600)
+            local_info = local_path.stat()
+            # Fixture-only route/UID bypasses the production manifest parser.
+            manifest = AdmissionManifest(
+                *identity, stream, 15432, "127.0.0.1", 5432, "127.0.0.1",
+                2, local_info.st_dev, local_info.st_ino, 60, os.getuid(), 1002, 1003,
+                "witness.example.test", "192.0.2.3", 5432, "witness", writer, "a" * 64,
+            )
+            directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with (
+                    connect(observer) as db,
+                    locked_journal(directory, local_path.name, manifest) as local_state,
+                ):
+                    assert db.execute(
+                        match_journal, (*identity, stream, local_state),
+                    ).fetchone() == (True,)
+                # A real, canonical but divergent local journal is not repaired.
+                local_path.write_bytes(header + b"12346\n")
+                with (
+                    connect(observer) as db,
+                    locked_journal(directory, local_path.name, manifest) as local_state,
+                    pytest.raises(psycopg.errors.InvalidParameterValue, match="digest mismatch"),
+                ):
+                    db.execute(match_journal, (*identity, stream, local_state))
+                assert local_path.read_bytes() == header + b"12346\n"
+            finally:
+                os.close(directory)
             with connect(observer) as db:
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
                 for bad_journal in (header, header + b"12346\n", journal + b"12346\n", None):
