@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import replace
 
-from shadow_physical_admission import _header, _ports
+from shadow_physical_admission import _AuthorityDeadline, _header, _ports
 from shadow_protected_admission import (
     _JOURNAL,
     AdmissionManifest,
@@ -116,25 +116,39 @@ def locked_journal(directory, name, manifest):
         verify_name()
 
 
+class _ObserverDeadline(_AuthorityDeadline):
+    """One non-renewed process deadline for acquisition, comparison and cleanup."""
+
+    seconds = 10.0
+
+
+def _observe():
+    _reject_ambient_configuration()
+    with _configuration_directory() as directory:
+        manifest = AdmissionManifest.parse(_read_protected(directory, "manifest.json", 8192))
+        ca = _read_protected(directory, "witness-ca.pem", 1024 * 1024)
+        login = _read_observer_secret(directory, "recovery-observer-login", 63).decode("ascii")
+        password = _read_observer_secret(directory, "recovery-observer-password", 512)
+    if login == manifest.witness_login or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", login) is None:
+        raise PermissionError("invalid recovery observer login")
+    observer = replace(manifest, witness_login=login)
+    with _journal_directory(manifest) as directory, locked_journal(
+        directory, _JOURNAL.name, manifest,
+    ) as state, connect_witness(observer, ca, password) as (witness, _unused_writer):
+        witness.match_quarantine_journal(manifest.attempt_stream, state)
+
+
 def main():
     if len(sys.argv) != 1:
         raise SystemExit("quarantine observer accepts no arguments")
     if os.getuid() != 0 or os.geteuid() != 0:
         raise SystemExit("quarantine observer requires root")
     try:
-        _reject_ambient_configuration()
-        with _configuration_directory() as directory:
-            manifest = AdmissionManifest.parse(_read_protected(directory, "manifest.json", 8192))
-            ca = _read_protected(directory, "witness-ca.pem", 1024 * 1024)
-            login = _read_observer_secret(directory, "recovery-observer-login", 63).decode("ascii")
-            password = _read_observer_secret(directory, "recovery-observer-password", 512)
-        if login == manifest.witness_login or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", login) is None:
-            raise PermissionError("invalid recovery observer login")
-        observer = replace(manifest, witness_login=login)
-        with _journal_directory(manifest) as directory, locked_journal(
-            directory, _JOURNAL.name, manifest,
-        ) as state, connect_witness(observer, ca, password) as (witness, _unused_writer):
-            witness.match_quarantine_journal(manifest.attempt_stream, state)
+        # A server statement timeout cannot bound a stalled network or local
+        # filesystem operation. Keep the kernel deadline armed through cleanup.
+        with _ObserverDeadline() as deadline:
+            _observe()
+            deadline.require_live()
     except Exception:  # noqa: BLE001 - no credential or journal details in diagnostics
         raise SystemExit("quarantine journal comparison rejected; retain quarantine") from None
     print("quarantine journal matched; retain quarantine", flush=True)
