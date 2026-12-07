@@ -203,6 +203,28 @@ END;
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.require_v1_durability() FROM PUBLIC;
 
+-- Validate the marker before acknowledging startup as well as on every
+-- subsequent write. Named default table ACLs are not removed by REVOKE PUBLIC.
+CREATE FUNCTION gasha_physical_witness.valid_attempt_marker_v1(
+    p_marker oid, p_writer oid
+) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+        WHERE c.oid = p_marker
+          AND c.relnamespace = pg_catalog.pg_my_temp_schema()
+          AND c.relname = 'gasha_attempt_owner_v1'
+          AND c.relkind = 'r' AND c.relpersistence = 't'
+          AND r.rolname = current_user
+          AND NOT pg_catalog.has_table_privilege(
+              p_writer, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          AND NOT pg_catalog.has_any_column_privilege(
+              p_writer, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.valid_attempt_marker_v1(oid,oid) FROM PUBLIC;
+
 -- Require the committed claim and a protected marker in this session's
 -- own temporary namespace. Backend PID and postmaster time alone are
 -- insufficient: the PID may be reused. The marker is created by the
@@ -222,19 +244,8 @@ BEGIN
         OR v_claim.writer_backend_pid <> pg_catalog.pg_backend_pid()
         OR v_claim.witness_started <> pg_catalog.pg_postmaster_start_time()
         OR v_claim.writer_xid = pg_catalog.pg_current_xact_id()
-        OR NOT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
-            WHERE c.oid = v_claim.marker_oid
-              AND c.relnamespace = pg_catalog.pg_my_temp_schema()
-              AND c.relname = 'gasha_attempt_owner_v1'
-              AND c.relkind = 'r' AND c.relpersistence = 't'
-              AND r.rolname = current_user
-              AND NOT pg_catalog.has_table_privilege(
-                  p_writer, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-              AND NOT pg_catalog.has_any_column_privilege(
-                  p_writer, c.oid, 'INSERT,UPDATE,REFERENCES')
-        ) THEN
+        OR NOT gasha_physical_witness.valid_attempt_marker_v1(
+            v_claim.marker_oid, p_writer) THEN
         RAISE EXCEPTION 'unowned attempt stream session' USING ERRCODE = '42501';
     END IF;
     IF NOT EXISTS (
@@ -313,6 +324,9 @@ BEGIN
     FROM pg_catalog.pg_class c
     WHERE c.relnamespace = pg_catalog.pg_my_temp_schema()
       AND c.relname = 'gasha_attempt_owner_v1';
+    IF NOT gasha_physical_witness.valid_attempt_marker_v1(v_marker, v_binding.login_oid) THEN
+        RAISE EXCEPTION 'unsafe attempt owner marker' USING ERRCODE = '42501';
+    END IF;
     INSERT INTO gasha_physical_witness.attempt_claims_v1 (
         installation, generation, writer_oid, writer_backend_pid, witness_started, writer_xid, marker_oid
     ) VALUES (
