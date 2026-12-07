@@ -724,10 +724,13 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.observe_attempt_quarantine_v1(uuid
 -- journal to the frozen witness prefix without joining the schema-owner role.
 -- This is a read-only consistency check, NOT proof of local acquisition,
 -- upstream retirement, a lease terminal, or authorization to reuse capacity.
+-- The committed observation already fences the retired writer. The immutable
+-- binding, claim and observed prefix are read in one statement snapshot; a
+-- read-only observer must not retain a privileged row lock in its transaction.
 CREATE FUNCTION gasha_physical_witness.match_attempt_quarantine_journal_v1(
     p_installation uuid, p_generation uuid, p_stream uuid, p_journal bytea
 ) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
 DECLARE
     v_binding gasha_physical_witness.bindings%ROWTYPE;
     v_quarantine gasha_physical_witness.attempt_quarantine_v1%ROWTYPE;
@@ -766,8 +769,7 @@ BEGIN
       )
       AND NOT pg_catalog.has_function_privilege(
           v_caller, 'gasha_physical_witness.append_attempt_v1(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer)', 'EXECUTE'
-      )
-    FOR UPDATE OF b NOWAIT;
+      );
     IF NOT FOUND THEN
         RAISE EXCEPTION 'unbound quarantine journal observer' USING ERRCODE = '42501';
     END IF;
