@@ -3,14 +3,14 @@
 The protected launcher must exclusively own the connection and its pinned TLS
 identity. This primitive is not a restart authorizer or physical event source.
 """
-from threading import get_ident
+from threading import current_thread
 
 
 class AttemptStreamWriter:
     def __init__(self, db, installation: str, generation: str, stream: str):
         self._db = db
         self._identity = (installation, generation, stream)
-        self._thread = get_ident()
+        self._thread = current_thread()
         self._failed = False
         self._require_idle()
 
@@ -18,7 +18,7 @@ class AttemptStreamWriter:
         # libpq PQTRANS_IDLE is zero. Autocommit alone is insufficient: an
         # explicit BEGIN on an autocommit connection still opens a transaction.
         if (
-            get_ident() != self._thread or not self._db.autocommit
+            current_thread() is not self._thread or not self._db.autocommit
             or self._db.info.transaction_status != 0
         ):
             raise RuntimeError("attempt witness requires an exclusive idle autocommit session")

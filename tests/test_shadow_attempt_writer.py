@@ -1,5 +1,7 @@
 """Fault injection for the protected attempt-witness transaction boundary."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -90,4 +92,40 @@ def test_ambiguous_response_or_open_transaction_latches(writer_type, lost_respon
     db.after_status = db.info.transaction_status = 0
     with pytest.raises(RuntimeError, match="quarantined"):
         append(writer)
+    assert len(db.calls) == 1
+
+
+def test_live_foreign_thread_rejected_and_latched(writer_type):
+    db = Connection()
+    writer = writer_type(db, "i", "g", "s")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="idle autocommit"):
+            pool.submit(append, writer).result(timeout=5)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        append(writer)
+    assert db.calls == []
+
+
+def test_recycled_numeric_thread_id_cannot_inherit_writer(writer_type, monkeypatch):
+    import shadow_attempt_writer
+
+    # Model ID recycling deterministically without relying on OS scheduling.
+    monkeypatch.setattr(shadow_attempt_writer, "get_ident", lambda: 17, raising=False)
+    db = Connection()
+
+    def create():
+        writer = writer_type(db, "i", "g", "s")
+        append(writer)
+        return writer, current_thread()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer, owner = pool.submit(create).result(timeout=5)
+    assert not owner.is_alive()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        successor = pool.submit(current_thread).result(timeout=5)
+        assert successor is not owner
+        with pytest.raises(RuntimeError, match="idle autocommit"):
+            pool.submit(append, writer).result(timeout=5)
+        with pytest.raises(RuntimeError, match="quarantined"):
+            pool.submit(append, writer).result(timeout=5)
     assert len(db.calls) == 1

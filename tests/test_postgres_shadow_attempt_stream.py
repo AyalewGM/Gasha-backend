@@ -15,11 +15,10 @@ APPEND = f"SELECT {SCHEMA}.append_attempt_v1(" + ",".join(["%s"] * 11) + ")"
 
 def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    from shadow_attempt_writer import AttemptStreamWriter
-
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
+    from shadow_attempt_writer import AttemptStreamWriter
 
     names = ["attempt_" + uuid4().hex[:16] for _ in range(3)]
     writer, foreign, provisioner = names
