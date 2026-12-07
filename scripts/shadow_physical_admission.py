@@ -20,6 +20,7 @@ import argparse
 import fcntl
 import os
 import select
+import signal
 import socket
 import stat
 import struct
@@ -166,6 +167,46 @@ def _peer_disconnected(client: socket.socket) -> bool:
     return any(events & terminal for _, events in poller.poll(0))
 
 
+class _AuthorityDeadline:
+    """Dedicated Linux gateway process: kernel fail-stop on stale authority.
+
+    SIGALRM keeps its default terminating action, not a Python callback.
+    The kernel can close the entire process's descriptors even when the
+    owner is blocked in database or journal I/O. No retry or reuse follows.
+    """
+
+    seconds = 5.0
+
+    def __enter__(self):
+        if (
+            signal.getsignal(signal.SIGALRM) != signal.SIG_DFL
+            or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)
+            or signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        ):
+            raise RuntimeError("physical authority requires an exclusive unblocked kernel timer")
+        self.deadline = monotonic() + self.seconds
+        signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        return self
+
+    def __exit__(self, *_exc):
+        # Only disarm after the listener and every tracked relay have exited.
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+    def require_live(self):
+        if monotonic() >= self.deadline:
+            raise TimeoutError("physical authority expired")
+
+    def renew(self, started):
+        self.require_live()
+        # A delayed acknowledgement never grants more time than a fresh probe.
+        deadline = started + self.seconds
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("physical authority acknowledgement expired")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        self.deadline = deadline
+
+
 class _AttemptEvents:
     """Serialize witness writes on the admission owner, never relay threads.
 
@@ -173,8 +214,9 @@ class _AttemptEvents:
     retirement proof. Lost process/queue state must never be reconstructed.
     """
 
-    def __init__(self, writer):
+    def __init__(self, writer, authority=None):
         self.writer = writer
+        self.authority = authority
         self.sequence = 0
         self.attempt = 0
         self.terminals = SimpleQueue()
@@ -205,18 +247,24 @@ class _AttemptEvents:
             raise RuntimeError("physical relay did not stop after owner exit")
 
     def check_owner_if_due(self):
-        # The original writer thread performs a non-mutating session check
-        # even without arrivals/terminal observations. The cadence is not a
-        # transport deadline: a stalled database call can still delay exit.
+        # Only the original owner can renew, on an authenticated read-only
+        # acknowledgement. The kernel timer remains armed during all I/O.
         if self.stopped:
             raise RuntimeError("attempt event owner stopped")
-        if monotonic() >= self._next_owner_check:
+        if self.authority is not None:
+            self.authority.require_live()
+        started = monotonic()
+        if started >= self._next_owner_check:
             self.writer.check_owner()
+            if self.authority is not None:
+                self.authority.renew(started)
             self._next_owner_check = monotonic() + 0.5
 
     def dispatch(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
         if self.stopped or attempt in self.relays:
             raise RuntimeError("physical relay dispatch denied")
+        if self.authority is not None:
+            self.authority.require_live()
         thread = Thread(
             target=self.serve,
             args=(client, upstream, target, lifetime, attempt, peer, reservation, port),
@@ -229,8 +277,12 @@ class _AttemptEvents:
     def emit(self, attempt, peer, phase, reservation=None, port=None):
         if self.stopped:
             raise RuntimeError("attempt event owner stopped")
+        if self.authority is not None:
+            self.authority.require_live()
         sequence = self.sequence + 1
         self.writer.append_event(sequence, attempt, *peer, phase, reservation, port)
+        if self.authority is not None:
+            self.authority.require_live()
         self.sequence = sequence
 
     def accept(self, peer):
@@ -281,7 +333,10 @@ def run(
         family = socket.AF_INET
     if attempt_writer is not None and family != socket.AF_UNIX:
         raise ValueError("attempt witness requires protected Unix admission")
-    events = _AttemptEvents(attempt_writer) if attempt_writer is not None else None
+    # The v1 gateway is a dedicated process. Diagnostic legacy mode does not
+    # gain authority from this timer and retains its existing behavior.
+    authority = _AuthorityDeadline() if attempt_writer is not None else None
+    events = _AttemptEvents(attempt_writer, authority) if attempt_writer is not None else None
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
@@ -289,7 +344,10 @@ def run(
     header = _header(installation, generation, target, source_ip, capacity)
     # No O_CREAT or truncation: missing or malformed state must stop startup.
     fd = os.open(journal_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r+b", buffering=0) as journal:
+    with (
+        os.fdopen(fd, "r+b", buffering=0) as journal,
+        authority if authority is not None else nullcontext(),
+    ):
         info = os.fstat(journal.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
@@ -317,12 +375,16 @@ def run(
             events if events is not None else nullcontext(),
             socket.socket(family, socket.SOCK_STREAM) as listener,
         ):
+            if authority is not None:
+                authority.require_live()
             listener.bind(listen)
             if isinstance(listen, str):
                 # The protected launcher requires a setgid, non-public directory.
                 # Group reachability is not authority: SO_PEERCRED is still required.
                 os.chmod(listen, 0o660)
             listener.listen(64)
+            if authority is not None:
+                authority.require_live()
             print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
                 if events is not None:
