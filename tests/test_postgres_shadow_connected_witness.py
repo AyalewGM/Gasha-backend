@@ -3037,7 +3037,15 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     observer.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                         sql.Identifier(login), sql.Literal(password),
                     ))
-                observer.execute("GRANT CREATE ON DATABASE witness_test TO witness_owner")
+                observer.execute("REVOKE TEMP ON DATABASE witness_test FROM PUBLIC")
+                observer.execute("GRANT CREATE, TEMP ON DATABASE witness_test TO witness_owner")
+                assert observer.execute(
+                    "SELECT rolcanlogin, rolsuper FROM pg_roles WHERE rolname='witness_owner'"
+                ).fetchone() == (False, False)
+                assert observer.execute(
+                    "SELECT has_database_privilege('witness_owner','witness_test','TEMP'),"
+                    "has_database_privilege('witness_gateway','witness_test','TEMP')"
+                ).fetchone() == (True, False)
                 observer.execute("SET ROLE witness_owner")
                 observer.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
                 observer.execute((root / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
@@ -3166,6 +3174,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             assert result.returncode != 0 and not result.stdout
                             error_type = {
                                 "unbound attempt writer": "InsufficientPrivilege",
+                                "unsafe attempt owner marker": "InsufficientPrivilege",
                                 "attempt stream is not pristine or already claimed": "InvalidParameterValue",
                             }[reason]
                             stderr_lines = result.stderr.rstrip().splitlines()
@@ -3222,6 +3231,29 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             manifest_path.write_text(json.dumps(manifest))
                             deny_start("unbound attempt writer")
                             manifest_path.write_text(original_manifest)
+                            # Named default ACL drift after migration affects
+                            # only newly created objects, including the marker.
+                            for privilege in ("UPDATE", "SELECT"):
+                                observer.execute(
+                                    "ALTER DEFAULT PRIVILEGES FOR ROLE witness_owner "
+                                    f"GRANT {privilege} ON TABLES TO witness_gateway"
+                                )
+                                try:
+                                    deny_start("unsafe attempt owner marker")
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                                    ).fetchone() == (0,)
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                    ).fetchone() == (0,)
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+                                    ).fetchone() == (0,)
+                                finally:
+                                    observer.execute(
+                                        "ALTER DEFAULT PRIVILEGES FOR ROLE witness_owner "
+                                        f"REVOKE {privilege} ON TABLES FROM witness_gateway"
+                                    )
                             with _process(command, env) as gate:
                                 assert _line(gate) == str(endpoint)
                                 claim = observer.execute(
