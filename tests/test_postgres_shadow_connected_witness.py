@@ -2887,6 +2887,10 @@ def _exercise_concurrent_terminal_outcomes(
 
 def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started, *, fault):
     """Hold the real append transaction at a deferred server-side commit barrier."""
+    import psycopg
+
+    identity = prefix[0][:2]
+    observe = "SELECT gasha_physical_witness.observe_attempt_quarantine_v1(%s,%s)"
     # Verify effective settings on the actual writer session, not the observer.
     settings = json.loads((p / "late-commit-settings").read_text())
     expected = "0" if fault else "3s"
@@ -2958,6 +2962,17 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started, *
                 # Do not terminate the server backend. It must still own the
                 # uncommitted transaction after the client process is gone.
                 assert blocked(), (owner_pid, settings, activity, stderr)
+                # The gateway is dead but the server transaction still owns
+                # the binding. Even the schema owner cannot observe final state.
+                observer.execute("SET ROLE witness_owner")
+                try:
+                    with pytest.raises(psycopg.errors.LockNotAvailable):
+                        observer.execute(observe, identity)
+                    assert observer.execute(
+                        "SELECT count(*) FROM gasha_physical_witness.attempt_quarantine_v1"
+                    ).fetchone() == (0,)
+                finally:
+                    observer.execute("RESET ROLE")
             else:
                 assert not blocked()
             assert events() == prefix
@@ -2972,6 +2987,21 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started, *
         assert monotonic() < started + 12, "late-commit witness did not retire"
         sleep(0.05)
     committed = events()
+    # Both outcomes now have a retired original writer. The immutable
+    # observation must include the actual final prefix, not the pre-death view.
+    observer.execute("SET ROLE witness_owner")
+    try:
+        assert observer.execute(observe, identity).fetchone() == (True,)
+        reservation = observer.execute(
+            "SELECT reservation_count, journal_sha256 "
+            "FROM gasha_physical_witness.reservations ORDER BY reservation_count DESC LIMIT 1"
+        ).fetchone()
+        assert observer.execute(
+            "SELECT writer_backend_pid, event_sequence, reservation_count, "
+            "journal_sha256, unresolved_attempts FROM gasha_physical_witness.attempt_quarantine_v1"
+        ).fetchone() == (owner_pid, committed[-1][2], *reservation, 2 if fault else 1)
+    finally:
+        observer.execute("RESET ROLE")
     if not fault:
         assert committed == prefix, (owner_pid, settings, activity, stderr)
         return committed

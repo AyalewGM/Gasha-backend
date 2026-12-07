@@ -680,6 +680,12 @@ BEGIN
     END IF;
     IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation)
         OR EXISTS (
+            SELECT 1 FROM gasha_physical_witness.reservation_writers w
+            WHERE w.installation = p_installation AND w.generation = p_generation
+              AND (w.login_oid, w.backend_pid, w.server_started_at)
+                  IS DISTINCT FROM (v_claim.writer_oid, v_claim.writer_backend_pid, v_claim.witness_started)
+        )
+        OR EXISTS (
             SELECT 1 FROM gasha_physical_witness.attempt_events_v1 e
             WHERE e.installation = p_installation AND e.generation = p_generation
               AND (e.writer_oid, e.writer_backend_pid, e.witness_started)
