@@ -3,6 +3,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -583,3 +584,72 @@ def test_idle_owner_probe_cadence_without_attempt_events(protected, monkeypatch)
     assert calls == [1.0, 1.5]
     assert events.sequence == events.attempt == 0
     assert events.stopped
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="requires POSIX kernel timer")
+@pytest.mark.parametrize("mode", ["blocked-io", "renewal", "blocked-signal", "existing-timer", "stale-ack"])
+def test_kernel_authority_deadline(mode):
+    # A subprocess is required: expiry deliberately kills the whole gateway,
+    # not just a Python thread, and must not affect the pytest process.
+    script = """
+import signal, socket, sys
+from time import monotonic, sleep
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import _AuthorityDeadline
+
+_AuthorityDeadline.seconds = 0.8
+mode = sys.argv[2]
+if mode == "blocked-io":
+    with _AuthorityDeadline(), socket.socket(fileno=int(sys.argv[3])) as peer:
+        peer.sendall(b"ready")
+        peer.recv(1)
+elif mode == "renewal":
+    with _AuthorityDeadline() as authority:
+        sleep(0.4)
+        authority.renew(monotonic())
+        sleep(0.5)
+        authority.require_live()
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+elif mode == "stale-ack":
+    with _AuthorityDeadline() as authority:
+        try:
+            authority.renew(monotonic() - 2)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("stale acknowledgement renewed authority")
+else:
+    if mode == "blocked-signal":
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+    else:
+        signal.setitimer(signal.ITIMER_REAL, 10)
+    try:
+        with _AuthorityDeadline():
+            raise AssertionError("unsafe timer accepted")
+    except RuntimeError:
+        pass
+    if mode == "existing-timer":
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        signal.setitimer(signal.ITIMER_REAL, 0)
+"""
+    args = [
+        sys.executable, "-c", script,
+        str(Path(__file__).resolve().parents[1] / "scripts"), mode,
+    ]
+    if mode == "blocked-io":
+        parent, child = socket.socketpair()
+        with parent, child:
+            with subprocess.Popen(
+                [*args, str(child.fileno())], pass_fds=(child.fileno(),),
+            ) as gateway:
+                try:
+                    child.close()
+                    parent.settimeout(5)
+                    assert parent.recv(5) == b"ready"
+                    assert parent.recv(1) == b""
+                    assert gateway.wait(timeout=5) == -signal.SIGALRM
+                finally:
+                    if gateway.poll() is None:
+                        gateway.kill()
+    else:
+        subprocess.run(args, check=True, timeout=5)
