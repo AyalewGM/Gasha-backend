@@ -98,9 +98,11 @@ def test_ambiguous_response_or_open_transaction_latches(writer_type, lost_respon
 def test_live_foreign_thread_rejected_and_latched(writer_type):
     db = Connection()
     writer = writer_type(db, "i", "g", "s")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with pytest.raises(RuntimeError, match="idle autocommit"):
-            pool.submit(append, writer).result(timeout=5)
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        pytest.raises(RuntimeError, match="idle autocommit"),
+    ):
+        pool.submit(append, writer).result(timeout=5)
     with pytest.raises(RuntimeError, match="quarantined"):
         append(writer)
     assert db.calls == []
