@@ -2879,12 +2879,12 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
     assert observer.execute("SHOW client_connection_check_interval").fetchone() == ("0",)
     observer.execute("""
         CREATE FUNCTION gasha_physical_witness.test_late_event_commit()
-        RETURNS trigger LANGUAGE plpgsql AS $
+        RETURNS trigger LANGUAGE plpgsql AS $late_commit$
         BEGIN
             PERFORM pg_catalog.pg_advisory_xact_lock(470200);
             RETURN NEW;
         END;
-        $
+        $late_commit$
     """)
     observer.execute("""
         CREATE CONSTRAINT TRIGGER test_late_event_commit
