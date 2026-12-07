@@ -160,6 +160,24 @@ CREATE TRIGGER validate_attempt_stream_v1
     BEFORE INSERT ON gasha_physical_witness.attempt_streams_v1
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_attempt_stream_v1();
 
+-- Require the normal local WAL durability configuration at each v1 write.
+-- This checks observed settings, not storage honesty or crash persistence.
+-- Explicit caller transactions could change synchronous_commit before COMMIT;
+-- the protected runtime must use a dedicated autocommit connection.
+CREATE FUNCTION gasha_physical_witness.require_v1_durability()
+RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $witness$
+BEGIN
+    IF pg_catalog.current_setting('fsync') <> 'on'
+        OR pg_catalog.current_setting('full_page_writes') <> 'on'
+        OR pg_catalog.current_setting('synchronous_commit') NOT IN ('on', 'remote_apply')
+        OR pg_catalog.pg_is_in_recovery() THEN
+        RAISE EXCEPTION 'v1 witness requires durable primary settings' USING ERRCODE = '22023';
+    END IF;
+END;
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.require_v1_durability() FROM PUBLIC;
+
 -- The caller must commit each append before crossing the relevant physical
 -- boundary. A failed/ambiguous append must stop the gateway, not retry blindly.
 -- Binding, phase, ordinals and witness digests are enforced here. Actual
@@ -209,6 +227,7 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'unbound attempt writer' USING ERRCODE = '42501';
     END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
     IF NOT gasha_physical_witness.complete_writer_history(p_installation, p_generation) THEN
         RAISE EXCEPTION 'incomplete reservation writer history' USING ERRCODE = '22023';
     END IF;
@@ -337,6 +356,7 @@ BEGIN
     ) THEN
         RETURN NEW;
     END IF;
+    PERFORM gasha_physical_witness.require_v1_durability();
     SELECT count(*)::integer,
         coalesce(string_agg(port::text || chr(10), '' ORDER BY reservation), '')
     INTO v_reserved, v_ports

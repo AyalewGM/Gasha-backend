@@ -115,6 +115,14 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
                                 reserve(db)
                         finally:
                             admin.execute(revoke)
+                # Acknowledgement under weaker WAL settings is not v1 evidence.
+                for setting in ("off", "local", "remote_write"):
+                    db.execute(sql.SQL("SET synchronous_commit = {}").format(sql.Literal(setting)))
+                    try:
+                        with pytest.raises(psycopg.errors.InvalidParameterValue, match="durable primary"):
+                            append(db, 1, 1, "accepted")
+                    finally:
+                        db.execute("SET synchronous_commit = on")
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     reserve(db)
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
@@ -133,11 +141,24 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     reserve(db)
                 assert append(db, 4, 2, "reserve-started", 1, 12345) == (4,)
+                db.execute("SET synchronous_commit = off")
+                try:
+                    with pytest.raises(psycopg.errors.InvalidParameterValue, match="durable primary"):
+                        reserve(db)
+                    assert latest(db) == (0, sha256(header).hexdigest())
+                finally:
+                    db.execute("SET synchronous_commit = on")
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     reserve(db, 12346)
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 5, 2, "reserved", 1, 12345)
                 assert reserve(db) == (1,)
+                db.execute("SET synchronous_commit = off")
+                try:
+                    with pytest.raises(psycopg.errors.InvalidParameterValue, match="durable primary"):
+                        append(db, 5, 2, "reserved", 1, 12345)
+                finally:
+                    db.execute("SET synchronous_commit = on")
                 first_backend = db.info.backend_pid
             # New authenticated witness session; no caller-side ordinal reset.
             with connect(writer) as db:
