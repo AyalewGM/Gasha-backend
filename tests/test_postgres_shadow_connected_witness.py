@@ -290,7 +290,7 @@ m = AdmissionManifest.parse((p / "manifest.json").read_bytes())
 # Test-only observation at the admitted socket boundary: no startup bytes,
 # credentials or admission-policy changes.
 original_serve = admission._serve
-original_peer_allowed = admission._peer_allowed
+original_peer_identity = admission._peer_identity
 original_relay = admission._relay
 original_disconnected = admission._peer_disconnected
 original_fsync = os.fsync
@@ -307,20 +307,17 @@ def record(event, pid, port, **details):
     finally:
         os.close(fd)
 
-def traced_peer_allowed(client, uid):
+def traced_peer_identity(client):
     global pending_pid
-    allowed = original_peer_allowed(client, uid)
-    if allowed:
-        pending_pid, _, _ = struct.unpack(
-            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-        )
-        record("accepted", pending_pid, 0)
-    elif (p / "abort-before-connect").exists():
-        pid, _, _ = struct.unpack(
-            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-        )
-        record("drain-denied", pid, 0)
-    return allowed
+    peer = original_peer_identity(client)
+    if peer is not None:
+        pid, uid, _ = peer
+        if uid == m.worker_uid:
+            pending_pid = pid
+            record("accepted", pending_pid, 0)
+        elif (p / "abort-before-connect").exists():
+            record("drain-denied", pid, 0)
+    return peer
 
 # The retained-port fault case forces a real bind to a previously reserved,
 # never-connected port. The production duplicate check and close are untouched.
@@ -476,12 +473,12 @@ def traced_fsync(fd):
 
 os.fsync = traced_fsync
 admission._serve = traced_serve
-admission._peer_allowed = traced_peer_allowed
+admission._peer_identity = traced_peer_identity
 admission._relay = traced_relay
 admission._peer_disconnected = traced_disconnected
 run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
-                     (p / "witness.password").read_bytes()) as w:
+                     (p / "witness.password").read_bytes()) as (w, attempt_writer):
     original_append = w.append
 
     def traced_append(state, reservation, count):
@@ -516,7 +513,7 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
         m.capacity, p / "journal", m.installation, m.generation,
         m.journal_device, m.journal_inode, m.source_ip, 30,
-        witness=w, worker_uid=m.worker_uid)
+        witness=w, worker_uid=m.worker_uid, attempt_writer=attempt_writer)
 """
 
 
@@ -3010,6 +3007,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 observer.execute("GRANT CREATE ON DATABASE witness_test TO witness_owner")
                 observer.execute("SET ROLE witness_owner")
                 observer.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
+                observer.execute((root / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
                 observer.execute("RESET ROLE")
                 observer.execute("REVOKE CREATE ON DATABASE witness_test FROM witness_owner")
                 observer.execute("GRANT USAGE ON SCHEMA gasha_physical_witness "
@@ -3020,7 +3018,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 for signature in ("latest(uuid,uuid)", "append(uuid,uuid,integer,text,text)"):
                     observer.execute("GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                                      + signature + " TO witness_gateway")
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append_attempt_v1"
+                    "(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer) TO witness_gateway"
+                )
                 identity = str(uuid4()), str(uuid4())
+                attempt_stream = str(uuid4())
                 header = (
                     f"v3 {identity[0]} {identity[1]} {target} 5432 {source} {capacity}\n"
                 ).encode()
@@ -3060,6 +3063,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 assert observer.execute(
                     "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
                 ).fetchone() == (0,)
+                # Seed only after the legacy rollback probe; the v1 shared
+                # reservation guard requires a committed reserve-start event.
+                observer.execute(
+                    "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                    (*identity, attempt_stream),
+                )
                 journal = p / "journal"
                 journal.write_bytes(header)
                 journal.chmod(0o600)
@@ -3071,6 +3080,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 secret.chmod(0o600)
                 (p / "manifest.json").write_text(json.dumps({
                     "installation": identity[0], "generation": identity[1],
+                    "attempt_stream": attempt_stream,
                     "listen_port": 15432, "upstream_ip": target, "upstream_port": 5432,
                     "source_ip": source, "capacity": capacity, "journal_device": inode.st_dev,
                     "journal_inode": inode.st_ino, "lifetime_seconds": 30,

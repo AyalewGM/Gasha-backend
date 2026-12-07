@@ -1302,6 +1302,9 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
             pinned = AdmissionManifest.parse(json.dumps({
                 "installation": identity[0],
                 "generation": identity[1],
+                # This legacy privilege test opens a pinned session but does
+                # not activate a v1 stream or dispatch physical attempts.
+                "attempt_stream": str(uuid4()),
                 "listen_port": 15432,
                 "upstream_ip": "192.0.2.1",
                 "upstream_port": 5432,
@@ -1320,7 +1323,7 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
                 "witness_login": gateway,
                 "witness_ca_sha256": sha256(ca).hexdigest(),
             }).encode())
-            with connect_witness(pinned, ca, password.encode()) as witness:
+            with connect_witness(pinned, ca, password.encode()) as (witness, _):
                 witness.check(header, 0)
                 with pytest.raises(ValueError, match="witness mismatch"):
                     witness.check(header.replace(b" 2\n", b" 3\n"), 0)
@@ -1330,7 +1333,7 @@ def test_witness_provisioning_is_atomic_and_restricted(monkeypatch):
             ):
                 pytest.fail("unexpected witness connection")
             with (
-                connect_witness(replace(pinned, witness_login=peer), ca, password.encode()) as peer_witness,
+                connect_witness(replace(pinned, witness_login=peer), ca, password.encode()) as (peer_witness, _),
                 pytest.raises(psycopg.errors.InsufficientPrivilege),
             ):
                 peer_witness.check(header, 0)
