@@ -638,18 +638,21 @@ else:
     ]
     if mode == "blocked-io":
         parent, child = socket.socketpair()
-        with parent, child:
-            with subprocess.Popen(
+        with (
+            parent,
+            child,
+            subprocess.Popen(
                 [*args, str(child.fileno())], pass_fds=(child.fileno(),),
-            ) as gateway:
-                try:
-                    child.close()
-                    parent.settimeout(5)
-                    assert parent.recv(5) == b"ready"
-                    assert parent.recv(1) == b""
-                    assert gateway.wait(timeout=5) == -signal.SIGALRM
-                finally:
-                    if gateway.poll() is None:
-                        gateway.kill()
+            ) as gateway,
+        ):
+            try:
+                child.close()
+                parent.settimeout(5)
+                assert parent.recv(5) == b"ready"
+                assert parent.recv(1) == b""
+                assert gateway.wait(timeout=5) == -signal.SIGALRM
+            finally:
+                if gateway.poll() is None:
+                    gateway.kill()
     else:
         subprocess.run(args, check=True, timeout=5)
