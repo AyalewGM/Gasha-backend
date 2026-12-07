@@ -2872,11 +2872,84 @@ def _exercise_concurrent_terminal_outcomes(
         release_abort.unlink(missing_ok=True)
 
 
+def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
+    """Hold the real append transaction at a deferred server-side commit barrier."""
+    # Disposable witness only: no production trigger or writer monkeypatch.
+    # PostgreSQL's default does not poll for client disconnect during a query.
+    assert observer.execute("SHOW client_connection_check_interval").fetchone() == ("0",)
+    observer.execute("""
+        CREATE FUNCTION gasha_physical_witness.test_late_event_commit()
+        RETURNS trigger LANGUAGE plpgsql AS $
+        BEGIN
+            PERFORM pg_catalog.pg_advisory_xact_lock(470200);
+            RETURN NEW;
+        END;
+        $
+    """)
+    observer.execute("""
+        CREATE CONSTRAINT TRIGGER test_late_event_commit
+        AFTER INSERT ON gasha_physical_witness.attempt_events_v1
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.phase = 'accepted')
+        EXECUTE FUNCTION gasha_physical_witness.test_late_event_commit()
+    """)
+
+    def events():
+        return observer.execute(
+            "SELECT * FROM gasha_physical_witness.attempt_events_v1 ORDER BY sequence"
+        ).fetchall()
+
+    def blocked():
+        return observer.execute(
+            "SELECT count(*) FROM pg_locks WHERE pid=%s "
+            "AND locktype='advisory' AND NOT granted", (owner_pid,),
+        ).fetchone() == (1,)
+
+    observer.execute("SELECT pg_advisory_lock(470200)")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+            pending.connect(str(p / "socket" / ".s.PGSQL.15432"))
+            while not blocked():
+                assert monotonic() < started + 3, "append did not reach deferred commit"
+                assert gate.poll() is None
+                sleep(0.02)
+            # The actual event insert remains invisible to the independent observer.
+            assert events() == prefix
+            assert gate.wait(timeout=8) == -signal.SIGALRM
+            assert monotonic() < started + 8
+            pending.settimeout(1)
+            assert pending.recv(1) == b""
+            # Do not terminate the server backend. It must still own the
+            # uncommitted transaction after the client process is gone.
+            assert blocked()
+            assert events() == prefix
+    finally:
+        assert observer.execute("SELECT pg_advisory_unlock(470200)").fetchone() == (True,)
+
+    # Release only after client authority has expired. Require the actual
+    # server-side commit and natural backend retirement, not an injected row.
+    while observer.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (owner_pid,),
+    ).fetchone() != (0,):
+        assert monotonic() < started + 12, "late-commit witness did not retire"
+        sleep(0.05)
+    committed = events()
+    assert len(committed) == len(prefix) + 1 and committed[:-1] == prefix
+    assert committed[-1][2:10] == (
+        prefix[-1][2] + 1, max(row[3] for row in prefix) + 1,
+        os.getpid(), os.getuid(), os.getgid(), "accepted", None, None,
+    )
+    assert committed[-1][10:13] == prefix[-1][10:13]
+    assert committed[-1][11] == owner_pid
+    assert committed[-1][13] != prefix[-1][13]
+    return committed
+
+
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
              "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
              "restricted-owner-stalled-probe", "restricted-owner-stalled-append",
-             "restricted-owner-committed-ack-lost",
+             "restricted-owner-committed-ack-lost", "restricted-owner-late-commit",
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
@@ -3401,8 +3474,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                              (1, sha256(state).hexdigest())]
                             if mode in ("restricted-owner-idle-loss", "restricted-owner-stalled-probe",
                                         "restricted-owner-stalled-append",
-                                        "restricted-owner-committed-ack-lost"):
+                                        "restricted-owner-committed-ack-lost",
+                                        "restricted-owner-late-commit"):
                                 lost_ack = mode == "restricted-owner-committed-ack-lost"
+                                late_commit = mode == "restricted-owner-late-commit"
                                 # No new peer, relay traffic or terminal observation
                                 # stimulates detection. Keep the actual upstream
                                 # PostgreSQL session open until after it is retired.
@@ -3430,6 +3505,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                         "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
                                     ).fetchone() == (True,)
                                     assert gate.wait(timeout=10) != 0
+                                elif late_commit:
+                                    prefix = _exercise_late_event_commit(
+                                        p, gate, observer, owner_pid, prefix, started,
+                                    )
                                 else:
                                     # Keep the first genuine upstream session
                                     # idle while the owner blocks in PostgreSQL.
@@ -3482,7 +3561,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     sleep(0.05)
                                 assert monotonic() < deadline
                                 assert worker.poll() is None
-                                if lost_ack:
+                                if lost_ack or late_commit:
                                     # No pg_terminate_backend: observe natural retirement
                                     # of the actual writer after the finite fixture query.
                                     while observer.execute(
@@ -3493,7 +3572,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                         sleep(0.05)
                                     endpoint = p / "socket" / ".s.PGSQL.15432"
                                     endpoint.unlink(missing_ok=True)
-                                    (p / "hold-committed-event-ack").unlink()
+                                    if lost_ack:
+                                        (p / "hold-committed-event-ack").unlink()
                                     for _ in range(2):
                                         result = subprocess.run(
                                             command, env=env, text=True, capture_output=True,
