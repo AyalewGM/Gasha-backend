@@ -3567,6 +3567,45 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     "SELECT * FROM gasha_physical_witness.reservations "
                                     "ORDER BY reservation_count"
                                 ).fetchall()
+                                # Independently bind the live upstream session to the exact
+                                # committed reservation and capture untouched effect/lease state.
+                                # This is fixture evidence, not a production retirement certificate.
+                                reserved = [row for row in prefix if row[7] == "reserved"]
+                                assert len(reserved) == 1
+                                assert tuple(map(str, reserved[0][:2])) == identity
+                                assert reserved[0][8:10] == (1, port)
+                                assert state == header + f"{port}\n".encode()
+                                incarnation = upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone()
+                                session = upstream.execute(
+                                    "SELECT pid, backend_start, datname, usename, "
+                                    "host(client_addr), client_port, backend_type "
+                                    "FROM pg_stat_activity "
+                                    "WHERE client_addr = %s::inet AND client_port = %s",
+                                    (source, port),
+                                ).fetchall()
+                                assert len(session) == 1 and session[0][1] is not None
+                                assert session[0][0] == pid
+                                assert session[0][2:] == (
+                                    upstream.info.dbname, worker_login, source, port, "client backend",
+                                )
+
+                                def recovery_effects():
+                                    with intents.alerts.connect(outbox) as check:
+                                        return [
+                                            check.execute(sql.SQL(
+                                                "SELECT to_jsonb(t) AS row FROM {} t "
+                                                "ORDER BY to_jsonb(t)::text"
+                                            ).format(sql.Identifier(table))).fetchall()
+                                            for table in (
+                                                "shadow_alert_delivery", "shadow_delivery_receipts",
+                                                "security_audit_events", "evaluation_alerts",
+                                                "analyst_case_events",
+                                            )
+                                        ]
+
+                                original_effects = recovery_effects()
                                 # Normal idle control spans multiple probe periods.
                                 sleep(1.2)
                                 assert gate.poll() is None and worker.poll() is None
@@ -3640,6 +3679,17 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     sleep(0.05)
                                 assert monotonic() < deadline
                                 assert worker.poll() is None
+                                # Reject PID reuse, a surviving/replacement route or a postmaster
+                                # change: PID absence alone is not a retirement observation.
+                                assert upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone() == incarnation
+                                assert upstream.execute(
+                                    "SELECT pid, backend_start FROM pg_stat_activity "
+                                    "WHERE pid = %s OR (client_addr = %s::inet AND client_port = %s) "
+                                    "OR usename = %s",
+                                    (pid, source, port, worker_login),
+                                ).fetchall() == []
                                 if lost_ack or late_commit:
                                     # No pg_terminate_backend: observe natural retirement
                                     # of the actual writer after the finite fixture query.
@@ -3672,6 +3722,30 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     "SELECT * FROM gasha_physical_witness.reservations "
                                     "ORDER BY reservation_count"
                                 ).fetchall() == reservation_prefix
+                                if late_commit:
+                                    # The committed quarantine identifies the same reservation
+                                    # prefix and final event stream; unresolved attempts stay
+                                    # unresolved even though the observed upstream session retired.
+                                    quarantine = observer.execute(
+                                        "SELECT event_sequence, reservation_count, journal_sha256, "
+                                        "unresolved_attempts FROM "
+                                        "gasha_physical_witness.attempt_quarantine_v1 "
+                                        "WHERE installation = %s AND generation = %s", identity,
+                                    ).fetchone()
+                                    assert quarantine == (
+                                        prefix[-1][2], 1, sha256(state).hexdigest(),
+                                        2 if mode == "restricted-owner-late-commit" else 1,
+                                    )
+                                assert recovery_effects() == original_effects
+                                assert upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone() == incarnation
+                                assert upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity "
+                                    "WHERE pid = %s OR (client_addr = %s::inet AND client_port = %s) "
+                                    "OR usename = %s",
+                                    (pid, source, port, worker_login),
+                                ).fetchone() == (0,)
                                 with intents.alerts.connect(outbox) as check:
                                     before = intents.count(check, "shadow_alert_delivery")
                                 intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
