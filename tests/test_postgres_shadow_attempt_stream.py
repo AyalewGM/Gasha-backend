@@ -1,5 +1,7 @@
 """Disposable PostgreSQL tests for the additive v1 witness stream migration."""
 import os
+import socket
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -291,6 +293,128 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
             ).fetchone() == (1,)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 admin.execute("DELETE FROM gasha_physical_witness.attempt_events_v1")
+        finally:
+            if installed:
+                admin.execute("DROP SCHEMA gasha_physical_witness CASCADE")
+            for login in created:
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+def test_attempt_owner_backend_termination_closes_live_relay(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+    from shadow_attempt_writer import AttemptStreamWriter
+    from shadow_physical_admission import _AttemptEvents
+
+    writer, provisioner = ("attempt_" + uuid4().hex[:16] for _ in range(2))
+    password = uuid4().hex
+    identity = (str(uuid4()), str(uuid4()))
+    stream = str(uuid4())
+
+    def connect(login):
+        params = conninfo_to_dict(DSN)
+        params.update(user=login, password=password)
+        return psycopg.connect(**params, autocommit=True)
+
+    with psycopg.connect(DSN, autocommit=True) as admin, ExitStack() as sockets:
+        assert admin.execute("SELECT to_regnamespace(%s)", (SCHEMA,)).fetchone() == (None,)
+        target = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        target.bind(("127.0.0.1", 0))
+        target.listen(1)
+        target.settimeout(5)
+        target_port = target.getsockname()[1]
+        upstream = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        upstream.bind(("127.0.0.1", 0))
+        port = upstream.getsockname()[1]
+        client, worker = socket.socketpair()
+        sockets.enter_context(client)
+        sockets.enter_context(worker)
+        worker.settimeout(5)
+        header = (
+            f"v3 {identity[0]} {identity[1]} 127.0.0.1 {target_port} 127.0.0.1 2\n"
+        ).encode()
+        digest = sha256(header + f"{port}\n".encode()).hexdigest()
+        created = []
+        installed = False
+        try:
+            for login in (writer, provisioner):
+                admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(login), sql.Literal(password),
+                ))
+                created.append(login)
+            admin.execute((ROOT / "db/shadow_physical_admission_witness.sql").read_text())
+            installed = True
+            admin.execute((ROOT / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
+            for login in created:
+                admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                    sql.Identifier(login),
+                ))
+            for signature, login in (
+                ("provision(name,uuid,uuid,integer,inet,integer,inet)", provisioner),
+                ("claim_attempt_stream_v1(uuid,uuid,uuid)", writer),
+                ("append_attempt_v1(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer)",
+                 writer),
+                ("append(uuid,uuid,integer,text,text)", writer),
+            ):
+                admin.execute(sql.SQL(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.{} TO {}"
+                ).format(sql.SQL(signature), sql.Identifier(login)))
+            with connect(provisioner) as owner:
+                assert owner.execute(
+                    "SELECT gasha_physical_witness.provision(%s,%s,%s,2,'127.0.0.1',%s,'127.0.0.1')",
+                    (writer, *identity, target_port),
+                ).fetchone() == (sha256(header).hexdigest(),)
+            admin.execute(
+                "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                (*identity, stream),
+            )
+            peer = (123, 1000, 1000)
+            with connect(writer) as db:
+                boundary = AttemptStreamWriter(db, *identity, stream)
+                boundary.claim_pristine()
+                events = _AttemptEvents(boundary)
+                with pytest.raises((RuntimeError, psycopg.OperationalError)) as failure, events:
+                    attempt = events.accept(peer)
+                    events.emit(attempt, peer, "reserve-started", 1, port)
+                    assert db.execute(
+                        "SELECT gasha_physical_witness.append(%s,%s,0,%s,%s)",
+                        (*identity, sha256(header).hexdigest(), digest),
+                    ).fetchone() == (1,)
+                    events.emit(attempt, peer, "reserved", 1, port)
+                    events.dispatch(client, upstream, target.getsockname(), 60, attempt, peer, 1, port)
+                    remote, _ = target.accept()
+                    sockets.enter_context(remote)
+                    remote.settimeout(5)
+                    worker.sendall(b"fixture")
+                    assert remote.recv(7) == b"fixture"
+                    assert admin.execute(
+                        "SELECT pg_terminate_backend(%s, 5000)", (db.info.backend_pid,),
+                    ).fetchone() == (True,)
+                    events.accept(peer)
+                if isinstance(failure.value, RuntimeError):
+                    assert "idle autocommit" in str(failure.value)
+                assert remote.recv(1) == worker.recv(1) == b""
+                assert not events.relays[attempt][2].is_alive()
+                with pytest.raises(RuntimeError, match="owner stopped"):
+                    events.drain()
+                with pytest.raises(RuntimeError, match="quarantined"):
+                    boundary.append_event(4, 2, *peer, "accepted")
+            assert admin.execute(
+                "SELECT sequence, phase FROM gasha_physical_witness.attempt_events_v1 ORDER BY sequence"
+            ).fetchall() == [(1, "accepted"), (2, "reserve-started"), (3, "reserved")]
+            assert admin.execute(
+                "SELECT reservation_count, journal_sha256 FROM gasha_physical_witness.reservations "
+                "ORDER BY reservation_count"
+            ).fetchall() == [(0, sha256(header).hexdigest()), (1, digest)]
+            assert admin.execute(
+                "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+            ).fetchone() == (1,)
+            with connect(writer) as replacement, pytest.raises(
+                psycopg.errors.InvalidParameterValue, match="not pristine or already claimed",
+            ):
+                AttemptStreamWriter(replacement, *identity, stream).claim_pristine()
         finally:
             if installed:
                 admin.execute("DROP SCHEMA gasha_physical_witness CASCADE")
