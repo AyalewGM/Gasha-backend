@@ -481,6 +481,19 @@ run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
                      (p / "witness.password").read_bytes()) as (w, attempt_writer):
     original_append = w.append
+    late_mode = p / "late-commit-mode"
+    if late_mode.exists():
+        # Disposable fault injection only. Keep the production 3s timeouts
+        # intact for the normal control, then test loss of that protection.
+        if late_mode.read_text() == "fault":
+            attempt_writer._db.execute("SET statement_timeout = 0")
+            attempt_writer._db.execute("SET lock_timeout = 0")
+        (p / "late-commit-settings").write_text(json.dumps([
+            attempt_writer._db.info.backend_pid,
+            attempt_writer._db.execute("SHOW statement_timeout").fetchone()[0],
+            attempt_writer._db.execute("SHOW lock_timeout").fetchone()[0],
+            attempt_writer._db.execute("SHOW client_connection_check_interval").fetchone()[0],
+        ]))
 
     def traced_append(state, reservation, count):
         port = int(reservation)
@@ -2872,11 +2885,14 @@ def _exercise_concurrent_terminal_outcomes(
         release_abort.unlink(missing_ok=True)
 
 
-def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
+def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started, *, fault):
     """Hold the real append transaction at a deferred server-side commit barrier."""
+    # Verify effective settings on the actual writer session, not the observer.
+    settings = json.loads((p / "late-commit-settings").read_text())
+    expected = "0" if fault else "3s"
+    assert settings == [owner_pid, expected, expected, "0"], settings
     # Disposable witness only: no production trigger or writer monkeypatch.
     # PostgreSQL's default does not poll for client disconnect during a query.
-    assert observer.execute("SHOW client_connection_check_interval").fetchone() == ("0",)
     observer.execute("""
         CREATE FUNCTION gasha_physical_witness.test_late_event_commit()
         RETURNS trigger LANGUAGE plpgsql AS $late_commit$
@@ -2915,13 +2931,35 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
                 sleep(0.02)
             # The actual event insert remains invisible to the independent observer.
             assert events() == prefix
-            assert gate.wait(timeout=8) == -signal.SIGALRM
+            activity = observer.execute(
+                "SELECT state, wait_event_type, wait_event, backend_xid IS NOT NULL "
+                "FROM pg_stat_activity WHERE pid=%s", (owner_pid,),
+            ).fetchone()
+            assert activity == ("active", "Lock", "advisory", True), (owner_pid, activity)
+            status = gate.wait(timeout=8)
+            stderr = gate.stderr.read()
+            if fault:
+                assert status == -signal.SIGALRM, (owner_pid, settings, activity, status, stderr)
+            else:
+                # The real protected connection normally has shorter server
+                # timeouts than its kernel authority timer. Require a specific
+                # PostgreSQL cancellation, not merely an arbitrary exit code.
+                assert status == 1, (owner_pid, settings, activity, status, stderr)
+                assert (
+                    "psycopg.errors.QueryCanceled: canceling statement due to statement timeout"
+                    in stderr
+                    or "psycopg.errors.LockNotAvailable: canceling statement due to lock timeout"
+                    in stderr
+                ), (owner_pid, settings, activity, stderr)
             assert monotonic() < started + 8
             pending.settimeout(1)
             assert pending.recv(1) == b""
-            # Do not terminate the server backend. It must still own the
-            # uncommitted transaction after the client process is gone.
-            assert blocked()
+            if fault:
+                # Do not terminate the server backend. It must still own the
+                # uncommitted transaction after the client process is gone.
+                assert blocked(), (owner_pid, settings, activity, stderr)
+            else:
+                assert not blocked()
             assert events() == prefix
     finally:
         assert observer.execute("SELECT pg_advisory_unlock(470200)").fetchone() == (True,)
@@ -2934,6 +2972,9 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
         assert monotonic() < started + 12, "late-commit witness did not retire"
         sleep(0.05)
     committed = events()
+    if not fault:
+        assert committed == prefix, (owner_pid, settings, activity, stderr)
+        return committed
     assert len(committed) == len(prefix) + 1 and committed[:-1] == prefix
     assert committed[-1][2:10] == (
         prefix[-1][2] + 1, max(row[3] for row in prefix) + 1,
@@ -2950,7 +2991,7 @@ def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started):
              "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
              "restricted-owner-stalled-probe", "restricted-owner-stalled-append",
              "restricted-owner-committed-ack-lost", "restricted-owner-late-commit",
-             "restricted-concurrent-reserved-abort",
+             "restricted-owner-commit-timeout", "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
              "restricted-legacy-journal-crash", "restricted-legacy-journal-crash-nonexhausted",
@@ -3389,6 +3430,10 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 before[0] + 1, *before[1:],
                             ]
                         return
+                    if mode in ("restricted-owner-late-commit", "restricted-owner-commit-timeout"):
+                        (p / "late-commit-mode").write_text(
+                            "fault" if mode == "restricted-owner-late-commit" else "default"
+                        )
                     with _process(command, env) as gate:
                         assert _line(gate) == str(p / "socket" / ".s.PGSQL.15432")
                         if not legacy_diagnostic:
@@ -3475,9 +3520,12 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             if mode in ("restricted-owner-idle-loss", "restricted-owner-stalled-probe",
                                         "restricted-owner-stalled-append",
                                         "restricted-owner-committed-ack-lost",
-                                        "restricted-owner-late-commit"):
+                                        "restricted-owner-late-commit",
+                                        "restricted-owner-commit-timeout"):
                                 lost_ack = mode == "restricted-owner-committed-ack-lost"
-                                late_commit = mode == "restricted-owner-late-commit"
+                                late_commit = mode in (
+                                    "restricted-owner-late-commit", "restricted-owner-commit-timeout",
+                                )
                                 # No new peer, relay traffic or terminal observation
                                 # stimulates detection. Keep the actual upstream
                                 # PostgreSQL session open until after it is retired.
@@ -3508,6 +3556,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 elif late_commit:
                                     prefix = _exercise_late_event_commit(
                                         p, gate, observer, owner_pid, prefix, started,
+                                        fault=mode == "restricted-owner-late-commit",
                                     )
                                 else:
                                     # Keep the first genuine upstream session
@@ -3574,6 +3623,8 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     endpoint.unlink(missing_ok=True)
                                     if lost_ack:
                                         (p / "hold-committed-event-ack").unlink()
+                                    if late_commit:
+                                        (p / "late-commit-mode").unlink()
                                     for _ in range(2):
                                         result = subprocess.run(
                                             command, env=env, text=True, capture_output=True,
