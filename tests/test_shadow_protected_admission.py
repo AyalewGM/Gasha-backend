@@ -501,3 +501,56 @@ def test_attempt_events_failed_accept_does_not_advance(protected):
     with pytest.raises(RuntimeError, match="ambiguous witness"):
         events.accept((123, 1002, 1003))
     assert events.sequence == events.attempt == 0
+
+
+def test_owner_failure_closes_live_relay_without_terminal_write(protected):
+    import shadow_physical_admission as admission
+
+    records = []
+
+    class Writer:
+        def append_event(self, *args):
+            if args[1] == 2:
+                raise RuntimeError("witness owner lost")
+            records.append(args)
+
+    events = admission._AttemptEvents(Writer())
+    peer = (123, 1002, 1003)
+    gateway_client, worker = socket.socketpair()
+    with (
+        gateway_client, worker,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as target,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream,
+    ):
+        target.bind(("127.0.0.1", 0))
+        target.listen(1)
+        target.settimeout(5)
+        upstream.bind(("127.0.0.1", 0))
+        port = upstream.getsockname()[1]
+        worker.settimeout(5)
+        with pytest.raises(RuntimeError, match="witness owner lost"), events:
+            attempt = events.accept(peer)
+            events.emit(attempt, peer, "reserve-started", 1, port)
+            events.emit(attempt, peer, "reserved", 1, port)
+            events.dispatch(
+                gateway_client, upstream, target.getsockname(), 60,
+                attempt, peer, 1, port,
+            )
+            remote, _ = target.accept()
+            remote.settimeout(5)
+            worker.sendall(b"fixture")
+            assert remote.recv(7) == b"fixture"
+            events.accept(peer)
+        with remote:
+            assert remote.recv(1) == b""
+            assert worker.recv(1) == b""
+        assert gateway_client.fileno() == upstream.fileno() == -1
+        assert not events.relays[attempt][2].is_alive()
+        assert [row[5] for row in records] == ["accepted", "reserve-started", "reserved"]
+        with pytest.raises(RuntimeError, match="owner stopped"):
+            events.drain()
+        with pytest.raises(RuntimeError, match="dispatch denied"):
+            events.dispatch(
+                gateway_client, upstream, target.getsockname(), 60, 2, peer, 2, port,
+            )
+        assert len(records) == 3
