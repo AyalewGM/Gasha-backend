@@ -530,6 +530,12 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
         if (p / "stall-owner-append").exists():
             stalled_witness_call()
         original_event(*args)
+        if (p / "hold-committed-event-ack").exists():
+            # Test-only: the real autocommit write has completed, but the
+            # admission owner has not received its writer-level acknowledgement.
+            # A finite independent query lets the server retire without a kill.
+            attempt_writer._db.execute("SET statement_timeout = 0")
+            attempt_writer._db.execute("SELECT pg_sleep(7)")
 
     attempt_writer.check_owner = traced_probe
     attempt_writer.append_event = traced_event
@@ -2870,6 +2876,7 @@ def _exercise_concurrent_terminal_outcomes(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
              "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
              "restricted-owner-stalled-probe", "restricted-owner-stalled-append",
+             "restricted-owner-committed-ack-lost",
              "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
@@ -3393,7 +3400,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                             ).fetchall() == [(0, sha256(header).hexdigest()),
                                              (1, sha256(state).hexdigest())]
                             if mode in ("restricted-owner-idle-loss", "restricted-owner-stalled-probe",
-                                        "restricted-owner-stalled-append"):
+                                        "restricted-owner-stalled-append",
+                                        "restricted-owner-committed-ack-lost"):
+                                lost_ack = mode == "restricted-owner-committed-ack-lost"
                                 # No new peer, relay traffic or terminal observation
                                 # stimulates detection. Keep the actual upstream
                                 # PostgreSQL session open until after it is retired.
@@ -3429,7 +3438,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                         if mode == "restricted-owner-stalled-probe":
                                             (p / "stall-owner-probe").touch()
                                         else:
-                                            (p / "stall-owner-append").touch()
+                                            marker = ("hold-committed-event-ack" if lost_ack
+                                                      else "stall-owner-append")
+                                            (p / marker).touch()
                                             pending.connect(str(p / "socket" / ".s.PGSQL.15432"))
                                         while observer.execute(
                                             "SELECT wait_event FROM pg_stat_activity WHERE pid=%s",
@@ -3438,16 +3449,31 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                             assert monotonic() < started + 3, "witness did not stall"
                                             assert gate.poll() is None
                                             sleep(0.02)
+                                        if lost_ack:
+                                            committed = observer.execute(
+                                                "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                                "ORDER BY sequence"
+                                            ).fetchall()
+                                            assert committed[:-1] == prefix
+                                            assert len(committed) == len(prefix) + 1
+                                            assert committed[-1][2:10] == (
+                                                prefix[-1][2] + 1,
+                                                max(row[3] for row in prefix) + 1,
+                                                os.getpid(), os.getuid(), os.getgid(),
+                                                "accepted", None, None,
+                                            )
+                                            prefix = committed
                                         assert gate.wait(timeout=8) == -signal.SIGALRM
                                         assert monotonic() < started + 8
-                                        if mode == "restricted-owner-stalled-append":
+                                        if mode == "restricted-owner-stalled-append" or lost_ack:
                                             pending.settimeout(1)
                                             assert pending.recv(1) == b""
                                     # The blocked database statement may outlive
                                     # the gateway socket; fixture-only cleanup.
-                                    observer.execute(
-                                        "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
-                                    )
+                                    if not lost_ack:
+                                        observer.execute(
+                                            "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                        )
                                 deadline = started + 10
                                 while upstream.execute(
                                     "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
@@ -3456,6 +3482,26 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                     sleep(0.05)
                                 assert monotonic() < deadline
                                 assert worker.poll() is None
+                                if lost_ack:
+                                    # No pg_terminate_backend: observe natural retirement
+                                    # of the actual writer after the finite fixture query.
+                                    while observer.execute(
+                                        "SELECT count(*) FROM pg_stat_activity WHERE pid=%s",
+                                        (owner_pid,),
+                                    ).fetchone() != (0,):
+                                        assert monotonic() < started + 12, "witness did not retire"
+                                        sleep(0.05)
+                                    endpoint = p / "socket" / ".s.PGSQL.15432"
+                                    endpoint.unlink(missing_ok=True)
+                                    (p / "hold-committed-event-ack").unlink()
+                                    for _ in range(2):
+                                        result = subprocess.run(
+                                            command, env=env, text=True, capture_output=True,
+                                            timeout=10, check=False,
+                                        )
+                                        assert result.returncode != 0 and not result.stdout
+                                        assert "v1 restart with historical reservations is not authorized" in result.stderr
+                                        assert not endpoint.exists()
                                 assert journal.read_bytes() == state
                                 assert observer.execute(
                                     "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
