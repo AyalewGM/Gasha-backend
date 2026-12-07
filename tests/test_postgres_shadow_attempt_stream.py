@@ -13,7 +13,10 @@ SCHEMA = "gasha_physical_witness"
 APPEND = f"SELECT {SCHEMA}.append_attempt_v1(" + ",".join(["%s"] * 11) + ")"
 
 
-def test_attempt_stream_v1_authenticated_append_and_restart():
+def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from shadow_attempt_writer import AttemptStreamWriter
+
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
@@ -129,7 +132,24 @@ def test_attempt_stream_v1_authenticated_append_and_restart():
                     append(db, 2, 1, "accepted")
                 with db.transaction(force_rollback=True):
                     assert append(db, 1, 1, "accepted") == (1,)
-                assert append(db, 1, 1, "accepted") == (1,)
+                # Even an autocommit session can enter an explicit transaction.
+                # Do not permit a function result to authorize physical progress
+                # before COMMIT or allow a later change to synchronous_commit.
+                blocked = AttemptStreamWriter(db, *identity, stream)
+                with db.transaction(force_rollback=True):
+                    with pytest.raises(RuntimeError, match="idle autocommit"):
+                        blocked.append_event(1, 1, 123, 1000, 1000, "accepted")
+                    db.execute("SET LOCAL synchronous_commit = off")
+                with pytest.raises(RuntimeError, match="quarantined"):
+                    blocked.append_event(1, 1, 123, 1000, 1000, "accepted")
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                ).fetchone() == (0,)
+                writer_boundary = AttemptStreamWriter(db, *identity, stream)
+                writer_boundary.append_event(1, 1, 123, 1000, 1000, "accepted")
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                ).fetchone() == (1,)
                 with pytest.raises(psycopg.errors.InvalidParameterValue):
                     append(db, 2, 1, "cancelled-before-reservation", pid=124)
                 assert append(db, 2, 1, "cancelled-before-reservation") == (2,)
