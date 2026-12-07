@@ -24,6 +24,7 @@ import socket
 import stat
 import struct
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Thread
 from time import monotonic
 from uuid import UUID
@@ -131,17 +132,24 @@ def _verify_path(path: Path, info: os.stat_result) -> None:
         raise ValueError("physical admission journal identity changed")
 
 
-def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
+def _peer_identity(client: socket.socket) -> tuple[int, int, int] | None:
     """Linux supplies the connecting process credentials, never client bytes."""
     if client.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
-        return False
+        return None
     try:
-        pid, uid, _gid = struct.unpack(
+        pid, uid, gid = struct.unpack(
             "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
         )
     except OSError:
-        return False
-    return pid > 0 and uid == worker_uid
+        return None
+    if pid <= 0 or uid > 2**32 - 2 or gid > 2**32 - 2:
+        return None
+    return pid, uid, gid
+
+
+def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
+    peer = _peer_identity(client)
+    return peer is not None and peer[1] == worker_uid
 
 
 def _peer_disconnected(client: socket.socket) -> bool:
@@ -157,11 +165,51 @@ def _peer_disconnected(client: socket.socket) -> bool:
     return any(events & terminal for _, events in poller.poll(0))
 
 
+class _AttemptEvents:
+    """Serialize witness writes on the admission owner, never relay threads.
+
+    Fresh-generation candidate only. A relay termination is not upstream
+    retirement proof. Lost process/queue state must never be reconstructed.
+    """
+
+    def __init__(self, writer):
+        self.writer = writer
+        self.sequence = 0
+        self.attempt = 0
+        self.terminals = SimpleQueue()
+
+    def emit(self, attempt, peer, phase, reservation=None, port=None):
+        sequence = self.sequence + 1
+        self.writer.append_event(sequence, attempt, *peer, phase, reservation, port)
+        self.sequence = sequence
+
+    def accept(self, peer):
+        attempt = self.attempt + 1
+        self.emit(attempt, peer, "accepted")
+        self.attempt = attempt
+        return attempt
+
+    def serve(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
+        try:
+            _serve(client, upstream, target, lifetime)
+        finally:
+            # Only the owner consumes this observation and commits the event.
+            self.terminals.put((attempt, peer, reservation, port))
+
+    def drain(self):
+        while True:
+            try:
+                attempt, peer, reservation, port = self.terminals.get_nowait()
+            except Empty:
+                return
+            self.emit(attempt, peer, "reserved-then-terminated", reservation, port)
+
+
 def run(
     listen: tuple[str, int] | str, target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
     journal_device: int, journal_inode: int, source_ip: str, lifetime: int = 60,
-    *, witness=None, worker_uid: int | None = None,
+    *, witness=None, worker_uid: int | None = None, attempt_writer=None,
 ) -> None:
     # The TCP mode exists only for the diagnostic harness. Protected mode
     # has no TCP fallback and requires both a witness and a kernel peer UID.
@@ -176,6 +224,9 @@ def run(
         if worker_uid is not None:
             raise ValueError("TCP admission cannot authenticate local peers")
         family = socket.AF_INET
+    if attempt_writer is not None and family != socket.AF_UNIX:
+        raise ValueError("attempt witness requires protected Unix admission")
+    events = _AttemptEvents(attempt_writer) if attempt_writer is not None else None
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
@@ -198,6 +249,8 @@ def run(
         # Maximum valid header plus 32 decimal port records is below 512 bytes.
         state = journal.read(513)
         ports = _ports(state, header, capacity)
+        if events is not None and ports:
+            raise ValueError("v1 restart with historical reservations is not authorized")
         if witness is not None:
             witness.check(state, len(ports))
         with socket.socket(family, socket.SOCK_STREAM) as listener:
@@ -209,11 +262,27 @@ def run(
             listener.listen(64)
             print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
+                if events is not None:
+                    events.drain()
+                    if not select.select([listener], [], [], 0.1)[0]:
+                        continue
+                    events.drain()
                 client, _ = listener.accept()
-                if worker_uid is not None and not _peer_allowed(client, worker_uid):
-                    client.close()
-                    continue
                 try:
+                    peer = None
+                    attempt = None
+                    if events is not None:
+                        peer = _peer_identity(client)
+                        if peer is None:
+                            raise ValueError("unattributable physical peer")
+                        attempt = events.accept(peer)
+                        if peer[1] != worker_uid:
+                            events.emit(attempt, peer, "denied-before-admission")
+                            client.close()
+                            continue
+                    elif worker_uid is not None and not _peer_allowed(client, worker_uid):
+                        client.close()
+                        continue
                     _verify_path(journal_path, info)
                     journal.seek(0)
                     if journal.read(513) != state:
@@ -223,9 +292,13 @@ def run(
                     if worker_uid is not None and _peer_disconnected(client):
                         # No upstream socket or durable reservation exists yet.
                         # This is cancellation, never authority to reclaim a slot.
+                        if events is not None:
+                            events.emit(attempt, peer, "cancelled-before-reservation")
                         client.close()
                         continue
                     if len(ports) >= capacity:
+                        if events is not None:
+                            events.emit(attempt, peer, "denied-before-admission")
                         client.close()
                         continue
                     # Bind locally without sending an upstream SYN. Never use a
@@ -238,9 +311,14 @@ def run(
                         if port in ports:
                             # Reject just this attempt before connect; retain
                             # the prior reservation and keep the listener alive.
+                            if events is not None:
+                                events.emit(attempt, peer, "denied-before-admission")
                             client.close()
                             continue
                         record = f"{port}\n".encode("ascii")
+                        reservation = len(ports) + 1
+                        if events is not None:
+                            events.emit(attempt, peer, "reserve-started", reservation, port)
                         # Persist the exact route before any upstream connect.
                         if witness is not None:
                             witness.append(state, record, len(ports))
@@ -249,14 +327,24 @@ def run(
                         os.fsync(journal.fileno())
                         state += record
                         ports.add(port)
-                        Thread(
-                            target=_serve, args=(client, upstream, target, lifetime), daemon=True,
-                        ).start()
+                        if events is not None:
+                            events.emit(attempt, peer, "reserved", reservation, port)
+                            events.drain()
+                            Thread(
+                                target=events.serve,
+                                args=(client, upstream, target, lifetime,
+                                      attempt, peer, reservation, port),
+                                daemon=True,
+                            ).start()
+                        else:
+                            Thread(
+                                target=_serve, args=(client, upstream, target, lifetime), daemon=True,
+                            ).start()
                         transferred = True
                     finally:
                         if not transferred:
                             upstream.close()
-                except (OSError, RuntimeError, ValueError):
+                except BaseException:
                     client.close()
                     raise
 

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread, current_thread
 from uuid import uuid4
 
 import pytest
@@ -28,6 +29,7 @@ def manifest():
     return {
         "installation": str(uuid4()),
         "generation": str(uuid4()),
+        "attempt_stream": str(uuid4()),
         "listen_port": 15432,
         "upstream_ip": "192.0.2.1",
         "upstream_port": 5432,
@@ -73,6 +75,7 @@ def manifest():
         ("witness_ca_sha256", "0" * 63),
         ("installation", "not-a-uuid"),
         ("generation", None),
+        ("attempt_stream", "not-a-uuid"),
     ],
 )
 def test_manifest_rejects_invalid_route_or_identity(protected, manifest, field, value):
@@ -91,6 +94,7 @@ def test_manifest_is_exact_and_rejects_downgrade(protected, manifest):
         valid[:-1] + b', "witness": false}',
         valid[:-1] + b', "dsn": "host=other"}',
         json.dumps({k: v for k, v in manifest.items() if k != "witness_ip"}).encode(),
+        json.dumps({k: v for k, v in manifest.items() if k != "attempt_stream"}).encode(),
     ):
         with pytest.raises(ValueError):
             protected.AdmissionManifest.parse(malformed)
@@ -156,6 +160,7 @@ def test_main_requires_witness_and_exact_service_identity(
     }
     captured = []
     witness = object()
+    writer = object()
 
     @contextmanager
     def directory():
@@ -165,7 +170,7 @@ def test_main_requires_witness_and_exact_service_identity(
     def connect(config, ca, password):
         assert config == protected.AdmissionManifest.parse(data)
         assert ca == files["witness-ca.pem"] and password == files["witness-password"]
-        yield witness
+        yield witness, writer
 
     monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py"])
     monkeypatch.setattr(protected, "_configuration_directory", directory)
@@ -182,7 +187,9 @@ def test_main_requires_witness_and_exact_service_identity(
     protected.main()
     args, kwargs = captured.pop()
     assert args[:3] == ("/run/fixture/.s.PGSQL.15432", ("192.0.2.1", 5432), 2)
-    assert kwargs == {"witness": witness, "worker_uid": manifest["worker_uid"]}
+    assert kwargs == {
+        "witness": witness, "worker_uid": manifest["worker_uid"], "attempt_writer": writer,
+    }
 
     monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py", "--no-witness"])
     with pytest.raises(SystemExit, match="no arguments"):
@@ -409,3 +416,46 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 finally:
                     gateway.terminate()
                     gateway.wait(timeout=5)
+
+
+def test_attempt_events_commit_on_owner_and_preserve_peer(protected, monkeypatch):
+    import shadow_physical_admission as admission
+
+    records = []
+    owner = current_thread()
+
+    class Writer:
+        def append_event(self, *args):
+            assert current_thread() is owner
+            records.append(args)
+
+    events = admission._AttemptEvents(Writer())
+    peer = (123, 1002, 1003)
+    attempt = events.accept(peer)
+    events.emit(attempt, peer, "reserve-started", 1, 12345)
+    events.emit(attempt, peer, "reserved", 1, 12345)
+    monkeypatch.setattr(admission, "_serve", lambda *_args: None)
+    relay = Thread(target=events.serve, args=(None, None, None, 1, attempt, peer, 1, 12345))
+    relay.start()
+    relay.join()
+    assert len(records) == 3
+    events.drain()
+    assert records == [
+        (1, 1, *peer, "accepted", None, None),
+        (2, 1, *peer, "reserve-started", 1, 12345),
+        (3, 1, *peer, "reserved", 1, 12345),
+        (4, 1, *peer, "reserved-then-terminated", 1, 12345),
+    ]
+
+
+def test_attempt_events_failed_accept_does_not_advance(protected):
+    import shadow_physical_admission as admission
+
+    class Writer:
+        def append_event(self, *_args):
+            raise RuntimeError("ambiguous witness")
+
+    events = admission._AttemptEvents(Writer())
+    with pytest.raises(RuntimeError, match="ambiguous witness"):
+        events.accept((123, 1002, 1003))
+    assert events.sequence == events.attempt == 0

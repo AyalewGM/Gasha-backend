@@ -20,8 +20,10 @@ from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import UUID
 
 from shadow_admission_witness import ReservationWitness
+from shadow_attempt_writer import AttemptStreamWriter
 from shadow_physical_admission import _header, run
 
 _CONFIG = Path("/etc/gasha/shadow-admission")
@@ -102,6 +104,7 @@ def _address(value: str) -> IPv4Address:
 class AdmissionManifest:
     installation: str
     generation: str
+    attempt_stream: str
     listen_port: int
     upstream_ip: str
     upstream_port: int
@@ -142,8 +145,8 @@ class AdmissionManifest:
                 raise ValueError("invalid admission manifest numeric field")
         if manifest.worker_uid == manifest.service_uid:
             raise ValueError("worker and admission service identities must differ")
-        for value in (manifest.installation, manifest.generation):
-            if type(value) is not str:
+        for value in (manifest.installation, manifest.generation, manifest.attempt_stream):
+            if type(value) is not str or str(UUID(value)) != value:
                 raise ValueError("invalid admission manifest identity")
         routes = {
             _address(manifest.upstream_ip),
@@ -213,7 +216,11 @@ def connect_witness(manifest: AdmissionManifest, ca: bytes, password: bytes):
                 manifest.witness_ip, manifest.witness_port,
             ):
                 raise PermissionError("admission witness server or login mismatch")
-            yield ReservationWitness(db, manifest.installation, manifest.generation)
+            witness = ReservationWitness(db, manifest.installation, manifest.generation)
+            writer = AttemptStreamWriter(
+                db, manifest.installation, manifest.generation, manifest.attempt_stream,
+            )
+            yield witness, writer
 
 
 def _socket_directory_is_protected(fd: int, manifest: AdmissionManifest) -> None:
@@ -265,7 +272,7 @@ def main() -> None:
             ca = _read_protected(directory, "witness-ca.pem", 1024 * 1024)
             password = _read_protected(directory, "witness-password", 512, secret=True)
         listen = _listener_path(manifest)
-        with connect_witness(manifest, ca, password) as witness:
+        with connect_witness(manifest, ca, password) as (witness, writer):
             # run() verifies the exact journal inode/header and the committed
             # witness digest before opening its listener; no optional fallback.
             run(
@@ -274,6 +281,7 @@ def main() -> None:
                 manifest.capacity, _JOURNAL, manifest.installation, manifest.generation,
                 manifest.journal_device, manifest.journal_inode, manifest.source_ip,
                 manifest.lifetime_seconds, witness=witness, worker_uid=manifest.worker_uid,
+                attempt_writer=writer,
             )
     except Exception:  # noqa: BLE001 - top-level fail-closed diagnostic boundary
         # Even unexpected driver/runtime errors must not expose credentials or

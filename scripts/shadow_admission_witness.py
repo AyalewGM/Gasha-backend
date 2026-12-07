@@ -44,6 +44,9 @@ class ReservationWitness:
             (*self._identity, count, sha256(state).hexdigest(),
              sha256(state + record).hexdigest()),
         ).fetchone()
-        if row != (count + 1,):
+        if (
+            type(row) is not tuple or len(row) != 1
+            or type(row[0]) is not int or row[0] != count + 1
+        ):
             raise ValueError("physical admission witness append rejected")
         self.check(state + record, count + 1)
