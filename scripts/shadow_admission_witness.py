@@ -50,3 +50,17 @@ class ReservationWitness:
         ):
             raise ValueError("physical admission witness append rejected")
         self.check(state + record, count + 1)
+
+    def match_quarantine_journal(self, stream: str, state: bytes) -> None:
+        """Scoped observer consistency check, never release or restart authority."""
+        if not self._db.autocommit or self._db.info.transaction_status != 0:
+            raise ValueError("quarantine observer requires idle autocommit")
+        row = self._db.execute(
+            "SELECT gasha_physical_witness.match_attempt_quarantine_journal_v1(%s,%s,%s,%s)",
+            (*self._identity, stream, state),
+        ).fetchone()
+        if (
+            type(row) is not tuple or len(row) != 1 or row[0] is not True
+            or self._db.info.transaction_status != 0
+        ):
+            raise ValueError("quarantine journal match not confirmed")
