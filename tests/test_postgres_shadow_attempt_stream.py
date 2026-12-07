@@ -271,7 +271,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch):
                     append(db, 9, 3, "reserved", 2, 12346)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unowned attempt"):
                     reserve(db, 12346, previous=1)
-                assert latest(db) == (1, sha256(header + b"12345\\n").hexdigest())
+                assert latest(db) == (1, sha256(header + b"12345\n").hexdigest())
             with connect(writer) as db:
                 with pytest.raises(psycopg.errors.InvalidParameterValue, match="not pristine or already claimed"):
                     AttemptStreamWriter(db, *identity, stream).claim_pristine()
