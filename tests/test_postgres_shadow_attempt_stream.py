@@ -1122,6 +1122,49 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                         admin.execute(migration)
                     assert admin.execute(definition).fetchone() == old_definition
+            # An unsafe inherited guard must not be recorded as a trusted baseline.
+            for drift in (
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER immutable_retirement_observer"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ENABLE REPLICA TRIGGER immutable_retirement_observer"
+                ),
+                (
+                    "CREATE OR REPLACE FUNCTION gasha_physical_witness.reject_mutation() "
+                    "RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp "
+                    "AS $ BEGIN RETURN NULL; END; $"
+                ),
+                (
+                    "ALTER FUNCTION gasha_physical_witness.reject_mutation() "
+                    "SET search_path = public"
+                ),
+                (
+                    "CREATE TRIGGER unexpected_registration_guard BEFORE INSERT "
+                    "ON gasha_physical_witness.retirement_observers FOR EACH STATEMENT "
+                    "EXECUTE FUNCTION gasha_physical_witness.reject_mutation()"
+                ),
+                sql.SQL("GRANT CREATE ON SCHEMA gasha_physical_witness TO {}").format(
+                    provisioner_name,
+                ),
+                sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}"
+                ).format(owner_name, provisioner_name),
+            ):
+                with admin.transaction(force_rollback=True):
+                    admin.execute(drift)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                        admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        admin.execute(migration)
+                    assert admin.execute(definition).fetchone() == old_definition
+                    assert admin.execute(
+                        "SELECT to_regclass('gasha_physical_witness.registration_receipt_v2')"
+                    ).fetchone() == (None,)
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.retirement_observers"
+                    ).fetchall() == prior
             # Base + v1 has the named trigger, but no transactional v2 receipt.
             with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))

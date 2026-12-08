@@ -44,6 +44,51 @@ BEGIN
 END;
 $provenance$;
 
+-- A captured baseline must be canonical, not merely self-consistent. The
+-- inherited base mutation guard must reject every operation it handles.
+-- Reject drift rather than silently repairing potentially altered history.
+DO $canonical$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.oid = pg_catalog.to_regprocedure('gasha_physical_witness.reject_mutation()')
+          AND p.proowner = n.nspowner AND l.lanname = 'plpgsql'
+          AND p.prokind = 'f' AND p.pronargs = 0
+          AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype
+          AND p.provolatile = 'v' AND NOT p.prosecdef AND NOT p.proisstrict
+          AND NOT p.proleakproof
+          AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']::text[]
+          AND p.prosrc = $expected$
+BEGIN
+    RAISE EXCEPTION 'immutable physical admission witness' USING ERRCODE = '42501';
+END;
+$expected$
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid = 'gasha_physical_witness.retirement_observers'::regclass
+          AND t.tgname = 'immutable_retirement_observer'
+          AND t.tgfoid = pg_catalog.to_regprocedure('gasha_physical_witness.reject_mutation()')
+          AND NOT t.tgisinternal AND t.tgenabled = 'O'
+          -- BEFORE STATEMENT UPDATE (16), DELETE (8), TRUNCATE (32).
+          AND t.tgtype = 58 AND t.tgnargs = 0 AND t.tgqual IS NULL
+          AND t.tgattr::text = '' AND t.tgconstraint = 0
+          AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))
+        ) a
+        WHERE n.nspname = 'gasha_physical_witness'
+          AND a.grantee <> n.nspowner AND a.privilege_type = 'CREATE'
+    ) THEN
+        RAISE EXCEPTION 'noncanonical registration mutation guard or schema grants'
+            USING ERRCODE = '42501';
+    END IF;
+END;
+$canonical$;
+
 CREATE OR REPLACE FUNCTION gasha_physical_witness.restricted_disabled_observer(p_oid oid)
 RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
@@ -183,7 +228,9 @@ REVOKE ALL ON FUNCTION gasha_physical_witness.registration_catalog_v2() FROM PUB
 -- Reject preexisting grants retained by CREATE OR REPLACE.
 DO $acl$
 BEGIN
-    IF EXISTS (
+    IF (SELECT count(*) FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid = 'gasha_physical_witness.retirement_observers'::regclass
+          AND NOT t.tgisinternal) <> 3 OR EXISTS (
         SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
         CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
         WHERE n.nspname = 'gasha_physical_witness'
@@ -212,6 +259,22 @@ CREATE TABLE gasha_physical_witness.registration_receipt_v2 (
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 REVOKE ALL ON gasha_physical_witness.registration_receipt_v2 FROM PUBLIC;
+-- PUBLIC revocation does not remove explicit role default privileges.
+DO $receipt_acl$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))
+        ) a
+        WHERE c.oid = 'gasha_physical_witness.registration_receipt_v2'::regclass
+          AND a.grantee <> c.relowner
+    ) THEN
+        RAISE EXCEPTION 'registration receipt grants require reconciliation'
+            USING ERRCODE = '42501';
+    END IF;
+END;
+$receipt_acl$;
 INSERT INTO gasha_physical_witness.registration_receipt_v2 (version, catalog)
 VALUES (2, gasha_physical_witness.registration_catalog_v2());
 CREATE TRIGGER immutable_registration_receipt
