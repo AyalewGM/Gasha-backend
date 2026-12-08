@@ -83,6 +83,37 @@ def provision_disabled_observer(db, installation, generation, login):
     return oid
 
 
+def discover_legacy_containment(db, installation):
+    """Discover the immutable v3 inventory, including previously sampled identities.
+
+    Missing migration is an error, not an empty inventory. No role or status
+    filtering: drift and a later quarantine must be reconciled, not hidden.
+    """
+    if not db.autocommit or db.info.transaction_status != 0:
+        raise ValueError("legacy discovery requires idle admin connection")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        if db.execute(
+            """
+            SELECT current_user = session_user AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles
+                WHERE rolname = session_user AND rolsuper
+            )
+            """,
+        ).fetchone() != (True,):
+            raise PermissionError("trusted legacy discovery administrator required")
+        return db.execute(
+            """
+            SELECT generation::text, login_name, login_oid
+            FROM gasha_physical_witness.legacy_observer_inventory_v3
+            WHERE installation = %s
+            ORDER BY generation
+            """,
+            (installation,),
+        ).fetchall()
+
+
 def contain_unquarantined_legacy_observer(db, installation, generation, login, expected_oid):
     """Disable a pinned legacy identity before quarantine evidence exists.
 
@@ -144,14 +175,26 @@ def contain_unquarantined_legacy_observer(db, installation, generation, login, e
             """,
             (installation, generation),
         ).fetchone()
+        inventoried = db.execute(
+            """
+            SELECT login_oid, login_name
+            FROM gasha_physical_witness.legacy_observer_inventory_v3
+            WHERE installation = %s AND generation = %s
+            """,
+            (installation, generation),
+        ).fetchone()
         original = identity()
-        if bound != (expected_oid,) or original is None:
+        if (
+            bound != (expected_oid,) or original is None
+            or inventoried != (expected_oid, login)
+        ):
             raise PermissionError("unbound or quarantined legacy containment target")
         if original[2:4] != (False, True):
             db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
         expected = (expected_oid, login, False, True, original[4])
         if identity() != expected:
             raise PermissionError("legacy containment identity changed")
+        _record_legacy_phase(db, installation, generation, original[4], "credentials_disabled")
 
     def verify():
         if identity() != expected:
@@ -160,6 +203,34 @@ def contain_unquarantined_legacy_observer(db, installation, generation, login, e
     # Credential disable commits before any session signal. There is no
     # historical evidence backfill and no compensating LOGIN on failure.
     _retire_matching_sessions(db, expected_oid, verify)
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        db.execute("SET LOCAL synchronous_commit = on")
+        verify()
+        db.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        if db.execute(
+            """
+            SELECT 1 FROM pg_catalog.pg_stat_activity
+            WHERE usesysid = %s::oid AND backend_type = 'client backend'
+            """,
+            (expected_oid,),
+        ).fetchone() is not None:
+            raise PermissionError("legacy session reappeared; containment unresolved")
+        _record_legacy_phase(db, installation, generation, original[4], "absence_sampled")
+
+
+def _record_legacy_phase(db, installation, generation, witness_started, phase):
+    # Per-incarnation historical observation, never a terminal or release flag.
+    db.execute(
+        """
+        INSERT INTO gasha_physical_witness.legacy_observer_containment_v3
+            (installation, generation, witness_started, phase)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (installation, generation, witness_started, phase),
+    )
 
 
 def seal_observer_login(db, installation, generation, login, expected_oid):

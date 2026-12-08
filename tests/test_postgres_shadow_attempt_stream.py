@@ -1021,6 +1021,7 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
     from psycopg.conninfo import conninfo_to_dict
     from shadow_observer_retirement import (
         contain_unquarantined_legacy_observer,
+        discover_legacy_containment,
         provision_disabled_observer,
     )
 
@@ -1036,6 +1037,7 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
         "FROM pg_roles WHERE rolname = %s"
     )
     migration = (ROOT / "db/witness-migrations/002_disabled_observer_registration.sql").read_text()
+    inventory_migration = (ROOT / "db/witness-migrations/003_legacy_observer_inventory.sql").read_text()
 
     def connect(login):
         params = conninfo_to_dict(DSN)
@@ -1141,8 +1143,27 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             legacy_oid = admin.execute(
                 "SELECT oid FROM pg_roles WHERE rolname = %s", (legacy,),
             ).fetchone()[0]
+            with pytest.raises(psycopg.errors.UndefinedTable):
+                discover_legacy_containment(admin, old_identity[0])
+            with admin.transaction():
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
+                admin.execute(inventory_migration)
+            target = [(old_identity[1], legacy, legacy_oid)]
+            assert discover_legacy_containment(admin, old_identity[0]) == target
+            assert discover_legacy_containment(admin, identity[0]) == []
+            with connect(provisioner) as db, pytest.raises(PermissionError):
+                discover_legacy_containment(db, old_identity[0])
             with connect(provisioner) as db, pytest.raises(PermissionError):
                 contain_unquarantined_legacy_observer(db, *old_identity, legacy, legacy_oid)
+            with pytest.raises(PermissionError, match="unbound"):
+                contain_unquarantined_legacy_observer(
+                    admin, *old_identity, legacy, 1 if legacy_oid != 1 else 2,
+                )
+            phases = (
+                "SELECT phase FROM gasha_physical_witness.legacy_observer_containment_v3 "
+                "ORDER BY phase"
+            )
+            assert admin.execute(phases).fetchall() == []
             with pytest.raises(PermissionError, match="unbound"):
                 contain_unquarantined_legacy_observer(admin, *identity, legacy, legacy_oid)
             with pytest.raises(PermissionError, match="unbound"):
@@ -1166,12 +1187,24 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 ).fetchone() == (False, True)
                 with pytest.raises(psycopg.OperationalError):
                     connect(legacy).close()
+                # The independently connected recovery process can rediscover the
+                # durable inventory and the committed disable observation.
+                assert admin.execute(phases).fetchall() == [("credentials_disabled",)]
                 # The established session survived the injected interruption.
                 assert legacy_db.execute("SELECT 1").fetchone() == (1,)
-                contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                with psycopg.connect(DSN, autocommit=True) as recovery:
+                    assert discover_legacy_containment(recovery, old_identity[0]) == target
+                    generation, login, pinned_oid = target[0]
+                    contain_unquarantined_legacy_observer(
+                        recovery, old_identity[0], generation, login, pinned_oid,
+                    )
                 with pytest.raises(psycopg.OperationalError):
                     legacy_db.execute("SELECT 1")
                 contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                assert admin.execute(phases).fetchall() == [
+                    ("absence_sampled",), ("credentials_disabled",),
+                ]
+                assert discover_legacy_containment(admin, old_identity[0]) == target
             finally:
                 legacy_db.close()
             assert admin.execute(
