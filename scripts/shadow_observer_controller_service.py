@@ -4,12 +4,14 @@ Only the trusted witness operator may provision the root-owned immutable
 application and systemd credential on a separate witness-administration host.
 Use an explicitly configured local socket and dedicated peer-authenticated
 admin. No credential issuance, login enablement, admission or capacity release.
-A successful exit means sampled retirement only, not a lifetime guarantee.
+A successful retirement sample is not a lifetime guarantee. Continue monitoring
+the pinned generation until the independent operator stops the service.
 """
 import json
 import os
 import stat
 from pathlib import Path
+from time import sleep
 from uuid import UUID
 
 _CREDENTIAL = Path("/run/credentials/gasha-shadow-observer.service/controller.json")
@@ -22,6 +24,22 @@ def run_configured_deadline(params, installation, generation):
 
     with psycopg.connect(**dict(params, connect_timeout=3), autocommit=True) as db:
         enforce_observer_deadline(db, installation, generation)
+
+
+def supervise_configured_deadline(params, installation, generation):
+    """Keep checking sealed retirement on fresh connections after cutoff.
+
+    Never issue credentials, renew a deadline, or infer durable absence from
+    one sample. A failed check escapes to the independent service supervisor.
+    """
+    import psycopg
+    from shadow_observer_retirement import recover_sealed_observer
+
+    run_configured_deadline(params, installation, generation)
+    while True:
+        sleep(0.25)
+        with psycopg.connect(**dict(params, connect_timeout=3), autocommit=True) as db:
+            recover_sealed_observer(db, installation, generation)
 
 
 def _configuration(raw):
@@ -66,6 +84,6 @@ def main():
         config = _configuration(raw)
         installation = config.pop("installation")
         generation = config.pop("generation")
-        run_configured_deadline(config, installation, generation)
+        supervise_configured_deadline(config, installation, generation)
     except Exception:  # noqa: BLE001 - never emit credential or identity details
         raise SystemExit("observer controller failed; retain quarantine") from None

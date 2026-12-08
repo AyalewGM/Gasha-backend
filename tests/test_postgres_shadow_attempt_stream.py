@@ -679,8 +679,40 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     idle.execute("SELECT 1")
                 with pytest.raises(psycopg.OperationalError):
                     connect(observer).close()
-                # Re-running the controller preserves the original deadline and seal.
-                enforce_observer_deadline(admin, *identity)
+                # A restarted supervisor must not sleep on an already committed
+                # seal, even if a clock discontinuity makes the deadline future.
+                # Test the sealed branch without changing the witness server clock.
+                import shadow_observer_controller_service as service
+                import shadow_observer_retirement as retirement
+
+                def unexpected_wait(_):
+                    pytest.fail("sealed retirement must not wait for its deadline")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(retirement, "sleep", unexpected_wait)
+                    enforce_observer_deadline(admin, *identity)
+
+                # Execute the service loop with real admin connections through
+                # two consecutive retirement samples; stop only at the third
+                # sleep boundary. The old one-shot service cannot satisfy this.
+                original_recover = retirement.recover_sealed_observer
+                sampled = []
+
+                def record_recovery(db, installation, generation):
+                    original_recover(db, installation, generation)
+                    sampled.append(db.info.backend_pid)
+
+                def stop_after_samples(_):
+                    if len(sampled) == 3:
+                        raise InterruptedError("test supervisor stop")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(retirement, "recover_sealed_observer", record_recovery)
+                    patch.setattr(service, "sleep", stop_after_samples)
+                    with pytest.raises(InterruptedError, match="test supervisor stop"):
+                        service.supervise_configured_deadline(conninfo_to_dict(DSN), *identity)
+                assert len(sampled) == 3
+                assert len(set(sampled)) == 3
                 assert admin.execute(
                     "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
                 ).fetchone() == deadline

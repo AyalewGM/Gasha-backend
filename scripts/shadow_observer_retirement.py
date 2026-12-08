@@ -112,7 +112,11 @@ def enforce_observer_deadline(db, installation, generation):
         target = db.execute(
             """
             SELECT d.login_oid, d.login_name, d.witness_started,
-                   extract(epoch FROM d.deadline_at - clock_timestamp())
+                   extract(epoch FROM d.deadline_at - clock_timestamp()),
+                   EXISTS (
+                       SELECT 1 FROM gasha_physical_witness.observer_cutoff_seals_v1 s
+                       WHERE s.installation = d.installation AND s.generation = d.generation
+                   )
             FROM gasha_physical_witness.observer_deadlines_v1 d
             JOIN gasha_physical_witness.retirement_observers o
               USING (installation, generation)
@@ -127,7 +131,12 @@ def enforce_observer_deadline(db, installation, generation):
         ).fetchone()
         if target is None:
             raise PermissionError("missing bound observer deadline")
-    oid, login, witness_started, remaining = target
+    oid, login, witness_started, remaining, sealed = target
+    # An irreversible committed seal always takes precedence over wall-clock
+    # time. A restarted controller must not wait again after a clock rollback.
+    if sealed:
+        recover_sealed_observer(db, installation, generation)
+        return
     sleep(min(10.0, max(0.0, float(remaining))))
     # Seal first; if interrupted after commit, another controller can
     # rediscover the same deadline and resume the immutable seal.
