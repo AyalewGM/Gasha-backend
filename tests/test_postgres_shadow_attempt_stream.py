@@ -1018,7 +1018,11 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
-    from shadow_observer_retirement import provision_disabled_observer
+    import shadow_observer_retirement as retirement
+    from shadow_observer_retirement import (
+        contain_unquarantined_legacy_observer,
+        provision_disabled_observer,
+    )
 
     owner, provisioner, gateway, old_gateway, legacy, active, observer = (
         "v2_" + uuid4().hex[:16] for _ in range(7)
@@ -1132,6 +1136,53 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             assert admin.execute(
                 "SELECT * FROM gasha_physical_witness.retirement_observers"
             ).fetchall() == prior
+            # Explicit containment of a legacy registration with no quarantine.
+            # Failure after committed credential disable must never restore LOGIN.
+            legacy_oid = admin.execute(
+                "SELECT oid FROM pg_roles WHERE rolname = %s", (legacy,),
+            ).fetchone()[0]
+            with connect(provisioner) as db, pytest.raises(PermissionError):
+                contain_unquarantined_legacy_observer(db, *old_identity, legacy, legacy_oid)
+            with pytest.raises(PermissionError, match="unbound"):
+                contain_unquarantined_legacy_observer(admin, *identity, legacy, legacy_oid)
+            with pytest.raises(PermissionError, match="unbound"):
+                contain_unquarantined_legacy_observer(admin, *old_identity, active, legacy_oid)
+            legacy_db = connect(legacy)
+            try:
+                assert legacy_db.execute("SELECT 1").fetchone() == (1,)
+
+                def interrupted(*_args):
+                    raise RuntimeError("injected retirement interruption")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(retirement, "_retire_matching_sessions", interrupted)
+                    with pytest.raises(RuntimeError, match="injected retirement interruption"):
+                        contain_unquarantined_legacy_observer(
+                            admin, *old_identity, legacy, legacy_oid,
+                        )
+                assert admin.execute(
+                    "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
+                    (legacy_oid,),
+                ).fetchone() == (False, True)
+                with pytest.raises(psycopg.OperationalError):
+                    connect(legacy).close()
+                # The established session survived the injected interruption.
+                assert legacy_db.execute("SELECT 1").fetchone() == (1,)
+                contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                with pytest.raises(psycopg.OperationalError):
+                    legacy_db.execute("SELECT 1")
+                contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+            finally:
+                legacy_db.close()
+            assert admin.execute(
+                "SELECT * FROM gasha_physical_witness.retirement_observers"
+            ).fetchall() == prior
+            for relation in ("attempt_quarantine_v1", "observer_cutoff_seals_v1", "observer_deadlines_v1"):
+                assert admin.execute(sql.SQL("SELECT count(*) FROM gasha_physical_witness.{}").format(
+                    sql.Identifier(relation),
+                )).fetchone() == (0,)
+            with connect(old_gateway) as db:
+                assert db.execute("SELECT 1").fetchone() == (1,)
             # Neither direct active registration nor foreign installation is eligible.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 admin.execute(binding, (*identity, active))

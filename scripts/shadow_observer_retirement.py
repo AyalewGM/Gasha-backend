@@ -83,6 +83,85 @@ def provision_disabled_observer(db, installation, generation, login):
     return oid
 
 
+def contain_unquarantined_legacy_observer(db, installation, generation, login, expected_oid):
+    """Disable a pinned legacy identity before quarantine evidence exists.
+
+    Explicit trusted-operator containment only; never invent a quarantine,
+    deadline or cutoff seal. Repeating after interruption rechecks the same
+    identity. Sampled absence is not admission readiness or capacity release.
+    Quarantined identities must use the existing durable cutoff path.
+    """
+    if (
+        not db.autocommit or db.info.transaction_status != 0
+        or type(login) is not str or not login
+        or type(expected_oid) is not int or not 0 < expected_oid <= 4294967295
+    ):
+        raise ValueError("legacy containment requires pinned idle admin connection")
+
+    def identity():
+        return db.execute(
+            """
+            SELECT r.oid, r.rolname::text, r.rolcanlogin, r.rolpassword IS NULL,
+                   pg_postmaster_start_time()
+            FROM pg_catalog.pg_authid r
+            JOIN gasha_physical_witness.retirement_observers o ON o.login_oid = r.oid
+            WHERE o.installation = %s AND o.generation = %s
+              AND r.oid = %s::oid AND r.rolname = %s
+              AND current_user = session_user AND r.rolname <> session_user
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles a
+                          WHERE a.rolname = session_user AND a.rolsuper)
+              AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                       OR r.rolreplication OR r.rolbypassrls)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                              WHERE m.member = r.oid OR m.roleid = r.oid)
+              AND NOT EXISTS (SELECT 1 FROM gasha_physical_witness.bindings b
+                              WHERE b.login_oid = r.oid)
+              AND NOT EXISTS (
+                  SELECT 1 FROM gasha_physical_witness.attempt_quarantine_v1 q
+                  WHERE q.installation = o.installation AND q.generation = o.generation
+              )
+            """,
+            (installation, generation, expected_oid, login),
+        ).fetchone()
+
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        db.execute("SET LOCAL synchronous_commit = on")
+        if db.execute(
+            """
+            SELECT current_user = session_user AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles
+                WHERE rolname = session_user AND rolsuper
+            )
+            """,
+        ).fetchone() != (True,):
+            raise PermissionError("trusted legacy containment administrator required")
+        bound = db.execute(
+            """
+            SELECT login_oid FROM gasha_physical_witness.retirement_observers
+            WHERE installation = %s AND generation = %s FOR UPDATE
+            """,
+            (installation, generation),
+        ).fetchone()
+        original = identity()
+        if bound != (expected_oid,) or original is None:
+            raise PermissionError("unbound or quarantined legacy containment target")
+        if original[2:4] != (False, True):
+            db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
+        expected = (expected_oid, login, False, True, original[4])
+        if identity() != expected:
+            raise PermissionError("legacy containment identity changed")
+
+    def verify():
+        if identity() != expected:
+            raise PermissionError("legacy containment identity changed; retain quarantine")
+
+    # Credential disable commits before any session signal. There is no
+    # historical evidence backfill and no compensating LOGIN on failure.
+    _retire_matching_sessions(db, expected_oid, verify)
+
+
 def seal_observer_login(db, installation, generation, login, expected_oid):
     """Commit only the irreversible credential cutoff and durable seal."""
     _cutoff(db, installation, generation, login, expected_oid, seal_only=True)
@@ -392,20 +471,27 @@ def _cutoff(db, installation, generation, login, expected_oid, *, seal_only,
     if seal_only:
         return
 
-    # The role change must be committed before any session signal. A crash after
-    # commit cannot deliberately restore credentials. Repeat from fresh snapshots.
+    def verify():
+        current = identity()
+        require_identity(current)
+        if (
+            current[2:4] != (False, True) or current[4] != original[4]
+            or read_seal() != expected_seal
+        ):
+            raise PermissionError("observer retirement seal changed")
+
+    # The role change must be committed before any session signal.
+    _retire_matching_sessions(db, expected_oid, verify)
+
+
+def _retire_matching_sessions(db, expected_oid, verify):
+    """Only sample matching client absence after committed credential disable."""
     end = monotonic() + 3
     while monotonic() < end:
         with db.transaction():
             db.execute("SET LOCAL statement_timeout = 1000")
             db.execute("SET LOCAL lock_timeout = 1000")
-            current = identity()
-            require_identity(current)
-            if (
-                current[2:4] != (False, True) or current[4] != original[4]
-                or read_seal() != expected_seal
-            ):
-                raise PermissionError("observer retirement seal changed")
+            verify()
             db.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
             sessions = db.execute(
                 """
