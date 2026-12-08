@@ -51,6 +51,46 @@ def recover_sealed_observer(db, installation, generation):
     _cutoff(db, installation, generation, login, oid, seal_only=False, require_existing=True)
 
 
+def discover_retirement_work(db, installation):
+    """Read due deadlines and committed seals for one trusted installation.
+
+    No login issuance, renewal, or cross-incarnation authority. Do not filter
+    out stale incarnations: the cutoff/recovery path must reject those.
+    """
+    if not db.autocommit or db.info.transaction_status != 0:
+        raise ValueError("observer discovery requires idle admin connection")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        trusted = db.execute(
+            """
+            SELECT current_user = session_user AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles
+                WHERE rolname = session_user AND rolsuper
+            )
+            """,
+        ).fetchone()
+        if trusted != (True,):
+            raise PermissionError("trusted observer discovery administrator required")
+        return db.execute(
+            """
+            SELECT d.generation::text, false AS sealed
+            FROM gasha_physical_witness.observer_deadlines_v1 d
+            WHERE d.installation = %s AND d.deadline_at <= clock_timestamp()
+              AND NOT EXISTS (
+                  SELECT 1 FROM gasha_physical_witness.observer_cutoff_seals_v1 s
+                  WHERE s.installation = d.installation AND s.generation = d.generation
+              )
+            UNION ALL
+            SELECT s.generation::text, true AS sealed
+            FROM gasha_physical_witness.observer_cutoff_seals_v1 s
+            WHERE s.installation = %s
+            ORDER BY sealed, generation
+            """,
+            (installation, installation),
+        ).fetchall()
+
+
 def arm_observer_deadline(db, installation, generation, lifetime_seconds=10):
     """Persist one non-renewable post-quarantine deadline as trusted admin."""
     if (

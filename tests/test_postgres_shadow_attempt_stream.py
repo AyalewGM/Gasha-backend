@@ -528,6 +528,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
 
             from shadow_observer_retirement import (
                 arm_observer_deadline,
+                discover_retirement_work,
                 enforce_observer_deadline,
                 recover_sealed_observer,
                 retire_observer_login,
@@ -568,6 +569,9 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     "SELECT rolcanlogin FROM pg_authid WHERE oid = %s", (observer_oid,),
                 ).fetchone() == (True,)
 
+                assert discover_retirement_work(admin, identity[0]) == []
+                with pytest.raises(PermissionError, match="trusted observer discovery"):
+                    discover_retirement_work(idle, identity[0])
                 with pytest.raises(PermissionError, match="missing bound observer deadline"):
                     enforce_observer_deadline(admin, *identity)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -632,6 +636,14 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     assert admin.execute(
                         "SELECT rolcanlogin FROM pg_authid WHERE oid = %s", (observer_oid,),
                     ).fetchone() == (True,)
+                    # Independently rediscover the committed deadline once due.
+                    for _ in range(100):
+                        if discover_retirement_work(admin, identity[0]) == [(identity[1], False)]:
+                            break
+                        admin.execute("SELECT pg_sleep(0.05)")
+                    else:
+                        pytest.fail("durable overdue deadline not discovered")
+                    assert discover_retirement_work(admin, str(uuid4())) == []
                     # Run the independent deadline controller in a distinct process.
                     # Inject abrupt exit at the recovery boundary, after the
                     # controller itself commits the seal. The DSN stays in env.
@@ -639,13 +651,14 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         [
                             sys.executable, "-c",
                             (
-                                "import os, sys, psycopg; "
+                                "import os, sys; "
+                                "from psycopg.conninfo import conninfo_to_dict; "
                                 "sys.path.insert(0, sys.argv[1]); "
                                 "import shadow_observer_retirement as retirement; "
-                                "db = psycopg.connect(os.environ['GASHA_TEST_POSTGRES_DSN'], "
-                                "autocommit=True); "
+                                "from shadow_observer_controller_service import run_retirement_sweep; "
                                 "retirement.recover_sealed_observer = lambda *a: os._exit(73); "
-                                "retirement.enforce_observer_deadline(db, *sys.argv[2:4])"
+                                "run_retirement_sweep(conninfo_to_dict("
+                                "os.environ['GASHA_TEST_POSTGRES_DSN']), sys.argv[2])"
                             ),
                             str(ROOT / "scripts"), *identity,
                         ],
@@ -692,9 +705,12 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     patch.setattr(retirement, "sleep", unexpected_wait)
                     enforce_observer_deadline(admin, *identity)
 
-                # Execute the service loop with real admin connections through
-                # two consecutive retirement samples; stop only at the third
-                # sleep boundary. The old one-shot service cannot satisfy this.
+                # Rediscover the sealed generation on every sweep, with fresh
+                # admin connections. The foreign installation must remain empty.
+                assert discover_retirement_work(admin, identity[0]) == [(identity[1], True)]
+                assert discover_retirement_work(admin, str(uuid4())) == []
+                # Execute three consecutive retirement samples; stop at the
+                # third sleep boundary. No pinned generation is supplied.
                 original_recover = retirement.recover_sealed_observer
                 sampled = []
 
@@ -710,9 +726,21 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     patch.setattr(retirement, "recover_sealed_observer", record_recovery)
                     patch.setattr(service, "sleep", stop_after_samples)
                     with pytest.raises(InterruptedError, match="test supervisor stop"):
-                        service.supervise_configured_deadline(conninfo_to_dict(DSN), *identity)
+                        service.supervise_installation(conninfo_to_dict(DSN), identity[0])
                 assert len(sampled) == 3
                 assert len(set(sampled)) == 3
+                # Fault injection: a missing generation must not suppress a
+                # later sealed generation's real recovery, nor report success.
+                missing = str(uuid4())
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        retirement, "discover_retirement_work",
+                        lambda *_: [(missing, False), (identity[1], True)],
+                    )
+                    patch.setattr(retirement, "recover_sealed_observer", record_recovery)
+                    with pytest.raises(RuntimeError, match="retirement sweep incomplete"):
+                        service.run_retirement_sweep(conninfo_to_dict(DSN), identity[0])
+                assert len(sampled) == 4
                 assert admin.execute(
                     "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
                 ).fetchone() == deadline
