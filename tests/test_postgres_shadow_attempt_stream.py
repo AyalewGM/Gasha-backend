@@ -131,6 +131,72 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             assert admin.execute(
                 "SELECT rolname FROM pg_roles WHERE rolname = %s", (observer,),
             ).fetchone() is None
+            # Inject a failure after CREATE ROLE, inside the binding transaction.
+            admin.execute(
+                "CREATE TRIGGER reject_test_observer_insert BEFORE INSERT "
+                "ON gasha_physical_witness.retirement_observers FOR EACH ROW "
+                "EXECUTE FUNCTION gasha_physical_witness.reject_mutation()",
+            )
+            try:
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match="immutable physical"):
+                    provision_disabled_observer(admin, *identity, observer)
+                assert admin.execute(
+                    "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
+                ).fetchone() is None
+                assert admin.execute(
+                    "SELECT * FROM gasha_physical_witness.retirement_observers",
+                ).fetchall() == []
+            finally:
+                admin.execute(
+                    "DROP TRIGGER reject_test_observer_insert "
+                    "ON gasha_physical_witness.retirement_observers",
+                )
+
+            # Direct DML must reject disabled identities with a password,
+            # a membership in either direction, or raw migrated-object access.
+            binding_sql = (
+                "INSERT INTO gasha_physical_witness.retirement_observers "
+                "(installation, generation, login_oid) VALUES (%s,%s,%s)"
+            )
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(
+                    sql.Identifier(observer),
+                ))
+                candidate = admin.execute(
+                    "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
+                ).fetchone()[0]
+                mutations = (
+                    sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                        sql.Identifier(observer), sql.Literal(password),
+                    ),
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(foreign), sql.Identifier(observer),
+                    ),
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(observer), sql.Identifier(foreign),
+                    ),
+                    sql.SQL(
+                        "GRANT SELECT (installation) ON gasha_physical_witness.attempt_events_v1 TO {}"
+                    ).format(sql.Identifier(observer)),
+                    sql.SQL(
+                        "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                        "match_attempt_quarantine_journal_v1(uuid,uuid,uuid,bytea) TO {}"
+                    ).format(sql.Identifier(observer)),
+                    sql.SQL(
+                        "GRANT SELECT ON gasha_physical_witness.attempt_events_v1 TO PUBLIC"
+                    ),
+                )
+                for mutation in mutations:
+                    with admin.transaction(force_rollback=True):
+                        admin.execute(mutation)
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                            admin.execute(binding_sql, (*identity, candidate))
+                assert admin.execute(
+                    "SELECT * FROM gasha_physical_witness.retirement_observers",
+                ).fetchall() == []
+                assert admin.execute(
+                    "SELECT gasha_physical_witness.restricted_login(%s)", (candidate,),
+                ).fetchone() == (False,)
             disabled_oid = provision_disabled_observer(admin, *identity, observer)
             created.append(observer)
             assert admin.execute(
