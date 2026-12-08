@@ -431,6 +431,8 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         admin.execute("SELECT pg_sleep(0.05)")
                     else:
                         pytest.fail("idle observer backend did not retire")
+                    # Do not ask a known-retired session to commit on context exit.
+                    db.close()
 
             with connect(observer) as db:
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
