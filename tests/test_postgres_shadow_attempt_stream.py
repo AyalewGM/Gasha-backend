@@ -1156,14 +1156,22 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             with pytest.raises(psycopg.errors.UndefinedTable):
                 discover_legacy_containment(admin, old_identity[0])
             for drift in (
-                "ALTER TABLE gasha_physical_witness.retirement_observers "
-                "DISABLE TRIGGER validate_disabled_observer_credentials",
-                "ALTER TABLE gasha_physical_witness.retirement_observers "
-                "DISABLE TRIGGER validate_retirement_observer",
-                "ALTER FUNCTION gasha_physical_witness.validate_observer_binding() "
-                "SET search_path = public",
-                "GRANT EXECUTE ON FUNCTION "
-                "gasha_physical_witness.validate_observer_binding() TO PUBLIC",
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER validate_disabled_observer_credentials"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER validate_retirement_observer"
+                ),
+                (
+                    "ALTER FUNCTION gasha_physical_witness.validate_observer_binding() "
+                    "SET search_path = public"
+                ),
+                (
+                    "GRANT EXECUTE ON FUNCTION "
+                    "gasha_physical_witness.validate_observer_binding() TO PUBLIC"
+                ),
                 "GRANT SELECT ON gasha_physical_witness.retirement_observers TO PUBLIC",
             ):
                 with admin.transaction(force_rollback=True):
