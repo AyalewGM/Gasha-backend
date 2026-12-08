@@ -1016,9 +1016,9 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
     """Candidate migration denies new legacy login registration; never activates."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     import psycopg
+    import shadow_observer_retirement as retirement
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
-    import shadow_observer_retirement as retirement
     from shadow_observer_retirement import (
         contain_unquarantined_legacy_observer,
         provision_disabled_observer,
