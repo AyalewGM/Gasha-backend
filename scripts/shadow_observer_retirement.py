@@ -1,0 +1,97 @@
+"""Independent witness-admin observer cutoff candidate; synthetic only.
+
+Not a deadline scheduler or broker. The trusted witness operator must dedicate
+the login cluster-wide, serialize role DDL and supply the pinned role identity.
+Never call this from a worker or observer. No re-enable or capacity release.
+"""
+from time import monotonic, sleep
+
+from psycopg import sql
+
+
+def retire_observer_login(db, installation, generation, login, expected_oid):
+    """Commit NOLOGIN before signaling matching client sessions.
+
+    Use a separate, trusted administrative connection. A failed or ambiguous
+    operation retains quarantine; there is deliberately no compensating LOGIN.
+    The result is sampled absence, not proof against in-flight authentication,
+    PID reuse, admin DDL, network stalls or an uninterruptible remote backend.
+    """
+    if (
+        not db.autocommit or db.info.transaction_status != 0
+        or type(login) is not str or not login
+        or type(expected_oid) is not int or not 0 < expected_oid <= 4294967295
+    ):
+        raise ValueError("observer retirement requires pinned idle admin connection")
+
+    def identity():
+        return db.execute(
+            """
+            SELECT r.oid, r.rolname::text, r.rolcanlogin, r.rolpassword IS NULL,
+                   pg_postmaster_start_time()
+            FROM pg_catalog.pg_authid r
+            JOIN gasha_physical_witness.retirement_observers o ON o.login_oid = r.oid
+            WHERE o.installation = %s AND o.generation = %s
+              AND r.oid = %s::oid AND r.rolname = %s
+              AND current_user = session_user AND r.rolname <> session_user
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles a
+                          WHERE a.rolname = session_user AND a.rolsuper)
+              AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                       OR r.rolreplication OR r.rolbypassrls)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                              WHERE m.member = r.oid OR m.roleid = r.oid)
+              AND NOT EXISTS (SELECT 1 FROM gasha_physical_witness.bindings b
+                              WHERE b.login_oid = r.oid)
+            """,
+            (installation, generation, expected_oid, login),
+        ).fetchone()
+
+    def require_identity(row):
+        if row is None or row[:2] != (expected_oid, login):
+            raise PermissionError("unbound or non-dedicated observer retirement target")
+
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        db.execute("SET LOCAL synchronous_commit = on")
+        original = identity()
+        require_identity(original)
+        db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
+        sealed = identity()
+        require_identity(sealed)
+        if sealed[2:4] != (False, True) or sealed[4] != original[4]:
+            raise PermissionError("observer retirement identity changed")
+
+    # The role change must be committed before any session signal. A crash after
+    # commit cannot deliberately restore credentials. Repeat from fresh snapshots.
+    end = monotonic() + 3
+    while monotonic() < end:
+        with db.transaction():
+            db.execute("SET LOCAL statement_timeout = 1000")
+            db.execute("SET LOCAL lock_timeout = 1000")
+            current = identity()
+            require_identity(current)
+            if current[2:4] != (False, True) or current[4] != original[4]:
+                raise PermissionError("observer retirement seal changed")
+            db.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            sessions = db.execute(
+                """
+                SELECT pid, backend_start FROM pg_catalog.pg_stat_activity
+                WHERE usesysid = %s::oid AND backend_type = 'client backend'
+                """,
+                (expected_oid,),
+            ).fetchall()
+            if not sessions:
+                return
+            for pid, started in sessions:
+                db.execute(
+                    """
+                    SELECT pg_catalog.pg_terminate_backend(pid)
+                    FROM pg_catalog.pg_stat_activity
+                    WHERE pid = %s AND backend_start = %s
+                      AND usesysid = %s::oid AND backend_type = 'client backend'
+                    """,
+                    (pid, started, expected_oid),
+                )
+        sleep(0.05)
+    raise TimeoutError("observer retirement not confirmed; retain quarantine")
