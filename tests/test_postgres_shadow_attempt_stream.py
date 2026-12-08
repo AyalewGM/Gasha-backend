@@ -526,7 +526,12 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             # Keep the writer and unrelated client connected through the seal.
             from concurrent.futures import ThreadPoolExecutor
 
-            from shadow_observer_retirement import recover_sealed_observer, retire_observer_login
+            from shadow_observer_retirement import (
+                arm_observer_deadline,
+                enforce_observer_deadline,
+                recover_sealed_observer,
+                retire_observer_login,
+            )
 
             observer_oid = admin.execute(
                 "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
@@ -563,6 +568,15 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     "SELECT rolcanlogin FROM pg_authid WHERE oid = %s", (observer_oid,),
                 ).fetchone() == (True,)
 
+                with pytest.raises(PermissionError, match="missing bound observer deadline"):
+                    enforce_observer_deadline(admin, *identity)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    arm_observer_deadline(idle, *identity)
+                with pytest.raises(PermissionError):
+                    arm_observer_deadline(admin, identity[0], str(uuid4()))
+                with pytest.raises(ValueError):
+                    arm_observer_deadline(admin, *identity, lifetime_seconds=11)
+
                 pid = active.info.backend_pid
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     future = pool.submit(active.execute, "SELECT pg_sleep(30)")
@@ -576,22 +590,33 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         admin.execute("SELECT pg_sleep(0.05)")
                     else:
                         pytest.fail("active observer was not independently visible")
-                    # A distinct admin process exits abruptly after committing the
-                    # seal, before it can send any signal. DSN stays in the test
-                    # environment, not in the subprocess arguments.
+                    arm_observer_deadline(admin, *identity, lifetime_seconds=2)
+                    deadline = admin.execute(
+                        "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
+                    ).fetchone()
+                    assert deadline[2:4] == (observer_oid, observer)
+                    with pytest.raises(PermissionError, match="already armed"):
+                        arm_observer_deadline(admin, *identity)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        admin.execute("DELETE FROM gasha_physical_witness.observer_deadlines_v1")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        enforce_observer_deadline(idle, *identity)
+                    # Run the independent deadline controller in a distinct process.
+                    # Inject abrupt exit at the recovery boundary, after the
+                    # controller itself commits the seal. The DSN stays in env.
                     child = subprocess.run(
                         [
                             sys.executable, "-c",
                             (
                                 "import os, sys, psycopg; "
                                 "sys.path.insert(0, sys.argv[1]); "
-                                "from shadow_observer_retirement import seal_observer_login; "
+                                "import shadow_observer_retirement as retirement; "
                                 "db = psycopg.connect(os.environ['GASHA_TEST_POSTGRES_DSN'], "
                                 "autocommit=True); "
-                                "seal_observer_login(db, *sys.argv[2:5], int(sys.argv[5])); "
-                                "os._exit(73)"
+                                "retirement.recover_sealed_observer = lambda *a: os._exit(73); "
+                                "retirement.enforce_observer_deadline(db, *sys.argv[2:4])"
                             ),
-                            str(ROOT / "scripts"), *identity, observer, str(observer_oid),
+                            str(ROOT / "scripts"), *identity,
                         ],
                         capture_output=True, timeout=12, check=False,
                     )
@@ -601,6 +626,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     ).fetchall()
                     assert len(seal) == 1
                     assert seal[0][2:4] == (observer_oid, observer)
+                    assert seal[0][-1] >= deadline[-1]
                     assert idle.execute("SELECT 1").fetchone() == (1,)
                     with pytest.raises(psycopg.OperationalError):
                         connect(observer).close()
@@ -614,14 +640,18 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         recover_sealed_observer(admin, identity[0], str(uuid4()))
                     assert idle.execute("SELECT 1").fetchone() == (1,)
                     with psycopg.connect(DSN, autocommit=True) as recovery_admin:
-                        recover_sealed_observer(recovery_admin, *identity)
+                        enforce_observer_deadline(recovery_admin, *identity)
                     with pytest.raises(psycopg.OperationalError):
                         future.result(timeout=5)
                 with pytest.raises(psycopg.OperationalError):
                     idle.execute("SELECT 1")
                 with pytest.raises(psycopg.OperationalError):
                     connect(observer).close()
-                # Re-running discovery and recovery must preserve the original seal.
+                # Re-running the controller preserves the original deadline and seal.
+                enforce_observer_deadline(admin, *identity)
+                assert admin.execute(
+                    "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
+                ).fetchone() == deadline
                 recover_sealed_observer(admin, *identity)
                 assert admin.execute(
                     "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",

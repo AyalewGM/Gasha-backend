@@ -114,6 +114,30 @@ CREATE TRIGGER immutable_observer_cutoff_seal_v1
     BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.observer_cutoff_seals_v1
     FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
 
+-- Independent controller's immutable, single-use post-quarantine deadline.
+-- No login is enabled by arming; no record authorizes capacity release.
+CREATE TABLE gasha_physical_witness.observer_deadlines_v1 (
+    installation uuid NOT NULL,
+    generation uuid NOT NULL,
+    login_oid oid NOT NULL UNIQUE,
+    login_name text NOT NULL,
+    witness_started timestamptz NOT NULL,
+    armed_at timestamptz NOT NULL,
+    deadline_at timestamptz NOT NULL,
+    PRIMARY KEY (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.attempt_quarantine_v1 (installation, generation),
+    FOREIGN KEY (installation, generation)
+        REFERENCES gasha_physical_witness.retirement_observers (installation, generation),
+    CHECK (isfinite(armed_at) AND isfinite(deadline_at)
+           AND deadline_at > armed_at
+           AND deadline_at <= armed_at + interval '10 seconds')
+);
+REVOKE ALL ON gasha_physical_witness.observer_deadlines_v1 FROM PUBLIC;
+CREATE TRIGGER immutable_observer_deadline_v1
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON gasha_physical_witness.observer_deadlines_v1
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();
+
 -- Extend the shared login gate for both legacy and v1 entry points.
 -- CREATE OR REPLACE preserves the original owner and ACL.
 CREATE OR REPLACE FUNCTION gasha_physical_witness.restricted_login(p_oid oid)
@@ -211,6 +235,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
           )
           AND NOT pg_catalog.has_any_column_privilege(
               r.oid, 'gasha_physical_witness.observer_cutoff_seals_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
+          )
+          AND NOT pg_catalog.has_table_privilege(
+              r.oid, 'gasha_physical_witness.observer_deadlines_v1',
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+          )
+          AND NOT pg_catalog.has_any_column_privilege(
+              r.oid, 'gasha_physical_witness.observer_deadlines_v1', 'SELECT,INSERT,UPDATE,REFERENCES'
           )
     );
 $witness$;

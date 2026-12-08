@@ -1,6 +1,6 @@
 """Independent witness-admin observer cutoff candidate; synthetic only.
 
-Not a deadline scheduler or broker. The trusted witness operator must dedicate
+Not an installed scheduler or broker. The trusted witness operator must dedicate
 the login cluster-wide, serialize role DDL and supply the pinned role identity.
 Never call this from a worker or observer. No re-enable or capacity release.
 """
@@ -51,8 +51,95 @@ def recover_sealed_observer(db, installation, generation):
     _cutoff(db, installation, generation, login, oid, seal_only=False, require_existing=True)
 
 
+def arm_observer_deadline(db, installation, generation, lifetime_seconds=10):
+    """Persist one non-renewable post-quarantine deadline as trusted admin."""
+    if (
+        not db.autocommit or db.info.transaction_status != 0
+        or type(lifetime_seconds) is not int or not 1 <= lifetime_seconds <= 10
+    ):
+        raise ValueError("observer deadline requires idle admin and bounded lifetime")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        db.execute("SET LOCAL synchronous_commit = on")
+        target = db.execute(
+            """
+            INSERT INTO gasha_physical_witness.observer_deadlines_v1
+                (installation, generation, login_oid, login_name,
+                 witness_started, armed_at, deadline_at)
+            SELECT o.installation, o.generation, r.oid, r.rolname,
+                   pg_postmaster_start_time(), t.now,
+                   t.now + %s * interval '1 second'
+            FROM gasha_physical_witness.retirement_observers o
+            JOIN gasha_physical_witness.attempt_quarantine_v1 q
+              USING (installation, generation)
+            JOIN pg_catalog.pg_authid r ON r.oid = o.login_oid
+            CROSS JOIN (SELECT clock_timestamp() AS now) t
+            WHERE o.installation = %s AND o.generation = %s
+              AND q.witness_started = pg_postmaster_start_time()
+              AND current_user = session_user AND r.rolname <> session_user
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles a
+                          WHERE a.rolname = session_user AND a.rolsuper)
+              AND r.rolcanlogin
+              AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                       OR r.rolreplication OR r.rolbypassrls)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                              WHERE m.member = r.oid OR m.roleid = r.oid)
+              AND NOT EXISTS (SELECT 1 FROM gasha_physical_witness.bindings b
+                              WHERE b.login_oid = r.oid)
+            ON CONFLICT DO NOTHING
+            RETURNING deadline_at
+            """,
+            (lifetime_seconds, installation, generation),
+        ).fetchone()
+        if target is None:
+            raise PermissionError("missing eligible observer or deadline already armed")
+
+
+def enforce_observer_deadline(db, installation, generation):
+    """Independent controller for one armed generation, including restart.
+
+    Uses the original durable deadline, never renews it or enables login.
+    A local monotonic sleep is bounded to ten seconds even if wall time
+    moves backwards. A controller must be separately supervised: loss of
+    the controller or database does not prove cutoff or permit reuse.
+    """
+    if not db.autocommit or db.info.transaction_status != 0:
+        raise ValueError("observer deadline requires idle admin connection")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        target = db.execute(
+            """
+            SELECT d.login_oid, d.login_name, d.witness_started,
+                   extract(epoch FROM d.deadline_at - clock_timestamp())
+            FROM gasha_physical_witness.observer_deadlines_v1 d
+            JOIN gasha_physical_witness.retirement_observers o
+              USING (installation, generation)
+            WHERE d.installation = %s AND d.generation = %s
+              AND d.login_oid = o.login_oid
+              AND d.witness_started = pg_postmaster_start_time()
+              AND current_user = session_user
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles a
+                          WHERE a.rolname = session_user AND a.rolsuper)
+            """,
+            (installation, generation),
+        ).fetchone()
+        if target is None:
+            raise PermissionError("missing bound observer deadline")
+    oid, login, witness_started, remaining = target
+    sleep(min(10.0, max(0.0, float(remaining))))
+    # Seal first; if interrupted after commit, another controller can
+    # rediscover the same deadline and resume the immutable seal.
+    _cutoff(
+        db, installation, generation, login, oid, seal_only=True,
+        expected_witness_started=witness_started,
+    )
+    recover_sealed_observer(db, installation, generation)
+
+
 def _cutoff(db, installation, generation, login, expected_oid, *, seal_only,
-            require_existing=False):
+            require_existing=False, expected_witness_started=None):
     """Commit NOLOGIN before signaling matching client sessions.
 
     Use a separate, trusted administrative connection. A failed or ambiguous
@@ -122,6 +209,8 @@ def _cutoff(db, installation, generation, login, expected_oid, *, seal_only,
             raise PermissionError("observer retirement binding changed")
         original = identity()
         require_identity(original)
+        if expected_witness_started is not None and original[4] != expected_witness_started:
+            raise PermissionError("observer deadline incarnation changed")
         expected_seal = (expected_oid, login, original[4])
         existing = read_seal()
         if existing is None:
