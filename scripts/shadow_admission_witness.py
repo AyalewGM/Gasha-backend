@@ -55,6 +55,10 @@ class ReservationWitness:
         """Scoped observer consistency check, never release or restart authority."""
         if not self._db.autocommit or self._db.info.transaction_status != 0:
             raise ValueError("quarantine observer requires idle autocommit")
+        # Keep the protected observer's server session bounded while idle or
+        # abandoned in a transaction. Gateway writer sessions are unchanged.
+        self._db.execute("SET idle_in_transaction_session_timeout = 3000")
+        self._db.execute("SET idle_session_timeout = 3000")
         row = self._db.execute(
             "SELECT gasha_physical_witness.match_attempt_quarantine_journal_v1(%s,%s,%s,%s)",
             (*self._identity, stream, state),

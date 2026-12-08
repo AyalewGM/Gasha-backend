@@ -34,6 +34,11 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
     def connect(login):
         params = conninfo_to_dict(DSN)
         params.update(user=login, password=password)
+        if login == observer:
+            params["options"] = (
+                "-c statement_timeout=3000 -c lock_timeout=3000 "
+                "-c idle_in_transaction_session_timeout=3000 -c idle_session_timeout=3000"
+            )
         return psycopg.connect(**params, autocommit=True)
 
     def append(db, sequence, attempt, phase, reservation=None, port=None, *, pid=123, sid=stream):
@@ -389,6 +394,44 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     ).fetchone() == (1,)
                 finally:
                     db.execute("ROLLBACK")
+            # Genuine direct sessions must have all four timeouts bounded at
+            # match admission. Test both disabled and excessive settings.
+            with connect(observer) as db:
+                for setting in (
+                    "statement_timeout", "lock_timeout",
+                    "idle_in_transaction_session_timeout", "idle_session_timeout",
+                ):
+                    for unsafe in ("0", "3001"):
+                        db.execute("SELECT set_config(%s, %s, false)", (setting, unsafe))
+                        with pytest.raises(
+                            psycopg.errors.InvalidParameterValue, match="bounded server timeouts",
+                        ):
+                            db.execute(match_journal, (*identity, stream, journal))
+                    db.execute("SELECT set_config(%s, '3000', false)", (setting,))
+                assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
+
+            # Observe actual server-side retirement of both idle and abandoned
+            # transaction sessions without asking the client to close first.
+            for in_transaction in (False, True):
+                with connect(observer) as db:
+                    db.execute("SET idle_in_transaction_session_timeout = 1000")
+                    db.execute("SET idle_session_timeout = 1000")
+                    if in_transaction:
+                        db.execute("BEGIN READ ONLY")
+                    assert db.execute(
+                        match_journal, (*identity, stream, journal),
+                    ).fetchone() == (True,)
+                    pid = db.info.backend_pid
+                    for _ in range(100):
+                        if not admin.execute(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = %s)",
+                            (pid,),
+                        ).fetchone()[0]:
+                            break
+                        admin.execute("SELECT pg_sleep(0.05)")
+                    else:
+                        pytest.fail("idle observer backend did not retire")
+
             with connect(observer) as db:
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
                 for bad_journal in (header, header + b"12346\n", journal + b"12346\n", None):

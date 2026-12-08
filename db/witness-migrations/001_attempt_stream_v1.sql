@@ -777,6 +777,15 @@ BEGIN
         OR pg_catalog.current_setting('max_prepared_transactions') <> '0' THEN
         RAISE EXCEPTION 'quarantine match requires fresh non-prepared transactions' USING ERRCODE = '22023';
     END IF;
+    -- PostgreSQL 16 timeouts are caller-adjustable. Require bounded settings
+    -- at admission, but do not mistake this for a lifetime fence against a
+    -- client that changes settings or keeps issuing commands after this call.
+    IF (SELECT count(*) FROM pg_catalog.pg_settings
+        WHERE name IN ('statement_timeout', 'lock_timeout',
+                       'idle_in_transaction_session_timeout', 'idle_session_timeout')
+          AND unit = 'ms' AND setting::integer BETWEEN 1 AND 3000) <> 4 THEN
+        RAISE EXCEPTION 'quarantine observer requires bounded server timeouts' USING ERRCODE = '22023';
+    END IF;
     PERFORM gasha_physical_witness.require_v1_durability();
     SELECT * INTO v_quarantine FROM gasha_physical_witness.attempt_quarantine_v1 q
     WHERE q.installation = p_installation AND q.generation = p_generation;
