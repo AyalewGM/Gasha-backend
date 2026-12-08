@@ -1181,6 +1181,28 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(inventory_migration)
             target = [(old_identity[1], legacy, legacy_oid)]
+            # Emulate an already-installed v3 with no provenance receipt.
+            # Use committed DDL so idle-admin runtime entry points are exercised.
+            admin.execute(
+                "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                "RENAME TO unattested_inventory_receipt"
+            )
+            try:
+                with pytest.raises(psycopg.errors.UndefinedTable):
+                    discover_legacy_containment(admin, old_identity[0])
+                with pytest.raises(psycopg.errors.UndefinedTable):
+                    contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute(migration)
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                ).fetchone() == (True,)
+            finally:
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.unattested_inventory_receipt "
+                    "RENAME TO inventory_receipt_v3"
+                )
             assert discover_legacy_containment(admin, old_identity[0]) == target
             assert discover_legacy_containment(admin, identity[0]) == []
             with connect(provisioner) as db, pytest.raises(PermissionError):
