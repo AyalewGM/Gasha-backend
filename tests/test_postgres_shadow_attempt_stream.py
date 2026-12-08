@@ -1011,3 +1011,144 @@ def test_attempt_owner_backend_termination_closes_live_relay(monkeypatch):
                 admin.execute("DROP SCHEMA gasha_physical_witness CASCADE")
             for login in created:
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+def test_v2_disabled_registration_under_protected_owner(monkeypatch):
+    """Candidate migration denies new legacy login registration; never activates."""
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+    from shadow_observer_retirement import provision_disabled_observer
+
+    owner, provisioner, gateway, old_gateway, legacy, active, observer = (
+        "v2_" + uuid4().hex[:16] for _ in range(7)
+    )
+    password = uuid4().hex
+    identity = (str(uuid4()), str(uuid4()))
+    old_identity = (str(uuid4()), str(uuid4()))
+    binding = (
+        "INSERT INTO gasha_physical_witness.retirement_observers "
+        "(installation, generation, login_oid) SELECT %s, %s, oid "
+        "FROM pg_roles WHERE rolname = %s"
+    )
+    migration = (ROOT / "db/witness-migrations/002_disabled_observer_registration.sql").read_text()
+
+    def connect(login):
+        params = conninfo_to_dict(DSN)
+        params.update(user=login, password=password)
+        return psycopg.connect(**params, autocommit=True)
+
+    with psycopg.connect(DSN, autocommit=True) as admin:
+        assert admin.execute("SELECT to_regnamespace(%s)", (SCHEMA,)).fetchone() == (None,)
+        created = []
+        installed = False
+        database = admin.execute("SELECT current_database()").fetchone()[0]
+        try:
+            admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(owner)))
+            created.append(owner)
+            for login in (provisioner, gateway, old_gateway, legacy, active):
+                admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(login), sql.Literal(password),
+                ))
+                created.append(login)
+            admin.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(database), sql.Identifier(owner),
+            ))
+            admin.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
+            try:
+                admin.execute((ROOT / "db/shadow_physical_admission_witness.sql").read_text())
+                installed = True
+                admin.execute((ROOT / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
+            finally:
+                admin.execute("RESET ROLE")
+            admin.execute(sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
+                sql.Identifier(database), sql.Identifier(owner),
+            ))
+            assert admin.execute(
+                "SELECT has_table_privilege(%s, 'pg_catalog.pg_authid', 'SELECT')",
+                (owner,),
+            ).fetchone() == (False,)
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                sql.Identifier(provisioner),
+            ))
+            admin.execute(sql.SQL(
+                "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
+                "provision(name,uuid,uuid,integer,inet,integer,inet) TO {}"
+            ).format(sql.Identifier(provisioner)))
+            with connect(provisioner) as db:
+                for login, target, port in ((gateway, identity, 5432), (old_gateway, old_identity, 5433)):
+                    db.execute(
+                        "SELECT gasha_physical_witness.provision(%s,%s,%s,2,"
+                        "'127.0.0.1',%s,'127.0.0.1')",
+                        (login, *target, port),
+                    )
+            # Preserve a preexisting legacy binding; the migration never rewrites history.
+            admin.execute(binding, (*old_identity, legacy))
+            prior = admin.execute(
+                "SELECT * FROM gasha_physical_witness.retirement_observers"
+            ).fetchall()
+            definition = (
+                "SELECT pg_get_functiondef("
+                "'gasha_physical_witness.validate_observer_binding()'::regprocedure)"
+            )
+            old_definition = admin.execute(definition).fetchone()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                admin.execute(migration)
+            # A failed/aborted migration cannot partially change registration policy.
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
+                admin.execute(migration)
+                assert admin.execute(definition).fetchone() != old_definition
+            assert admin.execute(definition).fetchone() == old_definition
+            with admin.transaction():
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
+                admin.execute(migration)
+            assert admin.execute(
+                "SELECT has_table_privilege(%s, 'pg_catalog.pg_authid', 'SELECT')",
+                (owner,),
+            ).fetchone() == (False,)
+            assert admin.execute(
+                "SELECT * FROM gasha_physical_witness.retirement_observers"
+            ).fetchall() == prior
+            # Neither direct active registration nor foreign installation is eligible.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                admin.execute(binding, (*identity, active))
+            with pytest.raises(PermissionError, match="missing observer generation"):
+                provision_disabled_observer(admin, str(uuid4()), identity[1], observer)
+            with connect(provisioner) as db, pytest.raises(PermissionError):
+                provision_disabled_observer(db, *identity, observer)
+            # Even the protected owner, when assumed by an admin, is not a
+            # directly authenticated superuser for the credential check.
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(
+                    sql.Identifier(observer),
+                ))
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(binding, (*identity, observer))
+            oid = provision_disabled_observer(admin, *identity, observer)
+            created.append(observer)
+            assert admin.execute(
+                "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s", (oid,),
+            ).fetchone() == (False, True)
+            with pytest.raises(psycopg.OperationalError):
+                connect(observer).close()
+            assert admin.execute(
+                "SELECT login_oid FROM gasha_physical_witness.retirement_observers "
+                "WHERE installation = %s AND generation = %s", identity,
+            ).fetchone() == (oid,)
+            assert admin.execute(
+                "SELECT count(*) FROM gasha_physical_witness.observer_deadlines_v1"
+            ).fetchone() == (0,)
+            with connect(gateway) as db:
+                assert db.execute("SELECT 1").fetchone() == (1,)
+        finally:
+            if installed:
+                admin.execute("DROP SCHEMA gasha_physical_witness CASCADE")
+            if owner in created:
+                admin.execute(sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
+                    sql.Identifier(database), sql.Identifier(owner),
+                ))
+            for login in reversed(created):
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
