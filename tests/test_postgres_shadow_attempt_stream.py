@@ -31,10 +31,10 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
     stream = str(uuid4())
     header = f"v3 {identity[0]} {identity[1]} 127.0.0.1 5432 127.0.0.1 2\n".encode()
 
-    def connect(login):
+    def connect(login, *, bounded_observer=False):
         params = conninfo_to_dict(DSN)
         params.update(user=login, password=password)
-        if login == observer:
+        if login == observer or bounded_observer:
             params["options"] = (
                 "-c statement_timeout=3000 -c lock_timeout=3000 "
                 "-c idle_in_transaction_session_timeout=3000 -c idle_session_timeout=3000"
@@ -128,7 +128,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                 pytest.raises(psycopg.errors.InvalidParameterValue, match="missing committed"),
             ):
                 db.execute(match_journal, (*identity, stream, header))
-            with connect(foreign) as db:
+            with connect(foreign, bounded_observer=True) as db:
                 with pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"):
                     db.execute(match_journal, (*identity, stream, header))
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -410,6 +410,42 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     db.execute("SELECT set_config(%s, '3000', false)", (setting,))
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
 
+            # Hold the three witness relations whose row types or initial
+            # lookups could otherwise block before validation. The caller's
+            # 1s statement timeout is only a test watchdog: the expected
+            # rejection is the admission guard, not cancellation or lock wait.
+            with connect(observer) as db:
+                db.execute("SET statement_timeout = 1000")
+                db.execute("SET lock_timeout = 0")
+                with admin.transaction():
+                    admin.execute(
+                        "LOCK TABLE gasha_physical_witness.bindings, "
+                        "gasha_physical_witness.attempt_quarantine_v1, "
+                        "gasha_physical_witness.attempt_claims_v1 IN ACCESS EXCLUSIVE MODE"
+                    )
+                    with pytest.raises(
+                        psycopg.errors.InvalidParameterValue, match="bounded server timeouts",
+                    ):
+                        db.execute(match_journal, (*identity, stream, journal))
+                    # An admitted caller still gets an ordinary bounded lock
+                    # error rather than bypassing the held relation locks.
+                    db.execute("SET lock_timeout = 200")
+                    with pytest.raises(psycopg.errors.LockNotAvailable):
+                        db.execute(match_journal, (*identity, stream, journal))
+                assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
+                # A previous successful match does not exempt the next call.
+                # Arbitrary commands and idle limits remain caller-controlled;
+                # this is not a total direct-client lifetime fence.
+                db.execute("SET lock_timeout = 0")
+                for _ in range(3):
+                    assert db.execute("SELECT 1").fetchone() == (1,)
+                with pytest.raises(
+                    psycopg.errors.InvalidParameterValue, match="bounded server timeouts",
+                ):
+                    db.execute(match_journal, (*identity, stream, journal))
+                db.execute("SET lock_timeout = 3000")
+                assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
+
             # Observe actual server-side retirement of both idle and abandoned
             # transaction sessions without asking the client to close first.
             for in_transaction in (False, True):
@@ -460,7 +496,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     admin.execute(revoke)
                 assert db.execute(match_journal, (*identity, stream, journal)).fetchone() == (True,)
             with (
-                connect(writer) as db,
+                connect(writer, bounded_observer=True) as db,
                 pytest.raises(psycopg.errors.InsufficientPrivilege, match="unbound quarantine"),
             ):
                 db.execute(match_journal, (*identity, stream, journal))
