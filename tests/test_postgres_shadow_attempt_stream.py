@@ -1122,12 +1122,22 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                         admin.execute(migration)
                     assert admin.execute(definition).fetchone() == old_definition
+            # Base + v1 has the named trigger, but no transactional v2 receipt.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                admin.execute(inventory_migration)
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3')"
+            ).fetchone() == (None,)
             # A failed/aborted migration cannot partially change registration policy.
             with admin.transaction(force_rollback=True):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(migration)
                 assert admin.execute(definition).fetchone() != old_definition
             assert admin.execute(definition).fetchone() == old_definition
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.registration_receipt_v2')"
+            ).fetchone() == (None,)
             with admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(migration)
@@ -1145,6 +1155,28 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             ).fetchone()[0]
             with pytest.raises(psycopg.errors.UndefinedTable):
                 discover_legacy_containment(admin, old_identity[0])
+            for drift in (
+                "ALTER TABLE gasha_physical_witness.retirement_observers "
+                "DISABLE TRIGGER validate_disabled_observer_credentials",
+                "ALTER TABLE gasha_physical_witness.retirement_observers "
+                "DISABLE TRIGGER validate_retirement_observer",
+                "ALTER FUNCTION gasha_physical_witness.validate_observer_binding() "
+                "SET search_path = public",
+                "GRANT EXECUTE ON FUNCTION "
+                "gasha_physical_witness.validate_observer_binding() TO PUBLIC",
+                "GRANT SELECT ON gasha_physical_witness.retirement_observers TO PUBLIC",
+            ):
+                with admin.transaction(force_rollback=True):
+                    admin.execute(drift)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                        admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        admin.execute(inventory_migration)
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                admin.execute(inventory_migration)
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+            ).fetchone() == (None,)
             with admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(inventory_migration)

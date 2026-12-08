@@ -34,6 +34,15 @@ BEGIN
 END;
 $guard$;
 LOCK TABLE gasha_physical_witness.retirement_observers IN ACCESS EXCLUSIVE MODE;
+DO $provenance$
+BEGIN
+    IF pg_catalog.to_regclass('gasha_physical_witness.legacy_observer_inventory_v3') IS NOT NULL
+       OR pg_catalog.to_regclass('gasha_physical_witness.registration_receipt_v2') IS NOT NULL THEN
+        RAISE EXCEPTION 'existing inventory or receipt requires separate reconciliation'
+            USING ERRCODE = '42501';
+    END IF;
+END;
+$provenance$;
 
 CREATE OR REPLACE FUNCTION gasha_physical_witness.restricted_disabled_observer(p_oid oid)
 RETURNS boolean
@@ -130,3 +139,82 @@ CREATE TRIGGER validate_retirement_observer
     BEFORE INSERT ON gasha_physical_witness.retirement_observers
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_observer_binding();
 
+
+-- Capture exact installed catalog state in the same transaction as v2 DDL.
+-- OIDs pin identity within this installation; definitions detect replacement.
+CREATE FUNCTION gasha_physical_witness.registration_catalog_v2()
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT jsonb_build_object(
+        'schema', (SELECT jsonb_build_array(n.oid, n.nspowner, n.nspacl::text)
+                   FROM pg_namespace n WHERE n.nspname = 'gasha_physical_witness'),
+        'owner', (SELECT jsonb_build_array(r.oid, r.rolcanlogin, r.rolsuper,
+                         r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
+                         has_table_privilege(r.oid, 'pg_catalog.pg_authid', 'SELECT'),
+                         has_any_column_privilege(r.oid, 'pg_catalog.pg_authid', 'SELECT'),
+                         EXISTS (SELECT 1 FROM pg_auth_members m
+                                 WHERE m.member = r.oid OR m.roleid = r.oid))
+                  FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+                  WHERE n.nspname = 'gasha_physical_witness'),
+        'registration', (SELECT jsonb_build_array(c.oid, c.relowner, c.relacl::text,
+                                  c.relrowsecurity, c.relforcerowsecurity)
+                         FROM pg_class c
+                         WHERE c.oid = 'gasha_physical_witness.retirement_observers'::regclass),
+        'columns', (SELECT jsonb_agg(jsonb_build_array(a.attnum, a.attname, a.attacl::text)
+                                     ORDER BY a.attnum)
+                    FROM pg_attribute a
+                    WHERE a.attrelid = 'gasha_physical_witness.retirement_observers'::regclass
+                      AND a.attnum > 0 AND NOT a.attisdropped),
+        'triggers', (SELECT jsonb_agg(jsonb_build_array(t.oid, t.tgname, t.tgfoid,
+                                     t.tgenabled, pg_get_triggerdef(t.oid)) ORDER BY t.tgname)
+                     FROM pg_trigger t
+                     WHERE t.tgrelid = 'gasha_physical_witness.retirement_observers'::regclass
+                       AND NOT t.tgisinternal),
+        'functions', (SELECT jsonb_agg(jsonb_build_array(p.oid, p.proowner, p.proacl::text,
+                                      pg_get_functiondef(p.oid)) ORDER BY p.proname)
+                      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                      WHERE n.nspname = 'gasha_physical_witness'
+                        AND p.proname IN ('restricted_disabled_observer',
+                            'validate_disabled_observer_credentials', 'validate_observer_binding',
+                            'reject_mutation', 'registration_catalog_v2'))
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.registration_catalog_v2() FROM PUBLIC;
+
+-- Reject preexisting grants retained by CREATE OR REPLACE.
+DO $acl$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+        WHERE n.nspname = 'gasha_physical_witness'
+          AND p.proname IN ('restricted_disabled_observer',
+              'validate_disabled_observer_credentials', 'validate_observer_binding',
+              'reject_mutation', 'registration_catalog_v2')
+          AND a.grantee <> p.proowner
+    ) OR EXISTS (
+        SELECT 1 FROM pg_class c
+        CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+        WHERE c.oid = 'gasha_physical_witness.retirement_observers'::regclass
+          AND a.grantee <> c.relowner
+    ) OR EXISTS (
+        SELECT 1 FROM pg_attribute a
+        WHERE a.attrelid = 'gasha_physical_witness.retirement_observers'::regclass
+          AND a.attacl IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'registration catalog grants require reconciliation' USING ERRCODE = '42501';
+    END IF;
+END;
+$acl$;
+
+CREATE TABLE gasha_physical_witness.registration_receipt_v2 (
+    version integer PRIMARY KEY CHECK (version = 2),
+    catalog jsonb NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON gasha_physical_witness.registration_receipt_v2 FROM PUBLIC;
+INSERT INTO gasha_physical_witness.registration_receipt_v2 (version, catalog)
+VALUES (2, gasha_physical_witness.registration_catalog_v2());
+CREATE TRIGGER immutable_registration_receipt
+    BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
+    ON gasha_physical_witness.registration_receipt_v2
+    FOR EACH STATEMENT EXECUTE FUNCTION gasha_physical_witness.reject_mutation();

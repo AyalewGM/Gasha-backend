@@ -83,6 +83,22 @@ def provision_disabled_observer(db, installation, generation, login):
     return oid
 
 
+def _require_legacy_inventory_provenance(db):
+    # Missing receipts are errors, never an empty legacy inventory.
+    db.execute("LOCK TABLE gasha_physical_witness.retirement_observers IN SHARE MODE")
+    if db.execute(
+        """
+        SELECT 1 FROM gasha_physical_witness.inventory_receipt_v3 i
+        JOIN gasha_physical_witness.registration_receipt_v2 r ON r.version = 2
+        WHERE i.version = 3 AND i.registration_catalog = r.catalog
+          AND r.catalog = gasha_physical_witness.registration_catalog_v2()
+          AND i.inventory_oid = 'gasha_physical_witness.legacy_observer_inventory_v3'::regclass::oid
+          AND i.containment_oid = 'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid
+        """
+    ).fetchone() != (1,):
+        raise PermissionError("unverified legacy inventory provenance")
+
+
 def discover_legacy_containment(db, installation):
     """Discover the immutable v3 inventory, including previously sampled identities.
 
@@ -103,6 +119,7 @@ def discover_legacy_containment(db, installation):
             """,
         ).fetchone() != (True,):
             raise PermissionError("trusted legacy discovery administrator required")
+        _require_legacy_inventory_provenance(db)
         return db.execute(
             """
             SELECT generation::text, login_name, login_oid
@@ -168,6 +185,7 @@ def contain_unquarantined_legacy_observer(db, installation, generation, login, e
             """,
         ).fetchone() != (True,):
             raise PermissionError("trusted legacy containment administrator required")
+        _require_legacy_inventory_provenance(db)
         bound = db.execute(
             """
             SELECT login_oid FROM gasha_physical_witness.retirement_observers
