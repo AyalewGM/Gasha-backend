@@ -582,13 +582,15 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     child = subprocess.run(
                         [
                             sys.executable, "-c",
-                            "import os, sys, psycopg; "
-                            "sys.path.insert(0, sys.argv[1]); "
-                            "from shadow_observer_retirement import seal_observer_login; "
-                            "db = psycopg.connect(os.environ['GASHA_TEST_POSTGRES_DSN'], "
-                            "autocommit=True); "
-                            "seal_observer_login(db, *sys.argv[2:5], int(sys.argv[5])); "
-                            "os._exit(73)",
+                            (
+                                "import os, sys, psycopg; "
+                                "sys.path.insert(0, sys.argv[1]); "
+                                "from shadow_observer_retirement import seal_observer_login; "
+                                "db = psycopg.connect(os.environ['GASHA_TEST_POSTGRES_DSN'], "
+                                "autocommit=True); "
+                                "seal_observer_login(db, *sys.argv[2:5], int(sys.argv[5])); "
+                                "os._exit(73)"
+                            ),
                             str(ROOT / "scripts"), *identity, observer, str(observer_oid),
                         ],
                         capture_output=True, timeout=12, check=False,
