@@ -524,7 +524,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             # Keep the writer and unrelated client connected through the seal.
             from concurrent.futures import ThreadPoolExecutor
 
-            from shadow_observer_retirement import retire_observer_login
+            from shadow_observer_retirement import retire_observer_login, seal_observer_login
 
             observer_oid = admin.execute(
                 "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
@@ -569,6 +569,22 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         admin.execute("SELECT pg_sleep(0.05)")
                     else:
                         pytest.fail("active observer was not independently visible")
+                    # Stop after the committed seal, before any signal. A fresh
+                    # administrative connection must recover the same seal.
+                    with psycopg.connect(DSN, autocommit=True) as sealing_admin:
+                        seal_observer_login(sealing_admin, *identity, observer, observer_oid)
+                    seal = admin.execute(
+                        "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
+                    ).fetchall()
+                    assert len(seal) == 1
+                    assert seal[0][2:4] == (observer_oid, observer)
+                    assert idle.execute("SELECT 1").fetchone() == (1,)
+                    with pytest.raises(psycopg.OperationalError):
+                        connect(observer).close()
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        idle.execute("SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        admin.execute("DELETE FROM gasha_physical_witness.observer_cutoff_seals_v1")
                     retire_observer_login(admin, *identity, observer, observer_oid)
                     with pytest.raises(psycopg.OperationalError):
                         future.result(timeout=5)
@@ -576,8 +592,11 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     idle.execute("SELECT 1")
                 with pytest.raises(psycopg.OperationalError):
                     connect(observer).close()
-                # Re-running retirement after a crash cannot re-enable login.
+                # Re-running retirement must preserve the original seal.
                 retire_observer_login(admin, *identity, observer, observer_oid)
+                assert admin.execute(
+                    "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
+                ).fetchall() == seal
                 assert admin.execute(
                     "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
                     (observer_oid,),

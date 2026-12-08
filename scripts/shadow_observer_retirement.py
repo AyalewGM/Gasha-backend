@@ -9,7 +9,17 @@ from time import monotonic, sleep
 from psycopg import sql
 
 
+def seal_observer_login(db, installation, generation, login, expected_oid):
+    """Commit only the irreversible credential cutoff and durable seal."""
+    _cutoff(db, installation, generation, login, expected_oid, seal_only=True)
+
+
 def retire_observer_login(db, installation, generation, login, expected_oid):
+    """Resume a sealed cutoff or seal first, then attempt session retirement."""
+    _cutoff(db, installation, generation, login, expected_oid, seal_only=False)
+
+
+def _cutoff(db, installation, generation, login, expected_oid, *, seal_only):
     """Commit NOLOGIN before signaling matching client sessions.
 
     Use a separate, trusted administrative connection. A failed or ambiguous
@@ -50,17 +60,56 @@ def retire_observer_login(db, installation, generation, login, expected_oid):
         if row is None or row[:2] != (expected_oid, login):
             raise PermissionError("unbound or non-dedicated observer retirement target")
 
+    def read_seal():
+        return db.execute(
+            """
+            SELECT login_oid, login_name, witness_started
+            FROM gasha_physical_witness.observer_cutoff_seals_v1
+            WHERE installation = %s AND generation = %s
+            """,
+            (installation, generation),
+        ).fetchone()
+
     with db.transaction():
         db.execute("SET LOCAL statement_timeout = 3000")
         db.execute("SET LOCAL lock_timeout = 3000")
         db.execute("SET LOCAL synchronous_commit = on")
         original = identity()
         require_identity(original)
-        db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
-        sealed = identity()
-        require_identity(sealed)
-        if sealed[2:4] != (False, True) or sealed[4] != original[4]:
-            raise PermissionError("observer retirement identity changed")
+        # Serialize cooperating cutoff invocations; external role DDL still
+        # requires the trusted operator's exclusive administrative control.
+        bound = db.execute(
+            """
+            SELECT login_oid FROM gasha_physical_witness.retirement_observers
+            WHERE installation = %s AND generation = %s FOR UPDATE
+            """,
+            (installation, generation),
+        ).fetchone()
+        if bound != (expected_oid,):
+            raise PermissionError("observer retirement binding changed")
+        original = identity()
+        require_identity(original)
+        expected_seal = (expected_oid, login, original[4])
+        existing = read_seal()
+        if existing is None:
+            db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
+            sealed = identity()
+            require_identity(sealed)
+            if sealed[2:4] != (False, True) or sealed[4] != original[4]:
+                raise PermissionError("observer retirement identity changed")
+            db.execute(
+                """
+                INSERT INTO gasha_physical_witness.observer_cutoff_seals_v1
+                    (installation, generation, login_oid, login_name, witness_started)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (installation, generation, *expected_seal),
+            )
+        elif existing != expected_seal or original[2:4] != (False, True):
+            raise PermissionError("observer retirement seal changed")
+
+    if seal_only:
+        return
 
     # The role change must be committed before any session signal. A crash after
     # commit cannot deliberately restore credentials. Repeat from fresh snapshots.
@@ -71,7 +120,10 @@ def retire_observer_login(db, installation, generation, login, expected_oid):
             db.execute("SET LOCAL lock_timeout = 1000")
             current = identity()
             require_identity(current)
-            if current[2:4] != (False, True) or current[4] != original[4]:
+            if (
+                current[2:4] != (False, True) or current[4] != original[4]
+                or read_seal() != expected_seal
+            ):
                 raise PermissionError("observer retirement seal changed")
             db.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
             sessions = db.execute(
