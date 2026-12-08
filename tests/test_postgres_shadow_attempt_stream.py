@@ -23,6 +23,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict
     from shadow_attempt_writer import AttemptStreamWriter
+    from shadow_observer_retirement import provision_disabled_observer
     from shadow_protected_admission import AdmissionManifest
     from shadow_quarantine_journal_observer import locked_journal
 
@@ -53,7 +54,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
         created = []
         installed = False
         try:
-            for login in names:
+            for login in names[:-1]:
                 admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                     sql.Identifier(login), sql.Literal(password),
                 ))
@@ -61,7 +62,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             admin.execute((ROOT / "db/shadow_physical_admission_witness.sql").read_text())
             installed = True
             admin.execute((ROOT / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
-            for login in names:
+            for login in names[:-1]:
                 admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
                     sql.Identifier(login),
                 ))
@@ -115,16 +116,52 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             match_journal = (
                 "SELECT gasha_physical_witness.match_attempt_quarantine_journal_v1(%s,%s,%s,%s)"
             )
+            # Provision a new identity without authorizing authentication.
+            with connect(foreign) as db, pytest.raises(
+                PermissionError, match="trusted observer provisioning",
+            ):
+                provision_disabled_observer(db, *identity, observer)
+            with pytest.raises(PermissionError, match="missing observer generation"):
+                provision_disabled_observer(admin, identity[0], str(uuid4()), observer)
+            with pytest.raises(psycopg.errors.DuplicateObject):
+                provision_disabled_observer(admin, *identity, writer)
+            assert admin.execute(
+                "SELECT * FROM gasha_physical_witness.retirement_observers",
+            ).fetchall() == []
+            assert admin.execute(
+                "SELECT rolname FROM pg_roles WHERE rolname = %s", (observer,),
+            ).fetchone() is None
+            disabled_oid = provision_disabled_observer(admin, *identity, observer)
+            created.append(observer)
+            assert admin.execute(
+                "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
+                (disabled_oid,),
+            ).fetchone() == (False, True)
+            assert admin.execute(
+                "SELECT login_oid FROM gasha_physical_witness.retirement_observers "
+                "WHERE installation = %s AND generation = %s", identity,
+            ).fetchone() == (disabled_oid,)
+            with pytest.raises(psycopg.OperationalError):
+                connect(observer).close()
+            duplicate = observer + "_duplicate"
+            with pytest.raises(PermissionError, match="already bound"):
+                provision_disabled_observer(admin, *identity, duplicate)
+            assert admin.execute(
+                "SELECT rolname FROM pg_roles WHERE rolname = %s", (duplicate,),
+            ).fetchone() is None
+            # Test fixture only: exercise the legacy active-observer cutoff.
+            # No production admission or credential issuance is introduced.
+            admin.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(
+                sql.Identifier(observer), sql.Literal(password),
+            ))
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA gasha_physical_witness TO {}").format(
+                sql.Identifier(observer),
+            ))
             for login in (observer, foreign, writer):
                 admin.execute(sql.SQL(
                     "GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                     "match_attempt_quarantine_journal_v1(uuid,uuid,uuid,bytea) TO {}"
                 ).format(sql.Identifier(login)))
-            admin.execute(
-                "INSERT INTO gasha_physical_witness.retirement_observers "
-                "SELECT %s::uuid, %s::uuid, oid FROM pg_roles WHERE rolname = %s",
-                (*identity, observer),
-            )
             with (
                 connect(observer) as db,
                 pytest.raises(psycopg.errors.InvalidParameterValue, match="missing committed"),

@@ -9,6 +9,80 @@ from time import monotonic, sleep
 from psycopg import sql
 
 
+def provision_disabled_observer(db, installation, generation, login):
+    """Create and bind a fresh NOLOGIN identity, never admit it.
+
+    Trusted witness operator only; no password, role membership, grants,
+    adoption of existing roles, or activation. The separate admission
+    supervisor must be implemented before any production login is enabled.
+    """
+    if (
+        not db.autocommit or db.info.transaction_status != 0
+        or type(login) is not str or not login.isascii()
+        or not login.isidentifier() or not 1 <= len(login) <= 63
+    ):
+        raise ValueError("observer provisioning requires idle admin and valid role name")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        db.execute("SET LOCAL synchronous_commit = on")
+        trusted = db.execute(
+            """
+            SELECT current_user = session_user AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles
+                WHERE rolname = session_user AND rolsuper
+            )
+            """,
+        ).fetchone()
+        if trusted != (True,):
+            raise PermissionError("trusted observer provisioning administrator required")
+        binding = db.execute(
+            """
+            SELECT 1 FROM gasha_physical_witness.bindings
+            WHERE installation = %s AND generation = %s FOR UPDATE
+            """,
+            (installation, generation),
+        ).fetchone()
+        if binding != (1,):
+            raise PermissionError("missing observer generation binding")
+        if db.execute(
+            """
+            SELECT 1 FROM gasha_physical_witness.retirement_observers
+            WHERE installation = %s AND generation = %s
+            """,
+            (installation, generation),
+        ).fetchone() is not None:
+            raise PermissionError("observer generation already bound")
+        # CREATE, not ALTER or IF EXISTS: never adopt an existing login.
+        db.execute(sql.SQL(
+            "CREATE ROLE {} NOLOGIN PASSWORD NULL NOSUPERUSER NOCREATEDB "
+            "NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT"
+        ).format(sql.Identifier(login)))
+        target = db.execute(
+            """
+            SELECT r.oid FROM pg_catalog.pg_authid r
+            WHERE r.rolname = %s AND NOT r.rolcanlogin AND r.rolpassword IS NULL
+              AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                       OR r.rolreplication OR r.rolbypassrls OR r.rolinherit)
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
+                              WHERE m.member = r.oid OR m.roleid = r.oid)
+            """,
+            (login,),
+        ).fetchone()
+        if target is None:
+            raise PermissionError("disabled observer identity not verified")
+        oid = target[0]
+        db.execute(
+            """
+            INSERT INTO gasha_physical_witness.retirement_observers
+                (installation, generation, login_oid)
+            VALUES (%s, %s, %s)
+            """,
+            (installation, generation, oid),
+        )
+    return oid
+
+
 def seal_observer_login(db, installation, generation, login, expected_oid):
     """Commit only the irreversible credential cutoff and durable seal."""
     _cutoff(db, installation, generation, login, expected_oid, seal_only=True)
