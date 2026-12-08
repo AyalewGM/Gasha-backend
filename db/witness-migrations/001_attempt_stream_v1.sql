@@ -732,9 +732,10 @@ CREATE FUNCTION gasha_physical_witness.match_attempt_quarantine_journal_v1(
 ) RETURNS boolean
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $witness$
 DECLARE
-    v_binding gasha_physical_witness.bindings%ROWTYPE;
-    v_quarantine gasha_physical_witness.attempt_quarantine_v1%ROWTYPE;
-    v_claim gasha_physical_witness.attempt_claims_v1%ROWTYPE;
+    -- Avoid resolving witness relation row types before admission checks.
+    v_binding record;
+    v_quarantine record;
+    v_claim record;
     v_header text;
     v_journal text;
     v_prefix text;
@@ -744,6 +745,20 @@ DECLARE
     v_digest text;
     v_caller oid;
 BEGIN
+    -- Reject unsafe settings before the first witness relation lookup. This
+    -- reduces pre-admission lock exposure, not total client session lifetime.
+    -- PostgreSQL 16 timeouts are caller-adjustable. Require bounded settings
+    -- at admission, but do not mistake this for a lifetime fence against a
+    -- client that changes settings or keeps issuing commands after this call.
+    IF (SELECT count(*) FROM pg_catalog.pg_settings
+        WHERE CASE
+            WHEN name IN ('statement_timeout', 'lock_timeout',
+                          'idle_in_transaction_session_timeout', 'idle_session_timeout')
+                AND unit = 'ms' THEN setting::integer BETWEEN 1 AND 3000
+            ELSE false
+        END) <> 4 THEN
+        RAISE EXCEPTION 'quarantine observer requires bounded server timeouts' USING ERRCODE = '22023';
+    END IF;
     SELECT r.oid INTO v_caller FROM pg_catalog.pg_roles r WHERE r.rolname = session_user;
     SELECT b.* INTO v_binding
     FROM gasha_physical_witness.bindings b
@@ -776,18 +791,6 @@ BEGIN
     IF pg_catalog.current_setting('transaction_isolation') <> 'read committed'
         OR pg_catalog.current_setting('max_prepared_transactions') <> '0' THEN
         RAISE EXCEPTION 'quarantine match requires fresh non-prepared transactions' USING ERRCODE = '22023';
-    END IF;
-    -- PostgreSQL 16 timeouts are caller-adjustable. Require bounded settings
-    -- at admission, but do not mistake this for a lifetime fence against a
-    -- client that changes settings or keeps issuing commands after this call.
-    IF (SELECT count(*) FROM pg_catalog.pg_settings
-        WHERE CASE
-            WHEN name IN ('statement_timeout', 'lock_timeout',
-                          'idle_in_transaction_session_timeout', 'idle_session_timeout')
-                AND unit = 'ms' THEN setting::integer BETWEEN 1 AND 3000
-            ELSE false
-        END) <> 4 THEN
-        RAISE EXCEPTION 'quarantine observer requires bounded server timeouts' USING ERRCODE = '22023';
     END IF;
     PERFORM gasha_physical_witness.require_v1_durability();
     SELECT * INTO v_quarantine FROM gasha_physical_witness.attempt_quarantine_v1 q
