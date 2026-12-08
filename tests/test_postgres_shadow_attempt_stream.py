@@ -1135,7 +1135,7 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 (
                     "CREATE OR REPLACE FUNCTION gasha_physical_witness.reject_mutation() "
                     "RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp "
-                    "AS $ BEGIN RETURN NULL; END; $"
+                    "AS $guard$ BEGIN RETURN NULL; END; $guard$"
                 ),
                 (
                     "ALTER FUNCTION gasha_physical_witness.reject_mutation() "
