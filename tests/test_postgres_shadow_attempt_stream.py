@@ -519,6 +519,74 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             ).fetchone() == (1,)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 admin.execute("DELETE FROM gasha_physical_witness.attempt_events_v1")
+
+            # Independent admin cutoff, not an observer-controlled timeout.
+            # Keep the writer and unrelated client connected through the seal.
+            from concurrent.futures import ThreadPoolExecutor
+
+            from shadow_observer_retirement import retire_observer_login
+
+            observer_oid = admin.execute(
+                "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
+            ).fetchone()[0]
+            snapshot = admin.execute(
+                "SELECT * FROM gasha_physical_witness.attempt_quarantine_v1",
+            ).fetchall()
+            with (
+                ExitStack() as stack,
+                connect(writer) as unaffected_writer,
+                connect(foreign) as unaffected_foreign,
+            ):
+                idle = connect(observer)
+                stack.callback(idle.close)
+                active = connect(observer)
+                stack.callback(active.close)
+                for db in (idle, active):
+                    db.execute("SET statement_timeout = 0")
+                    db.execute("SET lock_timeout = 0")
+                    db.execute("SET idle_session_timeout = 0")
+                    db.execute("SET idle_in_transaction_session_timeout = 0")
+                    for _ in range(3):
+                        assert db.execute("SELECT 1").fetchone() == (1,)
+                with pytest.raises(PermissionError):
+                    retire_observer_login(admin, *identity, writer, oid)
+                with pytest.raises(PermissionError):
+                    retire_observer_login(admin, *identity, observer, oid)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    retire_observer_login(idle, *identity, observer, observer_oid)
+                assert idle.execute("SELECT 1").fetchone() == (1,)
+
+                pid = active.info.backend_pid
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(active.execute, "SELECT pg_sleep(10)")
+                    for _ in range(100):
+                        if admin.execute(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                            "WHERE pid = %s AND state = 'active' AND query = 'SELECT pg_sleep(10)')",
+                            (pid,),
+                        ).fetchone() == (True,):
+                            break
+                        admin.execute("SELECT pg_sleep(0.05)")
+                    else:
+                        pytest.fail("active observer was not independently visible")
+                    retire_observer_login(admin, *identity, observer, observer_oid)
+                    with pytest.raises(psycopg.OperationalError):
+                        future.result(timeout=5)
+                with pytest.raises(psycopg.OperationalError):
+                    idle.execute("SELECT 1")
+                with pytest.raises(psycopg.OperationalError):
+                    connect(observer).close()
+                # Re-running retirement after a crash cannot re-enable login.
+                retire_observer_login(admin, *identity, observer, observer_oid)
+                assert admin.execute(
+                    "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
+                    (observer_oid,),
+                ).fetchone() == (False, True)
+                assert latest(unaffected_writer) == (1, sha256(journal).hexdigest())
+                assert unaffected_foreign.execute("SELECT 1").fetchone() == (1,)
+            assert admin.execute(
+                "SELECT * FROM gasha_physical_witness.attempt_quarantine_v1",
+            ).fetchall() == snapshot
         finally:
             if installed:
                 admin.execute("DROP SCHEMA gasha_physical_witness CASCADE")
