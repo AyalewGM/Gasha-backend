@@ -92,7 +92,13 @@ def discover_retirement_work(db, installation):
 
 
 def arm_observer_deadline(db, installation, generation, lifetime_seconds=10):
-    """Persist one non-renewable post-quarantine deadline as trusted admin."""
+    """Atomically arm a deadline and cap password authentication as trusted admin.
+
+    PostgreSQL checks VALID UNTIL for password authentication even when the
+    independent controller is absent. This does not fence non-password HBA
+    methods, established sessions, or a backward database clock adjustment.
+    The trusted operator still must serialize role DDL and fence admission.
+    """
     if (
         not db.autocommit or db.info.transaction_status != 0
         or type(lifetime_seconds) is not int or not 1 <= lifetime_seconds <= 10
@@ -128,12 +134,40 @@ def arm_observer_deadline(db, installation, generation, lifetime_seconds=10):
               AND NOT EXISTS (SELECT 1 FROM gasha_physical_witness.bindings b
                               WHERE b.login_oid = r.oid)
             ON CONFLICT DO NOTHING
-            RETURNING deadline_at
+            RETURNING login_oid, login_name, deadline_at
             """,
             (lifetime_seconds, installation, generation),
         ).fetchone()
         if target is None:
             raise PermissionError("missing eligible observer or deadline already armed")
+        oid, login, deadline = target
+        # Keep any earlier expiry; NULL means the password has no expiration.
+        # Use server-formatted text because ALTER ROLE requires a string literal.
+        expiry = db.execute(
+            """
+            SELECT LEAST(rolvaliduntil, %s::timestamptz)::text
+            FROM pg_catalog.pg_authid
+            WHERE oid = %s::oid AND rolname = %s AND rolcanlogin
+            """,
+            (deadline, oid, login),
+        ).fetchone()
+        if expiry is None or expiry[0] is None:
+            raise PermissionError("observer password expiry identity changed")
+        db.execute(sql.SQL("ALTER ROLE {} VALID UNTIL {}").format(
+            sql.Identifier(login), sql.Literal(expiry[0]),
+        ))
+        # If the catalog change cannot be verified, roll back the deadline too.
+        capped = db.execute(
+            """
+            SELECT rolvaliduntil IS NOT NULL AND rolvaliduntil <= %s::timestamptz
+                   AND rolvaliduntil = %s::timestamptz
+            FROM pg_catalog.pg_authid
+            WHERE oid = %s::oid AND rolname = %s AND rolcanlogin
+            """,
+            (deadline, expiry[0], oid, login),
+        ).fetchone()
+        if capped != (True,):
+            raise PermissionError("observer password expiry not bound")
 
 
 def enforce_observer_deadline(db, installation, generation):

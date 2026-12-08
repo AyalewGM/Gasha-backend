@@ -594,11 +594,22 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         admin.execute("SELECT pg_sleep(0.05)")
                     else:
                         pytest.fail("active observer was not independently visible")
+                    assert admin.execute(
+                        "SELECT rolvaliduntil FROM pg_authid WHERE oid = %s", (observer_oid,),
+                    ).fetchone() == (None,)
                     arm_observer_deadline(admin, *identity, lifetime_seconds=2)
                     deadline = admin.execute(
                         "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
                     ).fetchone()
                     assert deadline[2:4] == (observer_oid, observer)
+                    assert admin.execute(
+                        "SELECT rolvaliduntil FROM pg_authid WHERE oid = %s", (observer_oid,),
+                    ).fetchone() == (deadline[-1],)
+                    # The ordinary observer cannot extend its own expiry.
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        idle.execute(sql.SQL("ALTER ROLE {} VALID UNTIL 'infinity'").format(
+                            sql.Identifier(observer),
+                        ))
                     with pytest.raises(PermissionError, match="already armed"):
                         arm_observer_deadline(admin, *identity)
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -644,6 +655,19 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     else:
                         pytest.fail("durable overdue deadline not discovered")
                     assert discover_retirement_work(admin, str(uuid4())) == []
+                    # Before any NOLOGIN seal or controller recovery, password
+                    # authentication itself must reject a fresh connection.
+                    assert admin.execute(
+                        "SELECT rolcanlogin, rolpassword IS NOT NULL, "
+                        "rolvaliduntil <= clock_timestamp() FROM pg_authid WHERE oid = %s",
+                        (observer_oid,),
+                    ).fetchone() == (True, True, True)
+                    with pytest.raises(psycopg.OperationalError, match="password authentication failed"):
+                        connect(observer).close()
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
+                    ).fetchall() == []
+                    assert idle.execute("SELECT 1").fetchone() == (1,)
                     # Run the independent deadline controller in a distinct process.
                     # Inject abrupt exit at the recovery boundary, after the
                     # controller itself commits the seal. The DSN stays in env.
