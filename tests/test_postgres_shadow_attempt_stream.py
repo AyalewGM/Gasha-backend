@@ -601,6 +601,37 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         admin.execute("DELETE FROM gasha_physical_witness.observer_deadlines_v1")
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         enforce_observer_deadline(idle, *identity)
+                    # Lose a separate controller before sealing, after it has read
+                    # the committed deadline. The restarted controller must use the
+                    # original record, not arm a replacement.
+                    lost = subprocess.run(
+                        [
+                            sys.executable, "-c",
+                            (
+                                "import os, sys; "
+                                "from psycopg.conninfo import conninfo_to_dict; "
+                                "sys.path.insert(0, sys.argv[1]); "
+                                "import shadow_observer_retirement as retirement; "
+                                "from shadow_observer_controller_service import "
+                                "run_configured_deadline; "
+                                "retirement.sleep = lambda _: os.kill(os.getpid(), 9); "
+                                "run_configured_deadline(conninfo_to_dict("
+                                "os.environ['GASHA_TEST_POSTGRES_DSN']), *sys.argv[2:4])"
+                            ),
+                            str(ROOT / "scripts"), *identity,
+                        ],
+                        capture_output=True, timeout=12, check=False,
+                    )
+                    assert lost.returncode == -9
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.observer_deadlines_v1",
+                    ).fetchone() == deadline
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
+                    ).fetchall() == []
+                    assert admin.execute(
+                        "SELECT rolcanlogin FROM pg_authid WHERE oid = %s", (observer_oid,),
+                    ).fetchone() == (True,)
                     # Run the independent deadline controller in a distinct process.
                     # Inject abrupt exit at the recovery boundary, after the
                     # controller itself commits the seal. The DSN stays in env.
@@ -639,8 +670,9 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                     with pytest.raises(PermissionError, match="missing bound observer cutoff seal"):
                         recover_sealed_observer(admin, identity[0], str(uuid4()))
                     assert idle.execute("SELECT 1").fetchone() == (1,)
-                    with psycopg.connect(DSN, autocommit=True) as recovery_admin:
-                        enforce_observer_deadline(recovery_admin, *identity)
+                    from shadow_observer_controller_service import run_configured_deadline
+
+                    run_configured_deadline(conninfo_to_dict(DSN), *identity)
                     with pytest.raises(psycopg.OperationalError):
                         future.result(timeout=5)
                 with pytest.raises(psycopg.OperationalError):

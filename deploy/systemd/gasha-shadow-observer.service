@@ -1,0 +1,28 @@
+# Witness-administration host ONLY; never install on the worker host.
+# Synthetic candidate, no [Install] section or activation marker shipped.
+[Unit]
+Description=Gasha independent synthetic observer cutoff controller (default off)
+ConditionPathExists=/etc/gasha-shadow-observer/synthetic-enabled
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=root
+Group=root
+LoadCredential=controller.json:/etc/gasha-shadow-observer/controller.json
+ExecStart=/opt/gasha-shadow/venv/bin/python -I -c 'import sys; sys.path.insert(0, "/opt/gasha-shadow/scripts"); from shadow_observer_controller_service import main; main()'
+WorkingDirectory=/
+StandardInput=null
+StandardOutput=null
+StandardError=null
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+KillMode=control-group
+Restart=on-failure
+RestartSec=1
+RuntimeMaxSec=30
+TimeoutStopSec=3
+UMask=0077
