@@ -19,7 +19,40 @@ def retire_observer_login(db, installation, generation, login, expected_oid):
     _cutoff(db, installation, generation, login, expected_oid, seal_only=False)
 
 
-def _cutoff(db, installation, generation, login, expected_oid, *, seal_only):
+def recover_sealed_observer(db, installation, generation):
+    """Discover a committed cutoff for one configured generation and resume it.
+
+    Never create a seal on the recovery path. The caller must be a separate
+    trusted administrator with the same dedicated-role/serialized-DDL contract.
+    A successful return is only sampled absence, not release authorization.
+    """
+    if not db.autocommit or db.info.transaction_status != 0:
+        raise ValueError("observer recovery requires idle admin connection")
+    with db.transaction():
+        db.execute("SET LOCAL statement_timeout = 3000")
+        db.execute("SET LOCAL lock_timeout = 3000")
+        target = db.execute(
+            """
+            SELECT s.login_oid, s.login_name
+            FROM gasha_physical_witness.observer_cutoff_seals_v1 s
+            JOIN gasha_physical_witness.retirement_observers o
+              USING (installation, generation)
+            WHERE s.installation = %s AND s.generation = %s
+              AND s.login_oid = o.login_oid
+              AND current_user = session_user
+              AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles a
+                          WHERE a.rolname = session_user AND a.rolsuper)
+            """,
+            (installation, generation),
+        ).fetchone()
+        if target is None:
+            raise PermissionError("missing bound observer cutoff seal")
+    oid, login = target
+    _cutoff(db, installation, generation, login, oid, seal_only=False, require_existing=True)
+
+
+def _cutoff(db, installation, generation, login, expected_oid, *, seal_only,
+            require_existing=False):
     """Commit NOLOGIN before signaling matching client sessions.
 
     Use a separate, trusted administrative connection. A failed or ambiguous
@@ -92,6 +125,8 @@ def _cutoff(db, installation, generation, login, expected_oid, *, seal_only):
         expected_seal = (expected_oid, login, original[4])
         existing = read_seal()
         if existing is None:
+            if require_existing:
+                raise PermissionError("missing bound observer cutoff seal")
             db.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(sql.Identifier(login)))
             sealed = identity()
             require_identity(sealed)

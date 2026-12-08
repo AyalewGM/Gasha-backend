@@ -1,6 +1,8 @@
 """Disposable PostgreSQL tests for the additive v1 witness stream migration."""
 import os
 import socket
+import subprocess
+import sys
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
@@ -524,7 +526,7 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
             # Keep the writer and unrelated client connected through the seal.
             from concurrent.futures import ThreadPoolExecutor
 
-            from shadow_observer_retirement import retire_observer_login, seal_observer_login
+            from shadow_observer_retirement import recover_sealed_observer, retire_observer_login
 
             observer_oid = admin.execute(
                 "SELECT oid FROM pg_roles WHERE rolname = %s", (observer,),
@@ -555,24 +557,43 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     retire_observer_login(idle, *identity, observer, observer_oid)
                 assert idle.execute("SELECT 1").fetchone() == (1,)
+                with pytest.raises(PermissionError, match="missing bound observer cutoff seal"):
+                    recover_sealed_observer(admin, *identity)
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_authid WHERE oid = %s", (observer_oid,),
+                ).fetchone() == (True,)
 
                 pid = active.info.backend_pid
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(active.execute, "SELECT pg_sleep(10)")
+                    future = pool.submit(active.execute, "SELECT pg_sleep(30)")
                     for _ in range(100):
                         if admin.execute(
                             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                            "WHERE pid = %s AND state = 'active' AND query = 'SELECT pg_sleep(10)')",
+                            "WHERE pid = %s AND state = 'active' AND query = 'SELECT pg_sleep(30)')",
                             (pid,),
                         ).fetchone() == (True,):
                             break
                         admin.execute("SELECT pg_sleep(0.05)")
                     else:
                         pytest.fail("active observer was not independently visible")
-                    # Stop after the committed seal, before any signal. A fresh
-                    # administrative connection must recover the same seal.
-                    with psycopg.connect(DSN, autocommit=True) as sealing_admin:
-                        seal_observer_login(sealing_admin, *identity, observer, observer_oid)
+                    # A distinct admin process exits abruptly after committing the
+                    # seal, before it can send any signal. DSN stays in the test
+                    # environment, not in the subprocess arguments.
+                    child = subprocess.run(
+                        [
+                            sys.executable, "-c",
+                            "import os, sys, psycopg; "
+                            "sys.path.insert(0, sys.argv[1]); "
+                            "from shadow_observer_retirement import seal_observer_login; "
+                            "db = psycopg.connect(os.environ['GASHA_TEST_POSTGRES_DSN'], "
+                            "autocommit=True); "
+                            "seal_observer_login(db, *sys.argv[2:5], int(sys.argv[5])); "
+                            "os._exit(73)",
+                            str(ROOT / "scripts"), *identity, observer, str(observer_oid),
+                        ],
+                        capture_output=True, timeout=12, check=False,
+                    )
+                    assert child.returncode == 73
                     seal = admin.execute(
                         "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
                     ).fetchall()
@@ -585,15 +606,21 @@ def test_attempt_stream_v1_authenticated_append_and_restart(monkeypatch, tmp_pat
                         idle.execute("SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1")
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         admin.execute("DELETE FROM gasha_physical_witness.observer_cutoff_seals_v1")
-                    retire_observer_login(admin, *identity, observer, observer_oid)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                        recover_sealed_observer(idle, *identity)
+                    with pytest.raises(PermissionError, match="missing bound observer cutoff seal"):
+                        recover_sealed_observer(admin, identity[0], str(uuid4()))
+                    assert idle.execute("SELECT 1").fetchone() == (1,)
+                    with psycopg.connect(DSN, autocommit=True) as recovery_admin:
+                        recover_sealed_observer(recovery_admin, *identity)
                     with pytest.raises(psycopg.OperationalError):
                         future.result(timeout=5)
                 with pytest.raises(psycopg.OperationalError):
                     idle.execute("SELECT 1")
                 with pytest.raises(psycopg.OperationalError):
                     connect(observer).close()
-                # Re-running retirement must preserve the original seal.
-                retire_observer_login(admin, *identity, observer, observer_oid)
+                # Re-running discovery and recovery must preserve the original seal.
+                recover_sealed_observer(admin, *identity)
                 assert admin.execute(
                     "SELECT * FROM gasha_physical_witness.observer_cutoff_seals_v1",
                 ).fetchall() == seal
