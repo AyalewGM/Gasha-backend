@@ -9,7 +9,23 @@ BEGIN
         SELECT 1 FROM pg_catalog.pg_namespace n
         JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
         WHERE n.nspname = 'gasha_physical_witness'
-          AND r.rolname = current_user AND NOT r.rolcanlogin AND NOT r.rolsuper
+          AND r.rolname = current_user AND NOT r.rolcanlogin
+          AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                   OR r.rolreplication OR r.rolbypassrls)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_auth_members m
+              WHERE m.member = r.oid OR m.roleid = r.oid
+          )
+          AND NOT pg_catalog.has_table_privilege(r.oid, 'pg_catalog.pg_authid', 'SELECT')
+          AND NOT pg_catalog.has_any_column_privilege(r.oid, 'pg_catalog.pg_authid', 'SELECT')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_class c
+              WHERE c.relnamespace = n.oid AND c.relowner <> r.oid
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_proc p
+              WHERE p.pronamespace = n.oid AND p.proowner <> r.oid
+          )
     ) OR NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = session_user AND r.rolsuper
     ) OR pg_catalog.to_regclass('gasha_physical_witness.observer_deadlines_v1') IS NULL THEN

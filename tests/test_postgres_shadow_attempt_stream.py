@@ -1094,6 +1094,28 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             old_definition = admin.execute(definition).fetchone()
             with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
                 admin.execute(migration)
+            # NOLOGIN alone does not make the schema owner protected.
+            owner_name = sql.Identifier(owner)
+            provisioner_name = sql.Identifier(provisioner)
+            for drift in (
+                sql.SQL("GRANT {} TO {}").format(owner_name, provisioner_name),
+                sql.SQL("GRANT {} TO {}").format(provisioner_name, owner_name),
+                sql.SQL("ALTER ROLE {} CREATEROLE").format(owner_name),
+                sql.SQL("ALTER ROLE {} CREATEDB").format(owner_name),
+                sql.SQL("ALTER ROLE {} REPLICATION").format(owner_name),
+                sql.SQL("ALTER ROLE {} BYPASSRLS").format(owner_name),
+                sql.SQL("GRANT SELECT ON pg_catalog.pg_authid TO {}").format(owner_name),
+                sql.SQL("GRANT SELECT (rolpassword) ON pg_catalog.pg_authid TO {}").format(owner_name),
+                sql.SQL("ALTER TABLE gasha_physical_witness.observer_deadlines_v1 OWNER TO {}").format(
+                    provisioner_name,
+                ),
+            ):
+                with admin.transaction(force_rollback=True):
+                    admin.execute(drift)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                        admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        admin.execute(migration)
+                    assert admin.execute(definition).fetchone() == old_definition
             # A failed/aborted migration cannot partially change registration policy.
             with admin.transaction(force_rollback=True):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
