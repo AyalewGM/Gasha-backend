@@ -61,18 +61,28 @@ def snapshot():
     return pids[0][-1], fields
 
 pid, fields = snapshot()
-expected_start = int(datetime.fromisoformat(policy["postmaster_started"]).timestamp())
+expected_start = policy["postmaster_lockfile_epoch"]
+sql_start = int(datetime.fromisoformat(policy["postmaster_started"]).timestamp())
 diagnostics = {
     "namespace_pid_matches": fields[0] == pid,
     "directory_matches": fields[1] == policy["data_directory"],
     "startup_epoch_matches": int(fields[2]) == expected_start,
     "startup_epoch_delta_seconds": int(fields[2]) - expected_start,
+    "sql_start_delta_seconds": int(fields[2]) - sql_start,
     "port_matches": int(fields[3]) == policy["target_port"],
 }
 print(json.dumps(diagnostics, sort_keys=True), flush=True)
 verify = module["_verify_live_postmaster"]
 verify(policy)
 module["_verify_local_listener"](policy)
+# A separately attested epoch must be exact even if only one second wrong.
+for wrong_epoch in (expected_start - 1, expected_start + 1, True, None, str(expected_start)):
+    try:
+        verify({**policy, "postmaster_lockfile_epoch": wrong_epoch})
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("wrong or malformed declared lockfile epoch accepted")
 
 # Exercise each individual lockfile predicate against the live baseline.
 # Only the verifier's lockfile read is substituted, in this subprocess.
@@ -369,6 +379,21 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         text=True, timeout=5,
                     )
                     start_ticks = int(proc_stat.rsplit(")", 1)[1].split()[19])
+                    # Obtain the independently recorded lockfile epoch from the
+                    # actual server namespace, not from the SQL start timestamp.
+                    lockfile = subprocess.check_output(
+                        ["sudo", "-n", "cat", f"/proc/{postmaster}/root{data_dir}/postmaster.pid"],
+                        text=True, timeout=5,
+                    ).splitlines()
+                    lockfile_epoch = int(lockfile[2])
+                    assert lockfile_epoch > 0
+                    # CI uses the disposable PostgreSQL owner. Confirm the SQL
+                    # endpoint sees the same lockfile, without granting a new role.
+                    for db in (writer, reader):
+                        server_lockfile = db.execute(
+                            "SELECT pg_catalog.pg_read_file('postmaster.pid')"
+                        ).fetchone()[0].splitlines()
+                        assert server_lockfile[:4] == lockfile[:4]
                     attestation = {
                         "scope": "synthetic-witness",
                         "route_contract": "exclusive-route-reviewed",
@@ -382,6 +407,7 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         "namespace_inode": inode,
                         "postmaster_pid": postmaster,
                         "process_start_ticks": start_ticks,
+                        "postmaster_lockfile_epoch": lockfile_epoch,
                         "target": target,
                         "target_port": 5432,
                         "source": source,
@@ -394,10 +420,18 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         {"generation": str(uuid4())},
                         {"source": target},
                         {"boot_id": str(uuid4())},
+                        {"postmaster_lockfile_epoch": True},
+                        {"postmaster_lockfile_epoch": 0},
+                        {"postmaster_lockfile_epoch": str(lockfile_epoch)},
                     ):
                         write_policy({**attestation, **mismatch}, route_path)
                         with pytest.raises(PermissionError, match="route policy does not match"):
                             attempt(1, prefixes[0])
+                    legacy = dict(attestation)
+                    del legacy["postmaster_lockfile_epoch"]
+                    write_policy(legacy, route_path)
+                    with pytest.raises(PermissionError, match="route policy does not match"):
+                        attempt(1, prefixes[0])
                     stale = {**attestation, "process_start_ticks": start_ticks + 1}
                     write_policy(stale, route_path)
                     denied = install_attested(stale, raw_port, check=False)
@@ -415,6 +449,11 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                         f"postmaster identity probe: {probe.stdout}\n{probe.stderr}"
                     )
                     diagnostic = json.loads(probe.stdout)
+                    # The SQL/lockfile delta is diagnostic only: do not require
+                    # equality or allow a tolerance on either exact identity.
+                    assert diagnostic.pop("sql_start_delta_seconds") == (
+                        lockfile_epoch - int(started.timestamp())
+                    )
                     assert diagnostic == {
                         "namespace_pid_matches": True,
                         "directory_matches": True,
@@ -429,6 +468,15 @@ def test_server_packet_quarantine_blocks_exact_route_not_scoring(outbox):
                             "FROM pg_control_system()"
                         ).fetchone() == (system_id, started, data_dir, 5432)
                     assert authenticated.execute("SELECT 1").fetchone() == (1,)
+                    for delta in (-1, 1):
+                        wrong_epoch = {
+                            **attestation, "postmaster_lockfile_epoch": lockfile_epoch + delta,
+                        }
+                        write_policy(wrong_epoch, route_path)
+                        denied = install_attested(wrong_epoch, raw_port, check=False)
+                        assert denied.returncode != 0 and "live PostgreSQL postmaster file mismatch" in (
+                            denied.stderr
+                        )
                     wrong_local = {**attestation, "target": wrong_target}
                     write_policy(wrong_local, route_path)
                     denied = install_attested(wrong_local, raw_port, check=False)

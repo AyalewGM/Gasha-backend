@@ -3,6 +3,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread, current_thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -28,6 +31,7 @@ def manifest():
     return {
         "installation": str(uuid4()),
         "generation": str(uuid4()),
+        "attempt_stream": str(uuid4()),
         "listen_port": 15432,
         "upstream_ip": "192.0.2.1",
         "upstream_port": 5432,
@@ -73,6 +77,7 @@ def manifest():
         ("witness_ca_sha256", "0" * 63),
         ("installation", "not-a-uuid"),
         ("generation", None),
+        ("attempt_stream", "not-a-uuid"),
     ],
 )
 def test_manifest_rejects_invalid_route_or_identity(protected, manifest, field, value):
@@ -91,6 +96,7 @@ def test_manifest_is_exact_and_rejects_downgrade(protected, manifest):
         valid[:-1] + b', "witness": false}',
         valid[:-1] + b', "dsn": "host=other"}',
         json.dumps({k: v for k, v in manifest.items() if k != "witness_ip"}).encode(),
+        json.dumps({k: v for k, v in manifest.items() if k != "attempt_stream"}).encode(),
     ):
         with pytest.raises(ValueError):
             protected.AdmissionManifest.parse(malformed)
@@ -156,6 +162,7 @@ def test_main_requires_witness_and_exact_service_identity(
     }
     captured = []
     witness = object()
+    writer = object()
 
     @contextmanager
     def directory():
@@ -165,7 +172,7 @@ def test_main_requires_witness_and_exact_service_identity(
     def connect(config, ca, password):
         assert config == protected.AdmissionManifest.parse(data)
         assert ca == files["witness-ca.pem"] and password == files["witness-password"]
-        yield witness
+        yield witness, writer
 
     monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py"])
     monkeypatch.setattr(protected, "_configuration_directory", directory)
@@ -182,7 +189,9 @@ def test_main_requires_witness_and_exact_service_identity(
     protected.main()
     args, kwargs = captured.pop()
     assert args[:3] == ("/run/fixture/.s.PGSQL.15432", ("192.0.2.1", 5432), 2)
-    assert kwargs == {"witness": witness, "worker_uid": manifest["worker_uid"]}
+    assert kwargs == {
+        "witness": witness, "worker_uid": manifest["worker_uid"], "attempt_writer": writer,
+    }
 
     monkeypatch.setattr(sys, "argv", ["shadow_protected_admission.py", "--no-witness"])
     with pytest.raises(SystemExit, match="no arguments"):
@@ -212,8 +221,8 @@ def test_main_requires_witness_and_exact_service_identity(
     not hasattr(socket, "SO_PEERCRED") or os.getuid() == 0,
     reason="requires Linux unprivileged test runner",
 )
-@pytest.mark.parametrize("authorized", [False, True])
-def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized):
+@pytest.mark.parametrize(("authorized", "fail_reserved"), [(False, False), (True, False), (True, True)])
+def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized, fail_reserved):
     # Use a real kernel Unix socket peer and a real TCP upstream listener.
     # The two cases intentionally vary the trusted UID, not client assertions.
     # The witness is a recording double; actual PG witness is tested separately.
@@ -230,10 +239,13 @@ def test_kernel_peer_gate_precedes_reservation_and_upstream(tmp_path, authorized
         info = journal.stat()
         endpoint = str(tmp_path / "sock")
         evidence = tmp_path / "witness"
+        events_path = tmp_path / "events"
         worker_uid = os.getuid() if authorized else (1 if os.getuid() != 1 else 2)
         script = """
+import json
 import sys
 from pathlib import Path
+from threading import current_thread
 sys.path.insert(0, sys.argv[1])
 from shadow_physical_admission import run
 
@@ -243,15 +255,30 @@ class Witness:
     def append(self, state, record, count):
         Path(sys.argv[2]).write_bytes(record)
 
+class Writer:
+    owner = current_thread()
+    def claim_pristine(self):
+        assert current_thread() is self.owner
+    def check_owner(self):
+        assert current_thread() is self.owner
+    def append_event(self, *event):
+        assert current_thread() is self.owner
+        with Path(sys.argv[11]).open("a") as output:
+            output.write(json.dumps(event) + "\\n")
+        if sys.argv[12] == "True" and event[5] == "reserved":
+            raise RuntimeError("ambiguous reserved acknowledgement")
+
 run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
     Path(sys.argv[5]), sys.argv[6], sys.argv[7], int(sys.argv[8]),
-    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]))
+    int(sys.argv[9]), "127.0.0.1", 10, witness=Witness(), worker_uid=int(sys.argv[10]),
+    attempt_writer=Writer())
 """
         args = [
             sys.executable, "-c", script,
             str(Path(__file__).resolve().parents[1] / "scripts"),
             str(evidence), endpoint, str(port), str(journal), installation, generation,
-            str(info.st_dev), str(info.st_ino), str(worker_uid),
+            str(info.st_dev), str(info.st_ino), str(worker_uid), str(events_path),
+            str(fail_reserved),
         ]
         with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as gateway:
             try:
@@ -260,8 +287,13 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.settimeout(5)
                     client.connect(endpoint)
-                    if authorized:
+                    if authorized and not fail_reserved:
                         with upstream.accept()[0] as remote:
+                            # The real upstream cannot be reached before the reserved acknowledgement.
+                            rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                            assert [row[5] for row in rows] == ["accepted", "reserve-started", "reserved"]
+                            assert all(row[2:5] == [os.getpid(), os.getuid(), os.getgid()] for row in rows)
+                            assert rows[-1][7] == remote.getpeername()[1]
                             remote.settimeout(5)
                             client.sendall(b"fixture")
                             assert remote.recv(7) == b"fixture"
@@ -269,6 +301,24 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                             assert client.recv(2) == b"ok"
                         assert evidence.read_bytes()
                         assert journal.read_bytes() == header + evidence.read_bytes()
+                        deadline = monotonic() + 5
+                        while monotonic() < deadline:
+                            rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                            if len(rows) == 4:
+                                break
+                            sleep(0.02)
+                        assert [row[5] for row in rows] == [
+                            "accepted", "reserve-started", "reserved", "reserved-then-terminated",
+                        ]
+                        assert rows[-1][6:] == rows[-2][6:]
+                    elif fail_reserved:
+                        assert client.recv(1) == b""
+                        assert gateway.wait(timeout=5) != 0
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
+                        assert journal.read_bytes() == header + evidence.read_bytes()
+                        rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                        assert [row[5] for row in rows] == ["accepted", "reserve-started", "reserved"]
                     else:
                         assert client.recv(1) == b""
                         with pytest.raises(TimeoutError):
@@ -276,6 +326,8 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                         assert not evidence.exists()
                         assert journal.read_bytes() == header
                         assert gateway.poll() is None
+                        rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                        assert [row[5] for row in rows] == ["accepted", "denied-before-admission"]
             finally:
                 gateway.terminate()
                 gateway.wait(timeout=5)
@@ -409,3 +461,198 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 finally:
                     gateway.terminate()
                     gateway.wait(timeout=5)
+
+
+def test_attempt_events_commit_on_owner_and_preserve_peer(protected, monkeypatch):
+    import shadow_physical_admission as admission
+
+    records = []
+    owner = current_thread()
+
+    class Writer:
+        def append_event(self, *args):
+            assert current_thread() is owner
+            records.append(args)
+
+    events = admission._AttemptEvents(Writer())
+    peer = (123, 1002, 1003)
+    attempt = events.accept(peer)
+    events.emit(attempt, peer, "reserve-started", 1, 12345)
+    events.emit(attempt, peer, "reserved", 1, 12345)
+    monkeypatch.setattr(admission, "_serve", lambda *_args: None)
+    relay = Thread(target=events.serve, args=(None, None, None, 1, attempt, peer, 1, 12345))
+    relay.start()
+    relay.join()
+    assert len(records) == 3
+    events.drain()
+    assert records == [
+        (1, 1, *peer, "accepted", None, None),
+        (2, 1, *peer, "reserve-started", 1, 12345),
+        (3, 1, *peer, "reserved", 1, 12345),
+        (4, 1, *peer, "reserved-then-terminated", 1, 12345),
+    ]
+
+
+def test_attempt_events_failed_accept_does_not_advance(protected):
+    import shadow_physical_admission as admission
+
+    class Writer:
+        def append_event(self, *_args):
+            raise RuntimeError("ambiguous witness")
+
+    events = admission._AttemptEvents(Writer())
+    with pytest.raises(RuntimeError, match="ambiguous witness"):
+        events.accept((123, 1002, 1003))
+    assert events.sequence == events.attempt == 0
+
+
+def test_owner_failure_closes_live_relay_without_terminal_write(protected):
+    import shadow_physical_admission as admission
+
+    records = []
+
+    class Writer:
+        def append_event(self, *args):
+            if args[1] == 2:
+                raise RuntimeError("witness owner lost")
+            records.append(args)
+
+    events = admission._AttemptEvents(Writer())
+    peer = (123, 1002, 1003)
+    gateway_client, worker = socket.socketpair()
+    with (
+        gateway_client, worker,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as target,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream,
+    ):
+        target.bind(("127.0.0.1", 0))
+        target.listen(1)
+        target.settimeout(5)
+        upstream.bind(("127.0.0.1", 0))
+        port = upstream.getsockname()[1]
+        worker.settimeout(5)
+        with pytest.raises(RuntimeError, match="witness owner lost"), events:
+            attempt = events.accept(peer)
+            events.emit(attempt, peer, "reserve-started", 1, port)
+            events.emit(attempt, peer, "reserved", 1, port)
+            events.dispatch(
+                gateway_client, upstream, target.getsockname(), 60,
+                attempt, peer, 1, port,
+            )
+            remote, _ = target.accept()
+            remote.settimeout(5)
+            worker.sendall(b"fixture")
+            assert remote.recv(7) == b"fixture"
+            events.accept(peer)
+        with remote:
+            assert remote.recv(1) == b""
+            assert worker.recv(1) == b""
+        assert gateway_client.fileno() == upstream.fileno() == -1
+        assert not events.relays[attempt][2].is_alive()
+        assert [row[5] for row in records] == ["accepted", "reserve-started", "reserved"]
+        with pytest.raises(RuntimeError, match="owner stopped"):
+            events.drain()
+        with pytest.raises(RuntimeError, match="dispatch denied"):
+            events.dispatch(
+                gateway_client, upstream, target.getsockname(), 60, 2, peer, 2, port,
+            )
+        assert len(records) == 3
+
+def test_idle_owner_probe_cadence_without_attempt_events(protected, monkeypatch):
+    import shadow_physical_admission as admission
+
+    now = [1.0]
+    calls = []
+    owner = current_thread()
+
+    class Writer:
+        def check_owner(self):
+            assert current_thread() is owner
+            calls.append(now[0])
+            if len(calls) == 2:
+                raise RuntimeError("owner lost")
+
+    monkeypatch.setattr(admission, "monotonic", lambda: now[0])
+    events = admission._AttemptEvents(Writer())
+    with pytest.raises(RuntimeError, match="owner lost"), events:
+        events.check_owner_if_due()
+        now[0] = 1.49
+        events.check_owner_if_due()
+        assert calls == [1.0]
+        now[0] = 1.5
+        events.check_owner_if_due()
+    assert calls == [1.0, 1.5]
+    assert events.sequence == events.attempt == 0
+    assert events.stopped
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="requires POSIX kernel timer")
+@pytest.mark.parametrize("mode", ["blocked-io", "renewal", "blocked-signal", "existing-timer", "stale-ack"])
+def test_kernel_authority_deadline(mode):
+    # A subprocess is required: expiry deliberately kills the whole gateway,
+    # not just a Python thread, and must not affect the pytest process.
+    script = """
+import signal, socket, sys
+from time import monotonic, sleep
+sys.path.insert(0, sys.argv[1])
+from shadow_physical_admission import _AuthorityDeadline
+
+_AuthorityDeadline.seconds = 0.8
+mode = sys.argv[2]
+if mode == "blocked-io":
+    with _AuthorityDeadline(), socket.socket(fileno=int(sys.argv[3])) as peer:
+        peer.sendall(b"ready")
+        peer.recv(1)
+elif mode == "renewal":
+    with _AuthorityDeadline() as authority:
+        sleep(0.4)
+        authority.renew(monotonic())
+        sleep(0.5)
+        authority.require_live()
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+elif mode == "stale-ack":
+    with _AuthorityDeadline() as authority:
+        try:
+            authority.renew(monotonic() - 2)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("stale acknowledgement renewed authority")
+else:
+    if mode == "blocked-signal":
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+    else:
+        signal.setitimer(signal.ITIMER_REAL, 10)
+    try:
+        with _AuthorityDeadline():
+            raise AssertionError("unsafe timer accepted")
+    except RuntimeError:
+        pass
+    if mode == "existing-timer":
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        signal.setitimer(signal.ITIMER_REAL, 0)
+"""
+    args = [
+        sys.executable, "-c", script,
+        str(Path(__file__).resolve().parents[1] / "scripts"), mode,
+    ]
+    if mode == "blocked-io":
+        parent, child = socket.socketpair()
+        with (
+            parent,
+            child,
+            subprocess.Popen(
+                [*args, str(child.fileno())], pass_fds=(child.fileno(),),
+            ) as gateway,
+        ):
+            try:
+                child.close()
+                parent.settimeout(5)
+                assert parent.recv(5) == b"ready"
+                assert parent.recv(1) == b""
+                assert gateway.wait(timeout=5) == -signal.SIGALRM
+            finally:
+                if gateway.poll() is None:
+                    gateway.kill()
+    else:
+        subprocess.run(args, check=True, timeout=5)

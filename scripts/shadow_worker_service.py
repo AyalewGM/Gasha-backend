@@ -209,6 +209,11 @@ class _StopRequest:
                 stop.set()
                 return
             stop.wait(0.1)
+        # A lane can wake the Event first after observing the signal.
+        # Recheck after observing that wake, not before it: a signal may
+        # arrive between the two observations. Event.set is idempotent.
+        if self.is_set():
+            stop.set()
 
 
 def _wait_for_worker(child: subprocess.Popen, stop: _StopRequest) -> int:
@@ -354,7 +359,7 @@ def _run_worker() -> int:
     relay.start()
     try:
         # The supervisor joins both delivery lanes before returning.
-        supervisor.run(stop)
+        supervisor.run(stop, stop_requested=requested.is_set)
     finally:
         stop.set()
         relay.join()

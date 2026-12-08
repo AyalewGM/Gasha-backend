@@ -20,10 +20,13 @@ import argparse
 import fcntl
 import os
 import select
+import signal
 import socket
 import stat
 import struct
+from contextlib import nullcontext
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Thread
 from time import monotonic
 from uuid import UUID
@@ -131,17 +134,24 @@ def _verify_path(path: Path, info: os.stat_result) -> None:
         raise ValueError("physical admission journal identity changed")
 
 
-def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
+def _peer_identity(client: socket.socket) -> tuple[int, int, int] | None:
     """Linux supplies the connecting process credentials, never client bytes."""
     if client.family != socket.AF_UNIX or not hasattr(socket, "SO_PEERCRED"):
-        return False
+        return None
     try:
-        pid, uid, _gid = struct.unpack(
+        pid, uid, gid = struct.unpack(
             "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
         )
     except OSError:
-        return False
-    return pid > 0 and uid == worker_uid
+        return None
+    if pid <= 0 or uid > 2**32 - 2 or gid > 2**32 - 2:
+        return None
+    return pid, uid, gid
+
+
+def _peer_allowed(client: socket.socket, worker_uid: int) -> bool:
+    peer = _peer_identity(client)
+    return peer is not None and peer[1] == worker_uid
 
 
 def _peer_disconnected(client: socket.socket) -> bool:
@@ -157,11 +167,156 @@ def _peer_disconnected(client: socket.socket) -> bool:
     return any(events & terminal for _, events in poller.poll(0))
 
 
+class _AuthorityDeadline:
+    """Dedicated Linux gateway process: kernel fail-stop on stale authority.
+
+    SIGALRM keeps its default terminating action, not a Python callback.
+    The kernel can close the entire process's descriptors even when the
+    owner is blocked in database or journal I/O. No retry or reuse follows.
+    """
+
+    seconds = 5.0
+
+    def __enter__(self):
+        if (
+            signal.getsignal(signal.SIGALRM) != signal.SIG_DFL
+            or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)
+            or signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        ):
+            raise RuntimeError("physical authority requires an exclusive unblocked kernel timer")
+        self.deadline = monotonic() + self.seconds
+        signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        return self
+
+    def __exit__(self, *_exc):
+        # Only disarm after the listener and every tracked relay have exited.
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+    def require_live(self):
+        if monotonic() >= self.deadline:
+            raise TimeoutError("physical authority expired")
+
+    def renew(self, started):
+        self.require_live()
+        # A delayed acknowledgement never grants more time than a fresh probe.
+        deadline = started + self.seconds
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("physical authority acknowledgement expired")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        self.deadline = deadline
+
+
+class _AttemptEvents:
+    """Serialize witness writes on the admission owner, never relay threads.
+
+    Fresh-generation candidate only. A relay termination is not upstream
+    retirement proof. Lost process/queue state must never be reconstructed.
+    """
+
+    def __init__(self, writer, authority=None):
+        self.writer = writer
+        self.authority = authority
+        self.sequence = 0
+        self.attempt = 0
+        self.terminals = SimpleQueue()
+        # At most capacity (32) reservations per generation; no slot reuse.
+        self.relays = {}
+        self.stopped = False
+        self._next_owner_check = 0.0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.stopped = True
+        # On owner failure, close every transferred socket, including a relay
+        # still connecting. Do not write terminal evidence with lost authority.
+        for client, upstream, _thread in self.relays.values():
+            for endpoint in (client, upstream):
+                try:
+                    endpoint.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                endpoint.close()
+        deadline = monotonic() + 6
+        for _, _, thread in self.relays.values():
+            if thread.ident is not None:
+                thread.join(max(0, deadline - monotonic()))
+        if any(thread.is_alive() for _, _, thread in self.relays.values()):
+            raise RuntimeError("physical relay did not stop after owner exit")
+
+    def check_owner_if_due(self):
+        # Only the original owner can renew, on an authenticated read-only
+        # acknowledgement. The kernel timer remains armed during all I/O.
+        if self.stopped:
+            raise RuntimeError("attempt event owner stopped")
+        if self.authority is not None:
+            self.authority.require_live()
+        started = monotonic()
+        if started >= self._next_owner_check:
+            self.writer.check_owner()
+            if self.authority is not None:
+                self.authority.renew(started)
+            self._next_owner_check = monotonic() + 0.5
+
+    def dispatch(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
+        if self.stopped or attempt in self.relays:
+            raise RuntimeError("physical relay dispatch denied")
+        if self.authority is not None:
+            self.authority.require_live()
+        thread = Thread(
+            target=self.serve,
+            args=(client, upstream, target, lifetime, attempt, peer, reservation, port),
+            daemon=True,
+        )
+        # Register before start so even a failed start is covered by cleanup.
+        self.relays[attempt] = (client, upstream, thread)
+        thread.start()
+
+    def emit(self, attempt, peer, phase, reservation=None, port=None):
+        if self.stopped:
+            raise RuntimeError("attempt event owner stopped")
+        if self.authority is not None:
+            self.authority.require_live()
+        sequence = self.sequence + 1
+        self.writer.append_event(sequence, attempt, *peer, phase, reservation, port)
+        if self.authority is not None:
+            self.authority.require_live()
+        self.sequence = sequence
+
+    def accept(self, peer):
+        attempt = self.attempt + 1
+        self.emit(attempt, peer, "accepted")
+        self.attempt = attempt
+        return attempt
+
+    def serve(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
+        try:
+            _serve(client, upstream, target, lifetime)
+        except ValueError:
+            # select() can observe a descriptor closed by owner teardown.
+            # Do not mask unrelated failures while the owner is active.
+            if not self.stopped:
+                raise
+        finally:
+            # Only the owner consumes this observation and commits the event.
+            self.terminals.put((attempt, peer, reservation, port))
+
+    def drain(self):
+        while True:
+            try:
+                attempt, peer, reservation, port = self.terminals.get_nowait()
+            except Empty:
+                return
+            self.emit(attempt, peer, "reserved-then-terminated", reservation, port)
+
+
 def run(
     listen: tuple[str, int] | str, target: tuple[str, int], capacity: int,
     journal_path: Path, installation: str, generation: str,
     journal_device: int, journal_inode: int, source_ip: str, lifetime: int = 60,
-    *, witness=None, worker_uid: int | None = None,
+    *, witness=None, worker_uid: int | None = None, attempt_writer=None,
 ) -> None:
     # The TCP mode exists only for the diagnostic harness. Protected mode
     # has no TCP fallback and requires both a witness and a kernel peer UID.
@@ -176,6 +331,12 @@ def run(
         if worker_uid is not None:
             raise ValueError("TCP admission cannot authenticate local peers")
         family = socket.AF_INET
+    if attempt_writer is not None and family != socket.AF_UNIX:
+        raise ValueError("attempt witness requires protected Unix admission")
+    # The v1 gateway is a dedicated process. Diagnostic legacy mode does not
+    # gain authority from this timer and retains its existing behavior.
+    authority = _AuthorityDeadline() if attempt_writer is not None else None
+    events = _AttemptEvents(attempt_writer, authority) if attempt_writer is not None else None
     if type(capacity) is not int or not 1 <= capacity <= 32:
         raise ValueError("invalid physical admission capacity")
     if type(lifetime) is not int or not 1 <= lifetime <= 300:
@@ -183,7 +344,10 @@ def run(
     header = _header(installation, generation, target, source_ip, capacity)
     # No O_CREAT or truncation: missing or malformed state must stop startup.
     fd = os.open(journal_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r+b", buffering=0) as journal:
+    with (
+        os.fdopen(fd, "r+b", buffering=0) as journal,
+        authority if authority is not None else nullcontext(),
+    ):
         info = os.fstat(journal.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
@@ -198,22 +362,54 @@ def run(
         # Maximum valid header plus 32 decimal port records is below 512 bytes.
         state = journal.read(513)
         ports = _ports(state, header, capacity)
+        if events is not None and ports:
+            raise ValueError("v1 restart with historical reservations is not authorized")
         if witness is not None:
             witness.check(state, len(ports))
-        with socket.socket(family, socket.SOCK_STREAM) as listener:
+        # Claim only after validating the local journal and independent digest,
+        # but before any bind, listen or readiness.
+        if attempt_writer is not None:
+            attempt_writer.claim_pristine()
+            events.check_owner_if_due()
+        with (
+            events if events is not None else nullcontext(),
+            socket.socket(family, socket.SOCK_STREAM) as listener,
+        ):
+            if authority is not None:
+                authority.require_live()
             listener.bind(listen)
             if isinstance(listen, str):
                 # The protected launcher requires a setgid, non-public directory.
                 # Group reachability is not authority: SO_PEERCRED is still required.
                 os.chmod(listen, 0o660)
             listener.listen(64)
+            if authority is not None:
+                authority.require_live()
             print(listen if isinstance(listen, str) else listener.getsockname()[1], flush=True)
             while True:
+                if events is not None:
+                    events.check_owner_if_due()
+                    events.drain()
+                    if not select.select([listener], [], [], 0.1)[0]:
+                        continue
+                    events.check_owner_if_due()
+                    events.drain()
                 client, _ = listener.accept()
-                if worker_uid is not None and not _peer_allowed(client, worker_uid):
-                    client.close()
-                    continue
                 try:
+                    peer = None
+                    attempt = None
+                    if events is not None:
+                        peer = _peer_identity(client)
+                        if peer is None:
+                            raise ValueError("unattributable physical peer")
+                        attempt = events.accept(peer)
+                        if peer[1] != worker_uid:
+                            events.emit(attempt, peer, "denied-before-admission")
+                            client.close()
+                            continue
+                    elif worker_uid is not None and not _peer_allowed(client, worker_uid):
+                        client.close()
+                        continue
                     _verify_path(journal_path, info)
                     journal.seek(0)
                     if journal.read(513) != state:
@@ -223,9 +419,13 @@ def run(
                     if worker_uid is not None and _peer_disconnected(client):
                         # No upstream socket or durable reservation exists yet.
                         # This is cancellation, never authority to reclaim a slot.
+                        if events is not None:
+                            events.emit(attempt, peer, "cancelled-before-reservation")
                         client.close()
                         continue
                     if len(ports) >= capacity:
+                        if events is not None:
+                            events.emit(attempt, peer, "denied-before-admission")
                         client.close()
                         continue
                     # Bind locally without sending an upstream SYN. Never use a
@@ -238,9 +438,14 @@ def run(
                         if port in ports:
                             # Reject just this attempt before connect; retain
                             # the prior reservation and keep the listener alive.
+                            if events is not None:
+                                events.emit(attempt, peer, "denied-before-admission")
                             client.close()
                             continue
                         record = f"{port}\n".encode("ascii")
+                        reservation = len(ports) + 1
+                        if events is not None:
+                            events.emit(attempt, peer, "reserve-started", reservation, port)
                         # Persist the exact route before any upstream connect.
                         if witness is not None:
                             witness.append(state, record, len(ports))
@@ -249,14 +454,22 @@ def run(
                         os.fsync(journal.fileno())
                         state += record
                         ports.add(port)
-                        Thread(
-                            target=_serve, args=(client, upstream, target, lifetime), daemon=True,
-                        ).start()
+                        if events is not None:
+                            events.emit(attempt, peer, "reserved", reservation, port)
+                            events.check_owner_if_due()
+                            events.drain()
+                            events.dispatch(
+                                client, upstream, target, lifetime, attempt, peer, reservation, port,
+                            )
+                        else:
+                            Thread(
+                                target=_serve, args=(client, upstream, target, lifetime), daemon=True,
+                            ).start()
                         transferred = True
                     finally:
                         if not transferred:
                             upstream.close()
-                except (OSError, RuntimeError, ValueError):
+                except BaseException:
                     client.close()
                     raise
 

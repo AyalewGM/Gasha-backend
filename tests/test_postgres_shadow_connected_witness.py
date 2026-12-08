@@ -10,6 +10,7 @@ import os
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -290,7 +291,7 @@ m = AdmissionManifest.parse((p / "manifest.json").read_bytes())
 # Test-only observation at the admitted socket boundary: no startup bytes,
 # credentials or admission-policy changes.
 original_serve = admission._serve
-original_peer_allowed = admission._peer_allowed
+original_peer_identity = admission._peer_identity
 original_relay = admission._relay
 original_disconnected = admission._peer_disconnected
 original_fsync = os.fsync
@@ -307,20 +308,17 @@ def record(event, pid, port, **details):
     finally:
         os.close(fd)
 
-def traced_peer_allowed(client, uid):
+def traced_peer_identity(client):
     global pending_pid
-    allowed = original_peer_allowed(client, uid)
-    if allowed:
-        pending_pid, _, _ = struct.unpack(
-            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-        )
-        record("accepted", pending_pid, 0)
-    elif (p / "abort-before-connect").exists():
-        pid, _, _ = struct.unpack(
-            "iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
-        )
-        record("drain-denied", pid, 0)
-    return allowed
+    peer = original_peer_identity(client)
+    if peer is not None:
+        pid, uid, _ = peer
+        if uid == m.worker_uid:
+            pending_pid = pid
+            record("accepted", pending_pid, 0)
+        elif (p / "abort-before-connect").exists():
+            record("drain-denied", pid, 0)
+    return peer
 
 # The retained-port fault case forces a real bind to a previously reserved,
 # never-connected port. The production duplicate check and close are untouched.
@@ -476,13 +474,26 @@ def traced_fsync(fd):
 
 os.fsync = traced_fsync
 admission._serve = traced_serve
-admission._peer_allowed = traced_peer_allowed
+admission._peer_identity = traced_peer_identity
 admission._relay = traced_relay
 admission._peer_disconnected = traced_disconnected
 run = admission.run
 with connect_witness(m, (p / "witness.crt").read_bytes(),
-                     (p / "witness.password").read_bytes()) as w:
+                     (p / "witness.password").read_bytes()) as (w, attempt_writer):
     original_append = w.append
+    late_mode = p / "late-commit-mode"
+    if late_mode.exists():
+        # Disposable fault injection only. Keep the production 3s timeouts
+        # intact for the normal control, then test loss of that protection.
+        if late_mode.read_text() == "fault":
+            attempt_writer._db.execute("SET statement_timeout = 0")
+            attempt_writer._db.execute("SET lock_timeout = 0")
+        (p / "late-commit-settings").write_text(json.dumps([
+            attempt_writer._db.info.backend_pid,
+            attempt_writer._db.execute("SHOW statement_timeout").fetchone()[0],
+            attempt_writer._db.execute("SHOW lock_timeout").fetchone()[0],
+            attempt_writer._db.execute("SHOW client_connection_check_interval").fetchone()[0],
+        ]))
 
     def traced_append(state, reservation, count):
         port = int(reservation)
@@ -513,10 +524,39 @@ with connect_witness(m, (p / "witness.crt").read_bytes(),
             crash_barrier()
 
     w.append = traced_append
+    original_probe = attempt_writer.check_owner
+    original_event = attempt_writer.append_event
+
+    def stalled_witness_call():
+        # Test only: a real query that deliberately outlives the production
+        # timer. Disable the server statement timeout solely on this fixture
+        # session; no change to protected launcher or database grants.
+        attempt_writer._db.execute("SET statement_timeout = 0")
+        attempt_writer._db.execute("SELECT pg_sleep(30)")
+
+    def traced_probe():
+        if (p / "stall-owner-probe").exists():
+            stalled_witness_call()
+        original_probe()
+
+    def traced_event(*args):
+        if (p / "stall-owner-append").exists():
+            stalled_witness_call()
+        original_event(*args)
+        if (p / "hold-committed-event-ack").exists():
+            # Test-only: the real autocommit write has completed, but the
+            # admission owner has not received its writer-level acknowledgement.
+            # A finite independent query lets the server retire without a kill.
+            attempt_writer._db.execute("SET statement_timeout = 0")
+            attempt_writer._db.execute("SELECT pg_sleep(7)")
+
+    attempt_writer.check_owner = traced_probe
+    attempt_writer.append_event = traced_event
     run(str(p / "socket" / ".s.PGSQL.15432"), (m.upstream_ip, m.upstream_port),
         m.capacity, p / "journal", m.installation, m.generation,
         m.journal_device, m.journal_inode, m.source_ip, 30,
-        witness=w, worker_uid=m.worker_uid)
+        witness=w, worker_uid=m.worker_uid,
+        attempt_writer=None if (p / "legacy-diagnostic").exists() else attempt_writer)
 """
 
 
@@ -1780,16 +1820,18 @@ def _exercise_retiring_service(
                         "queued_attempts": [row["attempt"] for row in queued], "trace": tail,
                     })
                     return installed_pid
-                # Release only after owner and worker exit, with each queued
-                # attempt forced to abort after reservation but before TCP SYN.
+                # The selected attempt passed the disconnect check before
+                # retirement and must consume exactly one reservation. Peers
+                # still queued after producer exit must cancel before reserve.
+                # Track their actual kernel identity and socket close, not
+                # merely a missing bind. Keep tracking through the FIFO drain.
+                tracking.touch()
                 abort.touch()
                 marker.unlink()
-                drain_accept_queue()
+                drain_pid = drain_accept_queue()
                 after = journal.read_bytes()
-                assert after.startswith(before)
-                ports = [int(line) for line in after[len(before):].splitlines()]
-                assert 1 <= len(ports) <= 2 and len(set(ports)) == len(ports), read_trace()
-                assert ports[0] == candidate, read_trace()
+                assert after == before + f"{candidate}\n".encode("ascii"), read_trace()
+                ports = [candidate]
                 deadline = monotonic() + 5
                 while True:
                     trace = read_trace()
@@ -1798,28 +1840,49 @@ def _exercise_retiring_service(
                         break
                     assert monotonic() < deadline, trace
                     sleep(0.05)
-                tail = trace[pause_index + 1:]
-                drains = [i for i, row in enumerate(tail) if row["event"] == "drain-denied"]
-                assert len(drains) == 1, trace
-                accepted = [i for i, row in enumerate(tail) if row["event"] == "accepted"]
-                assert len(accepted) <= 1 and all(i < drains[0] for i in accepted), trace
-                # A queued peer can bind a previously journaled ephemeral port.
-                # That is a distinct, explicitly observed denial, not a lost
-                # reservation. Keep the first unique reservation mandatory.
-                for start in accepted:
-                    assert tail[start]["pid"] == installed_pid, trace
-                    bound = [row for row in tail[start:drains[0]]
-                             if row["event"] in {"bound-new", "bound-reused"}]
-                    assert len(bound) == 1 and bound[0]["pid"] == installed_pid, trace
-                    queued_port = bound[0]["candidate_port"]
-                    if bound[0]["event"] == "bound-new":
-                        assert ports[1:] == [queued_port], trace
+                deadline = monotonic() + 5
+                while True:
+                    trace = read_trace()
+                    tail = trace[pause_index + 1:]
+                    drain = [row for row in tail if row["event"] == "cancel-peer-accepted"
+                             and row["pid"] == drain_pid and row["uid"] == 62003]
+                    if len(drain) == 1 and any(
+                        row["event"] == "cancel-peer-closed"
+                        and row.get("attempt") == drain[0]["attempt"] for row in tail
+                    ):
+                        break
+                    assert monotonic() < deadline, trace
+                    sleep(0.02)
+                drains = [row for row in tail if row["event"] == "drain-denied"]
+                assert drains == [{"event": "drain-denied", "pid": drain_pid, "port": 0}], trace
+                peers = [row for row in tail if row["event"] == "cancel-peer-accepted"]
+                queued = [row for row in peers if row != drain[0]]
+                accepted = [row for row in tail if row["event"] == "accepted"]
+                assert len(accepted) == len(queued) <= 1, trace
+                assert peers[-1] == drain[0] and drain[0]["gid"] == gid, trace
+                for peer in peers:
+                    attempt = peer["attempt"]
+                    events = [row for row in tail if row.get("attempt") == attempt]
+                    assert all(row["pid"] == peer["pid"] for row in events), trace
+                    assert all(row["port"] == 0 for row in events), trace
+                    if peer == drain[0]:
+                        expected = ["cancel-peer-accepted", "cancel-peer-closed"]
                     else:
-                        assert ports == [candidate] and queued_port in {
-                            int(line) for line in before[len(header):].splitlines()
-                        } | {candidate}, trace
-                if not accepted:
-                    assert ports == [candidate], trace
+                        assert (peer["pid"], peer["uid"], peer["gid"]) == (
+                            installed_pid, uid, gid,
+                        ), trace
+                        assert accepted == [
+                            {"event": "accepted", "pid": installed_pid, "port": 0},
+                        ], trace
+                        assert attempt < drain[0]["attempt"], trace
+                        expected = [
+                            "cancel-peer-accepted", "cancel-check-paused",
+                            "cancelled-before-reservation", "cancel-peer-closed",
+                        ]
+                    assert [row["event"] for row in events] == expected, trace
+                assert not any(row["event"] in {"bound-new", "bound-reused"}
+                               for row in tail), trace
+                tracking.unlink()
                 print("synthetic retirement reservation boundary:", {
                     "candidate": candidate, "ports": ports, "trace": trace,
                 })
@@ -1949,7 +2012,8 @@ def _exercise_witness_crash(
     """Real witness commit and journal fsync boundaries, with actual SIGKILL."""
     from psycopg import sql
 
-    nonexhausted = mode == "restricted-journal-crash-nonexhausted"
+    legacy = mode.startswith("restricted-legacy-")
+    nonexhausted = mode.endswith("-nonexhausted")
     synced = mode != "restricted-witness-crash"
     marker = scratch / ("crash-after-journal-sync" if synced else "crash-after-witness")
     endpoint = scratch / "socket" / ".s.PGSQL.15432"
@@ -2015,7 +2079,9 @@ def _exercise_witness_crash(
     # Only the disposable socket name is removed. No journal mutation,
     # witness repair, replacement identity or capacity reset is authorized.
     endpoint.unlink()
-    if synced:
+    if synced and legacy:
+        # Diagnostic protocol only: retain the previous restart/capacity test.
+        # The production v1 launcher cannot select this path.
         with _process(command, env) as restarted:
             assert _line(restarted) == str(endpoint)
             if nonexhausted:
@@ -2098,15 +2164,41 @@ def _exercise_witness_crash(
                 ]
             assert restarted.poll() is None
     else:
-        result = subprocess.run(command, env=env, text=True, capture_output=True,
-                                timeout=10, check=False)
-        assert result.returncode != 0 and not result.stdout
-        assert "physical admission witness mismatch" in result.stderr
-        assert not endpoint.exists()
+        # Both exhausted and nonexhausted v1 histories must fail closed. A
+        # journal matching its reservation witness is not restart authority.
+        def history():
+            return [
+                observer.execute(sql.SQL(
+                    "SELECT to_jsonb(t) FROM gasha_physical_witness.{} t ORDER BY to_jsonb(t)::text"
+                ).format(sql.Identifier(table))).fetchall()
+                for table in ("attempt_events_v1", "reservation_writers", "attempt_streams_v1",
+                              "attempt_claims_v1")
+            ]
+
+        retained_history = history()
+        assert retained_history[0], "missing authenticated pre-crash attempt history"
+        trace_before = read_trace()
+        reason = ("v1 restart with historical reservations is not authorized"
+                  if synced else "physical admission witness mismatch")
+        for _ in range(2):
+            result = subprocess.run(command, env=env, text=True, capture_output=True,
+                                    timeout=10, check=False)
+            assert result.returncode != 0 and not result.stdout
+            assert result.stderr.rstrip().splitlines()[-1].endswith(": " + reason)
+            assert not endpoint.exists()
+            assert journal.read_bytes() == expected_journal
+            assert witness_rows() == expected_rows
+            assert history() == retained_history
+            assert read_trace() == trace_before
+            assert upstream.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+                (worker_login, delivery_login),
+            ).fetchone() == (0,)
+            assert effects() == before
     assert journal.read_bytes() == expected_journal
     assert witness_rows() == expected_rows
     assert effects() == before
-    if not nonexhausted:
+    if not (legacy and nonexhausted):
         assert not any(row["event"] in ("start", "connected") for row in read_trace())
     # Scoring remains independent even when the gateway cannot restart or
     # has no capacity. No alert/case/audit effect is invented for the intent.
@@ -2793,11 +2885,146 @@ def _exercise_concurrent_terminal_outcomes(
         release_abort.unlink(missing_ok=True)
 
 
+def _exercise_late_event_commit(p, gate, observer, owner_pid, prefix, started, *, fault):
+    """Hold the real append transaction at a deferred server-side commit barrier."""
+    import psycopg
+
+    identity = prefix[0][:2]
+    observe = "SELECT gasha_physical_witness.observe_attempt_quarantine_v1(%s,%s)"
+    # Verify effective settings on the actual writer session, not the observer.
+    settings = json.loads((p / "late-commit-settings").read_text())
+    expected = "0" if fault else "3s"
+    assert settings == [owner_pid, expected, expected, "0"], settings
+    # Disposable witness only: no production trigger or writer monkeypatch.
+    # PostgreSQL's default does not poll for client disconnect during a query.
+    observer.execute("""
+        CREATE FUNCTION gasha_physical_witness.test_late_event_commit()
+        RETURNS trigger LANGUAGE plpgsql AS $late_commit$
+        BEGIN
+            PERFORM pg_catalog.pg_advisory_xact_lock(470200);
+            RETURN NEW;
+        END;
+        $late_commit$
+    """)
+    observer.execute("""
+        CREATE CONSTRAINT TRIGGER test_late_event_commit
+        AFTER INSERT ON gasha_physical_witness.attempt_events_v1
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.phase = 'accepted')
+        EXECUTE FUNCTION gasha_physical_witness.test_late_event_commit()
+    """)
+
+    def events():
+        return observer.execute(
+            "SELECT * FROM gasha_physical_witness.attempt_events_v1 ORDER BY sequence"
+        ).fetchall()
+
+    def blocked():
+        return observer.execute(
+            "SELECT count(*) FROM pg_locks WHERE pid=%s "
+            "AND locktype='advisory' AND NOT granted", (owner_pid,),
+        ).fetchone() == (1,)
+
+    observer.execute("SELECT pg_advisory_lock(470200)")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+            pending.connect(str(p / "socket" / ".s.PGSQL.15432"))
+            while not blocked():
+                assert monotonic() < started + 3, "append did not reach deferred commit"
+                assert gate.poll() is None
+                sleep(0.02)
+            # The actual event insert remains invisible to the independent observer.
+            assert events() == prefix
+            activity = observer.execute(
+                "SELECT state, wait_event_type, wait_event, backend_xid IS NOT NULL "
+                "FROM pg_stat_activity WHERE pid=%s", (owner_pid,),
+            ).fetchone()
+            assert activity == ("active", "Lock", "advisory", True), (owner_pid, activity)
+            status = gate.wait(timeout=8)
+            stderr = gate.stderr.read()
+            if fault:
+                assert status == -signal.SIGALRM, (owner_pid, settings, activity, status, stderr)
+            else:
+                # The real protected connection normally has shorter server
+                # timeouts than its kernel authority timer. Require a specific
+                # PostgreSQL cancellation, not merely an arbitrary exit code.
+                assert status == 1, (owner_pid, settings, activity, status, stderr)
+                assert (
+                    "psycopg.errors.QueryCanceled: canceling statement due to statement timeout"
+                    in stderr
+                    or "psycopg.errors.LockNotAvailable: canceling statement due to lock timeout"
+                    in stderr
+                ), (owner_pid, settings, activity, stderr)
+            assert monotonic() < started + 8
+            pending.settimeout(1)
+            assert pending.recv(1) == b""
+            if fault:
+                # Do not terminate the server backend. It must still own the
+                # uncommitted transaction after the client process is gone.
+                assert blocked(), (owner_pid, settings, activity, stderr)
+                # The gateway is dead but the server transaction still owns
+                # the binding. Even the schema owner cannot observe final state.
+                observer.execute("SET ROLE witness_owner")
+                try:
+                    with pytest.raises(psycopg.errors.LockNotAvailable):
+                        observer.execute(observe, identity)
+                    assert observer.execute(
+                        "SELECT count(*) FROM gasha_physical_witness.attempt_quarantine_v1"
+                    ).fetchone() == (0,)
+                finally:
+                    observer.execute("RESET ROLE")
+            else:
+                assert not blocked()
+            assert events() == prefix
+    finally:
+        assert observer.execute("SELECT pg_advisory_unlock(470200)").fetchone() == (True,)
+
+    # Release only after client authority has expired. Require the actual
+    # server-side commit and natural backend retirement, not an injected row.
+    while observer.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (owner_pid,),
+    ).fetchone() != (0,):
+        assert monotonic() < started + 12, "late-commit witness did not retire"
+        sleep(0.05)
+    committed = events()
+    # Both outcomes now have a retired original writer. The immutable
+    # observation must include the actual final prefix, not the pre-death view.
+    observer.execute("SET ROLE witness_owner")
+    try:
+        assert observer.execute(observe, identity).fetchone() == (True,)
+        reservation = observer.execute(
+            "SELECT reservation_count, journal_sha256 "
+            "FROM gasha_physical_witness.reservations ORDER BY reservation_count DESC LIMIT 1"
+        ).fetchone()
+        assert observer.execute(
+            "SELECT writer_backend_pid, event_sequence, reservation_count, "
+            "journal_sha256, unresolved_attempts FROM gasha_physical_witness.attempt_quarantine_v1"
+        ).fetchone() == (owner_pid, committed[-1][2], *reservation, 2 if fault else 1)
+    finally:
+        observer.execute("RESET ROLE")
+    if not fault:
+        assert committed == prefix, (owner_pid, settings, activity, stderr)
+        return committed
+    assert len(committed) == len(prefix) + 1 and committed[:-1] == prefix
+    assert committed[-1][2:10] == (
+        prefix[-1][2] + 1, max(row[3] for row in prefix) + 1,
+        os.getpid(), os.getuid(), os.getgid(), "accepted", None, None,
+    )
+    assert committed[-1][10:13] == prefix[-1][10:13]
+    assert committed[-1][11] == owner_pid
+    assert committed[-1][13] != prefix[-1][13]
+    return committed
+
+
 @pytest.mark.parametrize(
     "mode", ["restricted", "restricted-exhaustion", "restricted-concurrent-terminal",
-             "restricted-concurrent-reserved-abort",
+             "restricted-claim-startup", "restricted-claim-nonpristine", "restricted-owner-idle-loss",
+             "restricted-owner-stalled-probe", "restricted-owner-stalled-append",
+             "restricted-owner-committed-ack-lost", "restricted-owner-late-commit",
+             "restricted-owner-commit-timeout", "restricted-concurrent-reserved-abort",
              "restricted-witness-crash",
              "restricted-journal-crash", "restricted-journal-crash-nonexhausted",
+             "restricted-legacy-journal-crash", "restricted-legacy-journal-crash-nonexhausted",
              "installed-service", "installed-systemd-graceful", "installed-systemd-forced",
              "installed-systemd-parent-loss", "installed-systemd-final-attempt",
              "installed-revocation",
@@ -2812,8 +3039,9 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
     from psycopg import sql
 
     exhaustion = mode == "restricted-exhaustion"
+    legacy_diagnostic = mode.startswith("restricted-legacy-")
     crash = mode in ("restricted-witness-crash", "restricted-journal-crash",
-                     "restricted-journal-crash-nonexhausted")
+                     "restricted-journal-crash-nonexhausted") or legacy_diagnostic
     installed = not mode.startswith("restricted")
     systemd = mode.startswith("installed-systemd-")
     final_attempt = mode == "installed-systemd-final-attempt"
@@ -2899,7 +3127,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
         uuid4().hex for _ in range(4)
     )
     worker_login = "gasha_connected_" + token
-    capacity = 2 if mode == "restricted-journal-crash-nonexhausted" else (
+    capacity = 2 if mode.endswith("-nonexhausted") else (
         1 if crash else (32 if installed else 4)
     )
     uid, gid = 62002, os.getgid()
@@ -2984,9 +3212,18 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                     observer.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                         sql.Identifier(login), sql.Literal(password),
                     ))
-                observer.execute("GRANT CREATE ON DATABASE witness_test TO witness_owner")
+                observer.execute("REVOKE TEMP ON DATABASE witness_test FROM PUBLIC")
+                observer.execute("GRANT CREATE, TEMP ON DATABASE witness_test TO witness_owner")
+                assert observer.execute(
+                    "SELECT rolcanlogin, rolsuper FROM pg_roles WHERE rolname='witness_owner'"
+                ).fetchone() == (False, False)
+                assert observer.execute(
+                    "SELECT has_database_privilege('witness_owner','witness_test','TEMP'),"
+                    "has_database_privilege('witness_gateway','witness_test','TEMP')"
+                ).fetchone() == (True, False)
                 observer.execute("SET ROLE witness_owner")
                 observer.execute((root / "db/shadow_physical_admission_witness.sql").read_text())
+                observer.execute((root / "db/witness-migrations/001_attempt_stream_v1.sql").read_text())
                 observer.execute("RESET ROLE")
                 observer.execute("REVOKE CREATE ON DATABASE witness_test FROM witness_owner")
                 observer.execute("GRANT USAGE ON SCHEMA gasha_physical_witness "
@@ -2997,7 +3234,20 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 for signature in ("latest(uuid,uuid)", "append(uuid,uuid,integer,text,text)"):
                     observer.execute("GRANT EXECUTE ON FUNCTION gasha_physical_witness."
                                      + signature + " TO witness_gateway")
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.append_attempt_v1"
+                    "(uuid,uuid,uuid,bigint,bigint,integer,bigint,bigint,text,integer,integer) TO witness_gateway"
+                )
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.claim_attempt_stream_v1"
+                    "(uuid,uuid,uuid) TO witness_gateway"
+                )
+                observer.execute(
+                    "GRANT EXECUTE ON FUNCTION gasha_physical_witness.check_attempt_owner_v1"
+                    "(uuid,uuid,uuid) TO witness_gateway"
+                )
                 identity = str(uuid4()), str(uuid4())
+                attempt_stream = str(uuid4())
                 header = (
                     f"v3 {identity[0]} {identity[1]} {target} 5432 {source} {capacity}\n"
                 ).encode()
@@ -3037,6 +3287,17 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 assert observer.execute(
                     "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
                 ).fetchone() == (0,)
+                # Seed only after the legacy rollback probe; the v1 shared
+                # reservation guard requires a committed reserve-start event.
+                if legacy_diagnostic:
+                    # This marker is consumed only by the test child, never the
+                    # protected launcher. No v1 stream is provisioned.
+                    (p / "legacy-diagnostic").touch()
+                elif mode != "restricted-claim-startup":
+                    observer.execute(
+                        "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                        (*identity, attempt_stream),
+                    )
                 journal = p / "journal"
                 journal.write_bytes(header)
                 journal.chmod(0o600)
@@ -3048,6 +3309,7 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                 secret.chmod(0o600)
                 (p / "manifest.json").write_text(json.dumps({
                     "installation": identity[0], "generation": identity[1],
+                    "attempt_stream": attempt_stream,
                     "listen_port": 15432, "upstream_ip": target, "upstream_port": 5432,
                     "source_ip": source, "capacity": capacity, "journal_device": inode.st_dev,
                     "journal_inode": inode.st_ino, "lifetime_seconds": 30,
@@ -3080,8 +3342,134 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                         str(uid), str(gid), sys.executable, "-I", "-u", "-c", _WORKER,
                         str(p), str(uid), target, witness_ip, upstream.info.dbname, worker_login,
                     ]
+                    if mode in ("restricted-claim-startup", "restricted-claim-nonpristine"):
+                        endpoint = p / "socket" / ".s.PGSQL.15432"
+
+                        def deny_start(reason):
+                            result = subprocess.run(
+                                command, env=env, text=True, capture_output=True,
+                                timeout=10, check=False,
+                            )
+                            assert result.returncode != 0 and not result.stdout
+                            error_type = {
+                                "unbound attempt writer": "InsufficientPrivilege",
+                                "unsafe attempt owner marker": "InsufficientPrivilege",
+                                "attempt stream is not pristine or already claimed": "InvalidParameterValue",
+                            }[reason]
+                            stderr_lines = result.stderr.rstrip().splitlines()
+                            # Psycopg renders the SQLSTATE-specific exception before
+                            # PostgreSQL's multiline CONTEXT diagnostic.
+                            assert stderr_lines[-2] == f"psycopg.errors.{error_type}: {reason}"
+                            assert stderr_lines[-1].startswith(
+                                "CONTEXT:  PL/pgSQL function "
+                                "gasha_physical_witness.claim_attempt_stream_v1(uuid,uuid,uuid)"
+                            )
+                            assert not endpoint.exists() and journal.read_bytes() == header
+                            assert observer.execute(
+                                "SELECT max(reservation_count) FROM gasha_physical_witness.reservations"
+                            ).fetchone() == (0,)
+                            assert upstream.execute(
+                                "SELECT count(*) FROM pg_stat_activity WHERE usename IN (%s, %s)",
+                                (worker_login, delivery_login),
+                            ).fetchone() == (0,)
+
+                        with intents.alerts.connect(outbox) as check:
+                            tables = ("shadow_alert_delivery", "evaluation_alerts",
+                                      "analyst_case_events", "shadow_delivery_receipts")
+                            before = [intents.count(check, table) for table in tables]
+                        if mode == "restricted-claim-nonpristine":
+                            # Privileged diagnostic fixture only: model an
+                            # unclaimed dirty stream without authorizing a
+                            # production preclaim append or claiming observation.
+                            observer.execute(
+                                "INSERT INTO gasha_physical_witness.attempt_events_v1 "
+                                "(installation,generation,sequence,attempt,pid,uid,gid,phase,"
+                                "writer_oid,writer_backend_pid,witness_started,writer_xid) "
+                                "VALUES (%s,%s,1,1,123,1000,1000,'accepted',"
+                                "(SELECT oid FROM pg_roles WHERE rolname='witness_gateway'),"
+                                "pg_backend_pid(),pg_postmaster_start_time(),pg_current_xact_id())",
+                                identity,
+                            )
+                            deny_start("attempt stream is not pristine or already claimed")
+                            assert observer.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                            ).fetchone() == (0,)
+                            assert observer.execute(
+                                "SELECT phase FROM gasha_physical_witness.attempt_events_v1"
+                            ).fetchall() == [("accepted",)]
+                        else:
+                            deny_start("unbound attempt writer")
+                            observer.execute(
+                                "INSERT INTO gasha_physical_witness.attempt_streams_v1 VALUES (%s,%s,%s)",
+                                (*identity, attempt_stream),
+                            )
+                            manifest_path = p / "manifest.json"
+                            original_manifest = manifest_path.read_text()
+                            manifest = json.loads(original_manifest)
+                            manifest["attempt_stream"] = str(uuid4())
+                            manifest_path.write_text(json.dumps(manifest))
+                            deny_start("unbound attempt writer")
+                            manifest_path.write_text(original_manifest)
+                            # Named default ACL drift after migration affects
+                            # only newly created objects, including the marker.
+                            for privilege in ("UPDATE", "SELECT"):
+                                observer.execute(
+                                    "ALTER DEFAULT PRIVILEGES FOR ROLE witness_owner "
+                                    f"GRANT {privilege} ON TABLES TO witness_gateway"
+                                )
+                                try:
+                                    deny_start("unsafe attempt owner marker")
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                                    ).fetchone() == (0,)
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                    ).fetchone() == (0,)
+                                    assert observer.execute(
+                                        "SELECT count(*) FROM gasha_physical_witness.reservation_writers"
+                                    ).fetchone() == (0,)
+                                finally:
+                                    observer.execute(
+                                        "ALTER DEFAULT PRIVILEGES FOR ROLE witness_owner "
+                                        f"REVOKE {privilege} ON TABLES FROM witness_gateway"
+                                    )
+                            with _process(command, env) as gate:
+                                assert _line(gate) == str(endpoint)
+                                claim = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_claims_v1"
+                                ).fetchall()
+                                assert len(claim) == 1
+                                assert observer.execute(
+                                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                ).fetchone() == (0,)
+                            # Test-owner socket cleanup is not restart authority.
+                            endpoint.unlink(missing_ok=True)
+                            for _ in range(2):
+                                deny_start("attempt stream is not pristine or already claimed")
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_claims_v1"
+                                ).fetchall() == claim
+                                assert observer.execute(
+                                    "SELECT count(*) FROM gasha_physical_witness.attempt_events_v1"
+                                ).fetchone() == (0,)
+                        with intents.alerts.connect(outbox) as check:
+                            assert [intents.count(check, table) for table in tables] == before
+                        intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                        with intents.alerts.connect(outbox) as check:
+                            assert [intents.count(check, table) for table in tables] == [
+                                before[0] + 1, *before[1:],
+                            ]
+                        return
+                    if mode in ("restricted-owner-late-commit", "restricted-owner-commit-timeout"):
+                        (p / "late-commit-mode").write_text(
+                            "fault" if mode == "restricted-owner-late-commit" else "default"
+                        )
                     with _process(command, env) as gate:
                         assert _line(gate) == str(p / "socket" / ".s.PGSQL.15432")
+                        if not legacy_diagnostic:
+                            assert observer.execute(
+                                "SELECT count(*) FROM gasha_physical_witness.attempt_claims_v1"
+                            ).fetchone() == (1,)
                         # Group reachability alone must not allocate a slot.
                         outsider = (
                             "import os, socket, sys; "
@@ -3159,6 +3547,211 @@ def test_connected_independent_witness_denies_unwitnessed_gateway_and_preserves_
                                 "FROM gasha_physical_witness.reservations ORDER BY reservation_count"
                             ).fetchall() == [(0, sha256(header).hexdigest()),
                                              (1, sha256(state).hexdigest())]
+                            if mode in ("restricted-owner-idle-loss", "restricted-owner-stalled-probe",
+                                        "restricted-owner-stalled-append",
+                                        "restricted-owner-committed-ack-lost",
+                                        "restricted-owner-late-commit",
+                                        "restricted-owner-commit-timeout"):
+                                lost_ack = mode == "restricted-owner-committed-ack-lost"
+                                late_commit = mode in (
+                                    "restricted-owner-late-commit", "restricted-owner-commit-timeout",
+                                )
+                                # No new peer, relay traffic or terminal observation
+                                # stimulates detection. Keep the actual upstream
+                                # PostgreSQL session open until after it is retired.
+                                prefix = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                    "ORDER BY sequence"
+                                ).fetchall()
+                                reservation_prefix = observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.reservations "
+                                    "ORDER BY reservation_count"
+                                ).fetchall()
+                                # Independently bind the live upstream session to the exact
+                                # committed reservation and capture untouched effect/lease state.
+                                # This is fixture evidence, not a production retirement certificate.
+                                reserved = [row for row in prefix if row[7] == "reserved"]
+                                assert len(reserved) == 1
+                                assert tuple(map(str, reserved[0][:2])) == identity
+                                assert reserved[0][8:10] == (1, port)
+                                assert state == header + f"{port}\n".encode()
+                                incarnation = upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone()
+                                session = upstream.execute(
+                                    "SELECT pid, backend_start, datname, usename, "
+                                    "host(client_addr), client_port, backend_type "
+                                    "FROM pg_stat_activity "
+                                    "WHERE client_addr = %s::inet AND client_port = %s",
+                                    (source, port),
+                                ).fetchall()
+                                assert len(session) == 1 and session[0][1] is not None
+                                assert session[0][0] == pid
+                                assert session[0][2:] == (
+                                    upstream.info.dbname, worker_login, source, port, "client backend",
+                                )
+
+                                def recovery_effects():
+                                    with intents.alerts.connect(outbox) as check:
+                                        return [
+                                            check.execute(sql.SQL(
+                                                "SELECT to_jsonb(t) AS row FROM {} t "
+                                                "ORDER BY to_jsonb(t)::text"
+                                            ).format(sql.Identifier(table))).fetchall()
+                                            for table in (
+                                                "shadow_alert_delivery", "shadow_delivery_receipts",
+                                                "security_audit_events", "evaluation_alerts",
+                                                "analyst_case_events",
+                                            )
+                                        ]
+
+                                original_effects = recovery_effects()
+                                # Normal idle control spans multiple probe periods.
+                                sleep(1.2)
+                                assert gate.poll() is None and worker.poll() is None
+                                assert upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
+                                ).fetchone() == (1,)
+                                owner_pid = observer.execute(
+                                    "SELECT writer_backend_pid FROM "
+                                    "gasha_physical_witness.attempt_claims_v1"
+                                ).fetchone()[0]
+                                started = monotonic()
+                                if mode == "restricted-owner-idle-loss":
+                                    assert observer.execute(
+                                        "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                    ).fetchone() == (True,)
+                                    assert gate.wait(timeout=10) != 0
+                                elif late_commit:
+                                    prefix = _exercise_late_event_commit(
+                                        p, gate, observer, owner_pid, prefix, started,
+                                        fault=mode == "restricted-owner-late-commit",
+                                    )
+                                else:
+                                    # Keep the first genuine upstream session
+                                    # idle while the owner blocks in PostgreSQL.
+                                    # No further input after observing PgSleep.
+                                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+                                        if mode == "restricted-owner-stalled-probe":
+                                            (p / "stall-owner-probe").touch()
+                                        else:
+                                            marker = ("hold-committed-event-ack" if lost_ack
+                                                      else "stall-owner-append")
+                                            (p / marker).touch()
+                                            pending.connect(str(p / "socket" / ".s.PGSQL.15432"))
+                                        while observer.execute(
+                                            "SELECT wait_event FROM pg_stat_activity WHERE pid=%s",
+                                            (owner_pid,),
+                                        ).fetchone() != ("PgSleep",):
+                                            assert monotonic() < started + 3, "witness did not stall"
+                                            assert gate.poll() is None
+                                            sleep(0.02)
+                                        if lost_ack:
+                                            committed = observer.execute(
+                                                "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                                "ORDER BY sequence"
+                                            ).fetchall()
+                                            assert committed[:-1] == prefix
+                                            assert len(committed) == len(prefix) + 1
+                                            assert committed[-1][2:10] == (
+                                                prefix[-1][2] + 1,
+                                                max(row[3] for row in prefix) + 1,
+                                                os.getpid(), os.getuid(), os.getgid(),
+                                                "accepted", None, None,
+                                            )
+                                            prefix = committed
+                                        assert gate.wait(timeout=8) == -signal.SIGALRM
+                                        assert monotonic() < started + 8
+                                        if mode == "restricted-owner-stalled-append" or lost_ack:
+                                            pending.settimeout(1)
+                                            assert pending.recv(1) == b""
+                                    # The blocked database statement may outlive
+                                    # the gateway socket; fixture-only cleanup.
+                                    if not lost_ack:
+                                        observer.execute(
+                                            "SELECT pg_terminate_backend(%s, 5000)", (owner_pid,),
+                                        )
+                                deadline = started + 10
+                                while upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity WHERE pid=%s", (pid,),
+                                ).fetchone() != (0,):
+                                    assert monotonic() < deadline, "upstream session survived owner loss"
+                                    sleep(0.05)
+                                assert monotonic() < deadline
+                                assert worker.poll() is None
+                                # Reject PID reuse, a surviving/replacement route or a postmaster
+                                # change: PID absence alone is not a retirement observation.
+                                assert upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone() == incarnation
+                                assert upstream.execute(
+                                    "SELECT pid, backend_start FROM pg_stat_activity "
+                                    "WHERE pid = %s OR (client_addr = %s::inet AND client_port = %s) "
+                                    "OR usename = %s",
+                                    (pid, source, port, worker_login),
+                                ).fetchall() == []
+                                if lost_ack or late_commit:
+                                    # No pg_terminate_backend: observe natural retirement
+                                    # of the actual writer after the finite fixture query.
+                                    while observer.execute(
+                                        "SELECT count(*) FROM pg_stat_activity WHERE pid=%s",
+                                        (owner_pid,),
+                                    ).fetchone() != (0,):
+                                        assert monotonic() < started + 12, "witness did not retire"
+                                        sleep(0.05)
+                                    endpoint = p / "socket" / ".s.PGSQL.15432"
+                                    endpoint.unlink(missing_ok=True)
+                                    if lost_ack:
+                                        (p / "hold-committed-event-ack").unlink()
+                                    if late_commit:
+                                        (p / "late-commit-mode").unlink()
+                                    for _ in range(2):
+                                        result = subprocess.run(
+                                            command, env=env, text=True, capture_output=True,
+                                            timeout=10, check=False,
+                                        )
+                                        assert result.returncode != 0 and not result.stdout
+                                        assert "v1 restart with historical reservations is not authorized" in result.stderr
+                                        assert not endpoint.exists()
+                                assert journal.read_bytes() == state
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.attempt_events_v1 "
+                                    "ORDER BY sequence"
+                                ).fetchall() == prefix
+                                assert observer.execute(
+                                    "SELECT * FROM gasha_physical_witness.reservations "
+                                    "ORDER BY reservation_count"
+                                ).fetchall() == reservation_prefix
+                                if late_commit:
+                                    # The committed quarantine identifies the same reservation
+                                    # prefix and final event stream; unresolved attempts stay
+                                    # unresolved even though the observed upstream session retired.
+                                    quarantine = observer.execute(
+                                        "SELECT event_sequence, reservation_count, journal_sha256, "
+                                        "unresolved_attempts FROM "
+                                        "gasha_physical_witness.attempt_quarantine_v1 "
+                                        "WHERE installation = %s AND generation = %s", identity,
+                                    ).fetchone()
+                                    assert quarantine == (
+                                        prefix[-1][2], 1, sha256(state).hexdigest(),
+                                        2 if mode == "restricted-owner-late-commit" else 1,
+                                    )
+                                assert recovery_effects() == original_effects
+                                assert upstream.execute(
+                                    "SELECT pg_postmaster_start_time(), current_database()"
+                                ).fetchone() == incarnation
+                                assert upstream.execute(
+                                    "SELECT count(*) FROM pg_stat_activity "
+                                    "WHERE pid = %s OR (client_addr = %s::inet AND client_port = %s) "
+                                    "OR usename = %s",
+                                    (pid, source, port, worker_login),
+                                ).fetchone() == (0,)
+                                with intents.alerts.connect(outbox) as check:
+                                    before = intents.count(check, "shadow_alert_delivery")
+                                intents.score(outbox, intents.alerts.event(tenant="tenant-b"), tenant="tenant-b")
+                                with intents.alerts.connect(outbox) as check:
+                                    assert intents.count(check, "shadow_alert_delivery") == before + 1
+                                return
                             worker.stdin.write("\n")
                             worker.stdin.flush()
                             assert worker.wait(timeout=10) == 0
