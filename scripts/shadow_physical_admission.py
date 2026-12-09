@@ -31,7 +31,6 @@ from threading import Thread
 from time import monotonic
 from uuid import UUID
 
-
 # Fixed per pristine, non-restartable attempt stream. Do not sample or erase
 # accepted wrong-UID evidence: stop the gateway once the last denial commits.
 _UNTRUSTED_DENIAL_LIMIT = 32

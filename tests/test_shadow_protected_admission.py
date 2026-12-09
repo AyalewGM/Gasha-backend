@@ -336,9 +336,10 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                                 denied.connect(endpoint)
                                 assert denied.recv(1) == b""
                         assert gateway.wait(timeout=5) != 0
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
-                            with pytest.raises(ConnectionRefusedError):
-                                excess.connect(endpoint)
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess, pytest.raises(
+                            ConnectionRefusedError
+                        ):
+                            excess.connect(endpoint)
                         rows = [json.loads(line) for line in events_path.read_text().splitlines()]
                         assert len(rows) == 64
                         for ordinal, row in enumerate(rows, 1):
