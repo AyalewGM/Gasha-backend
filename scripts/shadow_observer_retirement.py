@@ -103,6 +103,17 @@ def _require_legacy_inventory_provenance(db):
           AND r.catalog = gasha_physical_witness.registration_catalog_v2()
           AND i.inventory_oid = 'gasha_physical_witness.legacy_observer_inventory_v3'::regclass::oid
           AND i.containment_oid = 'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid
+          AND i.provenance_shape = jsonb_build_array(
+                  gasha_physical_witness.legacy_relation_shape(
+                      'gasha_physical_witness.inventory_receipt_v3'::regclass
+                  ),
+                  gasha_physical_witness.legacy_relation_shape(
+                      'gasha_physical_witness.legacy_observer_inventory_v3'::regclass
+                  ),
+                  gasha_physical_witness.legacy_relation_shape(
+                      'gasha_physical_witness.legacy_observer_containment_v3'::regclass
+                  )
+              )
           AND gasha_physical_witness.protected_legacy_relation(
               'gasha_physical_witness.registration_receipt_v2'::regclass,
               'immutable_registration_receipt', 62

@@ -1228,6 +1228,14 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             receipt = admin.execute(receipt_query).fetchone()
             for drift in (
                 *registration_drifts,
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ALTER COLUMN recorded_at DROP NOT NULL"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ALTER COLUMN recorded_at SET DEFAULT 'infinity'::timestamptz"
+                ),
                 "GRANT SELECT ON gasha_physical_witness.registration_receipt_v2 TO PUBLIC",
                 (
                     "GRANT UPDATE (catalog) ON "
@@ -1325,7 +1333,26 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             ):
                 table = sql.Identifier(SCHEMA, relation)
                 guard_name = sql.Identifier(trigger)
+                time_column = sql.Identifier(
+                    "inventoried_at" if relation == "legacy_observer_inventory_v3" else "recorded_at"
+                )
                 for drift, restore in (
+                    (
+                        sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL").format(
+                            table, time_column,
+                        ),
+                        sql.SQL("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL").format(
+                            table, time_column,
+                        ),
+                    ),
+                    (
+                        sql.SQL(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT 'infinity'::timestamptz"
+                        ).format(table, time_column),
+                        sql.SQL(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT clock_timestamp()"
+                        ).format(table, time_column),
+                    ),
                     (
                         sql.SQL("GRANT SELECT ON {} TO PUBLIC").format(table),
                         sql.SQL("REVOKE SELECT ON {} FROM PUBLIC").format(table),

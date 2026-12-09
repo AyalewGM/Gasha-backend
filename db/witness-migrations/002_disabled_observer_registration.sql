@@ -285,11 +285,58 @@ $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.protected_legacy_relation(oid,name,integer)
     FROM PUBLIC;
 
+-- Capture only structural catalog state, never provenance row contents.
+-- Outgoing FK triggers include both referencing and referenced-side triggers;
+-- incoming FKs introduced by later migrations are intentionally excluded.
+CREATE FUNCTION gasha_physical_witness.legacy_relation_shape(p_relation oid)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT jsonb_build_object(
+        'relation', p_relation,
+        'columns', (SELECT jsonb_agg(jsonb_build_array(
+                         a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull,
+                         a.attcollation, a.attidentity, a.attgenerated, a.atthasdef,
+                         pg_get_expr(d.adbin, d.adrelid))
+                         ORDER BY a.attnum)
+                    FROM pg_attribute a
+                    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                    WHERE a.attrelid = p_relation AND a.attnum > 0 AND NOT a.attisdropped),
+        'constraints', (SELECT jsonb_agg(jsonb_build_array(
+                             c.oid, c.conname, c.contype, c.conkey, c.confrelid, c.confkey,
+                             c.conindid, c.convalidated, c.condeferrable, c.condeferred,
+                             c.confupdtype, c.confdeltype, c.confmatchtype,
+                             pg_get_constraintdef(c.oid),
+                             i.indrelid, i.indisvalid, i.indisready, i.indislive,
+                             i.indisunique, i.indimmediate, pg_get_indexdef(i.indexrelid))
+                             ORDER BY c.oid)
+                        FROM pg_constraint c LEFT JOIN pg_index i ON i.indexrelid = c.conindid
+                        WHERE c.conrelid = p_relation),
+        'indexes', (SELECT jsonb_agg(jsonb_build_array(
+                         i.indexrelid, x.relowner, x.relam, i.indisvalid, i.indisready,
+                         i.indislive, i.indisunique, i.indisprimary, i.indimmediate,
+                         i.indnkeyatts, i.indnatts, i.indkey::text, i.indclass::text,
+                         i.indcollation::text, i.indoption::text, pg_get_indexdef(i.indexrelid))
+                         ORDER BY i.indexrelid)
+                    FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid
+                    WHERE i.indrelid = p_relation),
+        'foreign_key_triggers', (SELECT jsonb_agg(jsonb_build_array(
+                                      t.oid, t.tgrelid, t.tgconstraint, t.tgfoid, t.tgenabled,
+                                      t.tgdeferrable, t.tginitdeferred, pg_get_triggerdef(t.oid))
+                                      ORDER BY t.oid)
+                                  FROM pg_trigger t JOIN pg_constraint c ON c.oid = t.tgconstraint
+                                  WHERE c.conrelid = p_relation AND c.contype = 'f'
+                                    AND t.tgisinternal)
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.legacy_relation_shape(oid) FROM PUBLIC;
+
 -- Capture exact installed catalog state in the same transaction as v2 DDL.
 -- OIDs pin identity within this installation; definitions detect replacement.
 CREATE FUNCTION gasha_physical_witness.registration_catalog_v2()
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
     SELECT jsonb_build_object(
+        'receipt_shape', gasha_physical_witness.legacy_relation_shape(
+            to_regclass('gasha_physical_witness.registration_receipt_v2')
+        ),
         'schema', (SELECT jsonb_build_array(n.oid, n.nspowner, n.nspacl::text)
                    FROM pg_namespace n WHERE n.nspname = 'gasha_physical_witness'),
         'owner', (SELECT jsonb_build_array(r.oid, r.rolcanlogin, r.rolsuper,
@@ -340,7 +387,7 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witn
                       WHERE n.nspname = 'gasha_physical_witness'
                         AND p.proname IN ('restricted_disabled_observer',
                             'validate_disabled_observer_credentials', 'validate_observer_binding',
-                            'reject_mutation', 'protected_legacy_relation',
+                            'reject_mutation', 'protected_legacy_relation', 'legacy_relation_shape',
                             'registration_catalog_v2'))
     );
 $witness$;
@@ -357,7 +404,7 @@ BEGIN
         WHERE n.nspname = 'gasha_physical_witness'
           AND p.proname IN ('restricted_disabled_observer',
               'validate_disabled_observer_credentials', 'validate_observer_binding',
-              'reject_mutation', 'protected_legacy_relation',
+              'reject_mutation', 'protected_legacy_relation', 'legacy_relation_shape',
                             'registration_catalog_v2')
           AND a.grantee <> p.proowner
     ) OR EXISTS (

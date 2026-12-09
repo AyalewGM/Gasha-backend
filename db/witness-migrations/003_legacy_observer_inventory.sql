@@ -107,13 +107,25 @@ CREATE TABLE gasha_physical_witness.inventory_receipt_v3 (
     registration_catalog jsonb NOT NULL,
     inventory_oid oid NOT NULL,
     containment_oid oid NOT NULL,
+    provenance_shape jsonb NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 REVOKE ALL ON gasha_physical_witness.inventory_receipt_v3 FROM PUBLIC;
 INSERT INTO gasha_physical_witness.inventory_receipt_v3
-    (version, registration_catalog, inventory_oid, containment_oid)
+    (version, registration_catalog, inventory_oid, containment_oid, provenance_shape)
 SELECT 3, catalog, 'gasha_physical_witness.legacy_observer_inventory_v3'::regclass::oid,
-    'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid
+    'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid,
+    jsonb_build_array(
+        gasha_physical_witness.legacy_relation_shape(
+            'gasha_physical_witness.inventory_receipt_v3'::regclass
+        ),
+        gasha_physical_witness.legacy_relation_shape(
+            'gasha_physical_witness.legacy_observer_inventory_v3'::regclass
+        ),
+        gasha_physical_witness.legacy_relation_shape(
+            'gasha_physical_witness.legacy_observer_containment_v3'::regclass
+        )
+    )
 FROM gasha_physical_witness.registration_receipt_v2 WHERE version = 2;
 CREATE TRIGGER immutable_inventory_receipt
     BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
