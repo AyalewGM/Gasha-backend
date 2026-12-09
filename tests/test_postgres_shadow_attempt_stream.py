@@ -1236,6 +1236,14 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                     "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
                     "ALTER COLUMN recorded_at SET DEFAULT 'infinity'::timestamptz"
                 ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "DROP CONSTRAINT registration_receipt_v2_pkey"
+                ),
+                (
+                    "CREATE INDEX drifted_provenance_index ON "
+                    "gasha_physical_witness.registration_receipt_v2 (recorded_at)"
+                ),
                 "GRANT SELECT ON gasha_physical_witness.registration_receipt_v2 TO PUBLIC",
                 (
                     "GRANT UPDATE (catalog) ON "
@@ -1336,7 +1344,26 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 time_column = sql.Identifier(
                     "inventoried_at" if relation == "legacy_observer_inventory_v3" else "recorded_at"
                 )
+                primary_key = sql.Identifier(relation + "_pkey")
+                drift_key = sql.Identifier("drifted_provenance_pkey")
+                drift_index = sql.Identifier("drifted_provenance_index")
                 for drift, restore in (
+                    (
+                        sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
+                            table, primary_key, drift_key,
+                        ),
+                        sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
+                            table, drift_key, primary_key,
+                        ),
+                    ),
+                    (
+                        sql.SQL("CREATE INDEX {} ON {} ({})").format(
+                            drift_index, table, time_column,
+                        ),
+                        sql.SQL("DROP INDEX {}").format(
+                            sql.Identifier(SCHEMA, "drifted_provenance_index"),
+                        ),
+                    ),
                     (
                         sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL").format(
                             table, time_column,
