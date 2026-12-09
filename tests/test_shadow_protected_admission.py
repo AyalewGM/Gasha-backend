@@ -328,6 +328,30 @@ run(sys.argv[3], ("127.0.0.1", int(sys.argv[4])), 1,
                         assert gateway.poll() is None
                         rows = [json.loads(line) for line in events_path.read_text().splitlines()]
                         assert [row[5] for row in rows] == ["accepted", "denied-before-admission"]
+                        # The other 31 real kernel peers each get their exact
+                        # durable denial before the gateway stops accepting.
+                        for _ in range(31):
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as denied:
+                                denied.settimeout(5)
+                                denied.connect(endpoint)
+                                assert denied.recv(1) == b""
+                        assert gateway.wait(timeout=5) != 0
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
+                            with pytest.raises(ConnectionRefusedError):
+                                excess.connect(endpoint)
+                        rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+                        assert len(rows) == 64
+                        for ordinal, row in enumerate(rows, 1):
+                            assert row[:2] == [ordinal, (ordinal + 1) // 2]
+                            assert row[2:5] == [os.getpid(), os.getuid(), os.getgid()]
+                            assert row[5] == (
+                                "accepted" if ordinal % 2 else "denied-before-admission"
+                            )
+                            assert row[6:] == [None, None]
+                        assert journal.read_bytes() == header
+                        assert not evidence.exists()
+                        with pytest.raises(TimeoutError):
+                            upstream.accept()
             finally:
                 gateway.terminate()
                 gateway.wait(timeout=5)
@@ -504,6 +528,30 @@ def test_attempt_events_failed_accept_does_not_advance(protected):
     with pytest.raises(RuntimeError, match="ambiguous witness"):
         events.accept((123, 1002, 1003))
     assert events.sequence == events.attempt == 0
+
+
+def test_untrusted_denial_write_failure_does_not_retry_or_continue(protected):
+    import shadow_physical_admission as admission
+
+    records = []
+
+    class Writer:
+        def append_event(self, *args):
+            if args[5] == "denied-before-admission":
+                raise RuntimeError("ambiguous denial acknowledgement")
+            records.append(args)
+
+    events = admission._AttemptEvents(Writer())
+    peer = (123, 1009, 1003)
+    with pytest.raises(RuntimeError, match="ambiguous denial acknowledgement"), events:
+        attempt = events.accept(peer)
+        events.deny_untrusted(attempt, peer)
+    assert records == [(1, 1, *peer, "accepted", None, None)]
+    assert events.sequence == events.attempt == 1
+    assert events.stopped
+    with pytest.raises(RuntimeError, match="owner stopped"):
+        events.accept(peer)
+    assert len(records) == 1
 
 
 def test_owner_failure_closes_live_relay_without_terminal_write(protected):

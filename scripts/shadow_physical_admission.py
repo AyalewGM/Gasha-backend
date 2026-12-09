@@ -32,6 +32,11 @@ from time import monotonic
 from uuid import UUID
 
 
+# Fixed per pristine, non-restartable attempt stream. Do not sample or erase
+# accepted wrong-UID evidence: stop the gateway once the last denial commits.
+_UNTRUSTED_DENIAL_LIMIT = 32
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - monotonic()
     if remaining <= 0:
@@ -219,6 +224,7 @@ class _AttemptEvents:
         self.authority = authority
         self.sequence = 0
         self.attempt = 0
+        self._untrusted_denials = 0
         self.terminals = SimpleQueue()
         # At most capacity (32) reservations per generation; no slot reuse.
         self.relays = {}
@@ -290,6 +296,16 @@ class _AttemptEvents:
         self.emit(attempt, peer, "accepted")
         self.attempt = attempt
         return attempt
+
+    def deny_untrusted(self, attempt, peer):
+        # The accepted event already committed. Preserve the exact terminal
+        # denial even on the last allowed attempt. A failed acknowledgement
+        # or exhausted budget unwinds run(), closes the listener and relays,
+        # and cannot authorize a new claim on this generation.
+        self.emit(attempt, peer, "denied-before-admission")
+        self._untrusted_denials += 1
+        if self._untrusted_denials >= _UNTRUSTED_DENIAL_LIMIT:
+            raise PermissionError("untrusted peer denial budget exhausted")
 
     def serve(self, client, upstream, target, lifetime, attempt, peer, reservation, port):
         try:
@@ -404,7 +420,7 @@ def run(
                             raise ValueError("unattributable physical peer")
                         attempt = events.accept(peer)
                         if peer[1] != worker_uid:
-                            events.emit(attempt, peer, "denied-before-admission")
+                            events.deny_untrusted(attempt, peer)
                             client.close()
                             continue
                     elif worker_uid is not None and not _peer_allowed(client, worker_uid):
