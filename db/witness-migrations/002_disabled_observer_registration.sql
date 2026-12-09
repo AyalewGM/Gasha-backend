@@ -247,6 +247,44 @@ CREATE TRIGGER validate_retirement_observer
     FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.validate_observer_binding();
 
 
+-- Check current protection of each provenance relation, not just its OID.
+-- This helper is included in the v2 catalog receipt and has no public grant.
+CREATE FUNCTION gasha_physical_witness.protected_legacy_relation(
+    p_relation oid, p_trigger name, p_type integer
+)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witness$
+    SELECT EXISTS (
+        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = p_relation AND n.nspname = 'gasha_physical_witness'
+          AND c.relowner = n.nspowner AND c.relkind = 'r' AND c.relpersistence = 'p'
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+          AND NOT EXISTS (
+              SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+              WHERE a.grantee <> c.relowner
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid
+          )
+          AND NOT EXISTS (SELECT 1 FROM pg_rewrite w WHERE w.ev_class = c.oid)
+          AND (SELECT count(*) FROM pg_trigger t
+               WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) = 1
+          AND EXISTS (
+              SELECT 1 FROM pg_trigger t
+              WHERE t.tgrelid = c.oid AND t.tgname = p_trigger
+                AND t.tgfoid = to_regprocedure('gasha_physical_witness.reject_mutation()')
+                AND NOT t.tgisinternal AND t.tgenabled = 'O' AND t.tgtype = p_type
+                AND t.tgnargs = 0 AND t.tgqual IS NULL AND t.tgattr::text = ''
+                AND t.tgconstraint = 0 AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+          )
+    );
+$witness$;
+REVOKE ALL ON FUNCTION gasha_physical_witness.protected_legacy_relation(oid,name,integer)
+    FROM PUBLIC;
+
 -- Capture exact installed catalog state in the same transaction as v2 DDL.
 -- OIDs pin identity within this installation; definitions detect replacement.
 CREATE FUNCTION gasha_physical_witness.registration_catalog_v2()
@@ -263,7 +301,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witn
                   FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
                   WHERE n.nspname = 'gasha_physical_witness'),
         'registration', (SELECT jsonb_build_array(c.oid, c.relowner, c.relacl::text,
-                                  c.relrowsecurity, c.relforcerowsecurity)
+                                  c.relrowsecurity, c.relforcerowsecurity,
+                                  c.relkind, c.relpersistence)
                          FROM pg_class c
                          WHERE c.oid = 'gasha_physical_witness.retirement_observers'::regclass),
         'columns', (SELECT jsonb_agg(jsonb_build_array(a.attnum, a.attname, a.attacl::text,
@@ -301,7 +340,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witn
                       WHERE n.nspname = 'gasha_physical_witness'
                         AND p.proname IN ('restricted_disabled_observer',
                             'validate_disabled_observer_credentials', 'validate_observer_binding',
-                            'reject_mutation', 'registration_catalog_v2'))
+                            'reject_mutation', 'protected_legacy_relation',
+                            'registration_catalog_v2'))
     );
 $witness$;
 REVOKE ALL ON FUNCTION gasha_physical_witness.registration_catalog_v2() FROM PUBLIC;
@@ -317,7 +357,8 @@ BEGIN
         WHERE n.nspname = 'gasha_physical_witness'
           AND p.proname IN ('restricted_disabled_observer',
               'validate_disabled_observer_credentials', 'validate_observer_binding',
-              'reject_mutation', 'registration_catalog_v2')
+              'reject_mutation', 'protected_legacy_relation',
+                            'registration_catalog_v2')
           AND a.grantee <> p.proowner
     ) OR EXISTS (
         SELECT 1 FROM pg_class c

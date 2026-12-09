@@ -1228,6 +1228,19 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             receipt = admin.execute(receipt_query).fetchone()
             for drift in (
                 *registration_drifts,
+                "GRANT SELECT ON gasha_physical_witness.registration_receipt_v2 TO PUBLIC",
+                (
+                    "GRANT UPDATE (catalog) ON "
+                    "gasha_physical_witness.registration_receipt_v2 TO PUBLIC"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "DISABLE TRIGGER immutable_registration_receipt"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ENABLE REPLICA TRIGGER immutable_registration_receipt"
+                ),
                 (
                     "ALTER TABLE gasha_physical_witness.retirement_observers "
                     "DISABLE TRIGGER validate_disabled_observer_credentials"
@@ -1260,6 +1273,17 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         "SELECT * FROM gasha_physical_witness.retirement_observers"
                     ).fetchall() == prior
             with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}"
+                ).format(owner_name, provisioner_name))
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute(inventory_migration)
+                assert admin.execute(
+                    "SELECT to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                ).fetchone() == (None,)
+                assert admin.execute(receipt_query).fetchone() == receipt
+            with admin.transaction(force_rollback=True):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                 admin.execute(inventory_migration)
             assert admin.execute(
@@ -1291,6 +1315,43 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                     "ALTER TABLE gasha_physical_witness.unattested_inventory_receipt "
                     "RENAME TO inventory_receipt_v3"
                 )
+            # Committed drift must fail both idle-admin entry points before
+            # credentials or containment observations are changed.
+            for relation, trigger in (
+                ("registration_receipt_v2", "immutable_registration_receipt"),
+                ("inventory_receipt_v3", "immutable_inventory_receipt"),
+                ("legacy_observer_inventory_v3", "immutable_legacy_inventory"),
+                ("legacy_observer_containment_v3", "immutable_legacy_containment"),
+            ):
+                table = sql.Identifier(SCHEMA, relation)
+                guard_name = sql.Identifier(trigger)
+                for drift, restore in (
+                    (
+                        sql.SQL("GRANT SELECT ON {} TO PUBLIC").format(table),
+                        sql.SQL("REVOKE SELECT ON {} FROM PUBLIC").format(table),
+                    ),
+                    (
+                        sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(table, guard_name),
+                        sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(table, guard_name),
+                    ),
+                ):
+                    admin.execute(drift)
+                    try:
+                        with pytest.raises(PermissionError, match="unverified"):
+                            discover_legacy_containment(admin, old_identity[0])
+                        with pytest.raises(PermissionError, match="unverified"):
+                            contain_unquarantined_legacy_observer(
+                                admin, *old_identity, legacy, legacy_oid,
+                            )
+                        assert admin.execute(
+                            "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                        ).fetchone() == (True,)
+                        assert admin.execute(
+                            "SELECT count(*) FROM "
+                            "gasha_physical_witness.legacy_observer_containment_v3"
+                        ).fetchone() == (0,)
+                    finally:
+                        admin.execute(restore)
             assert discover_legacy_containment(admin, old_identity[0]) == target
             assert discover_legacy_containment(admin, identity[0]) == []
             with connect(provisioner) as db, pytest.raises(PermissionError):

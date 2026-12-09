@@ -86,6 +86,15 @@ def provision_disabled_observer(db, installation, generation, login):
 def _require_legacy_inventory_provenance(db):
     # Missing receipts are errors, never an empty legacy inventory.
     db.execute("LOCK TABLE gasha_physical_witness.retirement_observers IN SHARE MODE")
+    db.execute(
+        "LOCK TABLE gasha_physical_witness.registration_receipt_v2, "
+        "gasha_physical_witness.inventory_receipt_v3, "
+        "gasha_physical_witness.legacy_observer_inventory_v3 IN SHARE MODE"
+    )
+    db.execute(
+        "LOCK TABLE gasha_physical_witness.legacy_observer_containment_v3 "
+        "IN SHARE ROW EXCLUSIVE MODE"
+    )
     if db.execute(
         """
         SELECT 1 FROM gasha_physical_witness.inventory_receipt_v3 i
@@ -94,6 +103,22 @@ def _require_legacy_inventory_provenance(db):
           AND r.catalog = gasha_physical_witness.registration_catalog_v2()
           AND i.inventory_oid = 'gasha_physical_witness.legacy_observer_inventory_v3'::regclass::oid
           AND i.containment_oid = 'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid
+          AND gasha_physical_witness.protected_legacy_relation(
+              'gasha_physical_witness.registration_receipt_v2'::regclass,
+              'immutable_registration_receipt', 62
+          )
+          AND gasha_physical_witness.protected_legacy_relation(
+              'gasha_physical_witness.inventory_receipt_v3'::regclass,
+              'immutable_inventory_receipt', 62
+          )
+          AND gasha_physical_witness.protected_legacy_relation(
+              'gasha_physical_witness.legacy_observer_inventory_v3'::regclass,
+              'immutable_legacy_inventory', 62
+          )
+          AND gasha_physical_witness.protected_legacy_relation(
+              'gasha_physical_witness.legacy_observer_containment_v3'::regclass,
+              'immutable_legacy_containment', 58
+          )
         """
     ).fetchone() != (1,):
         raise PermissionError("unverified legacy inventory provenance")
@@ -225,6 +250,7 @@ def contain_unquarantined_legacy_observer(db, installation, generation, login, e
         db.execute("SET LOCAL statement_timeout = 3000")
         db.execute("SET LOCAL lock_timeout = 3000")
         db.execute("SET LOCAL synchronous_commit = on")
+        _require_legacy_inventory_provenance(db)
         verify()
         db.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
         if db.execute(
