@@ -69,7 +69,7 @@ BEGIN
                       AND a.atttypid = 'pg_catalog.oid'::regtype))) <> 3
        OR (SELECT count(*) FROM pg_catalog.pg_constraint c
            WHERE c.conrelid = registration AND c.contype IN ('p', 'u', 'f')) <> 3
-       OR (SELECT count(*) FROM pg_catalog.pg_constraint c
+       OR (SELECT count(DISTINCT c.contype) FROM pg_catalog.pg_constraint c
            JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid
            JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
            JOIN pg_catalog.pg_am am ON am.oid = x.relam
