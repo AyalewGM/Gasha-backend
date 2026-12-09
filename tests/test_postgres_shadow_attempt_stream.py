@@ -1122,8 +1122,32 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                         admin.execute(migration)
                     assert admin.execute(definition).fetchone() == old_definition
+            # The same schema drift must be rejected both before v2 capture and
+            # after a genuine v2 receipt, even with no duplicate registrations.
+            registration_drifts = (
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DROP CONSTRAINT retirement_observers_login_oid_key"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ALTER COLUMN login_oid DROP NOT NULL"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ALTER COLUMN login_oid TYPE bigint USING login_oid::bigint"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DROP CONSTRAINT retirement_observers_installation_generation_fkey, "
+                    "ADD FOREIGN KEY (installation, generation) "
+                    "REFERENCES gasha_physical_witness.bindings (installation, generation) "
+                    "ON DELETE RESTRICT ON UPDATE RESTRICT NOT VALID"
+                ),
+            )
             # An unsafe inherited guard must not be recorded as a trusted baseline.
             for drift in (
+                *registration_drifts,
                 (
                     "ALTER TABLE gasha_physical_witness.retirement_observers "
                     "DISABLE TRIGGER immutable_retirement_observer"
@@ -1198,7 +1222,12 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             ).fetchone()[0]
             with pytest.raises(psycopg.errors.UndefinedTable):
                 discover_legacy_containment(admin, old_identity[0])
+            receipt_query = (
+                "SELECT catalog FROM gasha_physical_witness.registration_receipt_v2"
+            )
+            receipt = admin.execute(receipt_query).fetchone()
             for drift in (
+                *registration_drifts,
                 (
                     "ALTER TABLE gasha_physical_witness.retirement_observers "
                     "DISABLE TRIGGER validate_disabled_observer_credentials"
@@ -1222,6 +1251,14 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
                         admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                         admin.execute(inventory_migration)
+                    assert admin.execute(receipt_query).fetchone() == receipt
+                    assert admin.execute(
+                        "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3'), "
+                        "to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                    ).fetchone() == (None, None)
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.retirement_observers"
+                    ).fetchall() == prior
             with admin.transaction(force_rollback=True):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                 admin.execute(inventory_migration)

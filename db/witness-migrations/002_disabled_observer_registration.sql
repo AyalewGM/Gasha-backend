@@ -44,6 +44,68 @@ BEGIN
 END;
 $provenance$;
 
+-- Attest the original registration key and referential semantics before
+-- capturing a receipt. A self-consistent snapshot of broken constraints is
+-- not evidence of a valid installation. The registration lock is held above.
+DO $registration_shape$
+DECLARE
+    registration oid := 'gasha_physical_witness.retirement_observers'::regclass;
+    bindings oid := 'gasha_physical_witness.bindings'::regclass;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        WHERE c.oid = registration AND c.relkind = 'r' AND c.relpersistence = 'p'
+    ) OR (SELECT count(*) FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = registration AND a.attnum > 0 AND NOT a.attisdropped) <> 3
+       OR (SELECT count(*) FROM pg_catalog.pg_attribute a
+           WHERE a.attrelid = registration AND a.attnum > 0 AND NOT a.attisdropped
+             AND a.attnotnull AND a.atttypmod = -1 AND NOT a.atthasdef
+             AND a.attidentity = '' AND a.attgenerated = ''
+             AND ((a.attnum = 1 AND a.attname = 'installation'
+                   AND a.atttypid = 'pg_catalog.uuid'::regtype)
+                  OR (a.attnum = 2 AND a.attname = 'generation'
+                      AND a.atttypid = 'pg_catalog.uuid'::regtype)
+                  OR (a.attnum = 3 AND a.attname = 'login_oid'
+                      AND a.atttypid = 'pg_catalog.oid'::regtype))) <> 3
+       OR (SELECT count(*) FROM pg_catalog.pg_constraint c
+           WHERE c.conrelid = registration AND c.contype IN ('p', 'u', 'f')) <> 3
+       OR (SELECT count(*) FROM pg_catalog.pg_constraint c
+           JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid
+           JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+           JOIN pg_catalog.pg_am am ON am.oid = x.relam
+           WHERE c.conrelid = registration AND c.convalidated
+             AND NOT c.condeferrable AND NOT c.condeferred
+             AND i.indisvalid AND i.indisready AND i.indislive
+             AND i.indisunique AND i.indimmediate
+             AND i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree'
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.unnest(i.indclass) AS op(opclass)
+                 JOIN pg_catalog.pg_opclass oc ON oc.oid = op.opclass
+                 WHERE NOT oc.opcdefault
+             )
+             AND (
+                 (c.contype = 'p' AND c.conkey = ARRAY[1, 2]::smallint[]
+                  AND i.indrelid = registration AND i.indisprimary
+                  AND i.indnkeyatts = 2 AND i.indnatts = 2 AND i.indkey::text = '1 2')
+                 OR (c.contype = 'u' AND c.conkey = ARRAY[3]::smallint[]
+                     AND i.indrelid = registration AND NOT i.indisprimary
+                     AND i.indnkeyatts = 1 AND i.indnatts = 1 AND i.indkey::text = '3')
+                 OR (c.contype = 'f' AND c.conkey = ARRAY[1, 2]::smallint[]
+                     AND c.confrelid = bindings AND c.confkey = ARRAY[2, 3]::smallint[]
+                     AND c.confupdtype = 'r' AND c.confdeltype = 'r' AND c.confmatchtype = 's'
+                     AND i.indrelid = bindings
+                     AND i.indnkeyatts = 2 AND i.indnatts = 2 AND i.indkey::text = '2 3'
+                     AND (SELECT count(*) FROM pg_catalog.pg_trigger t
+                          WHERE t.tgconstraint = c.oid AND t.tgisinternal
+                            AND t.tgenabled = 'O'
+                            AND NOT t.tgdeferrable AND NOT t.tginitdeferred) = 4)
+             )) <> 3 THEN
+        RAISE EXCEPTION 'noncanonical registration columns, constraints or indexes'
+            USING ERRCODE = '42501';
+    END IF;
+END;
+$registration_shape$;
+
 -- A captured baseline must be canonical, not merely self-consistent. The
 -- inherited base mutation guard must reject every operation it handles.
 -- Reject drift rather than silently repairing potentially altered history.
@@ -204,11 +266,30 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $witn
                                   c.relrowsecurity, c.relforcerowsecurity)
                          FROM pg_class c
                          WHERE c.oid = 'gasha_physical_witness.retirement_observers'::regclass),
-        'columns', (SELECT jsonb_agg(jsonb_build_array(a.attnum, a.attname, a.attacl::text)
+        'columns', (SELECT jsonb_agg(jsonb_build_array(a.attnum, a.attname, a.attacl::text,
+                                     a.atttypid, a.atttypmod, a.attnotnull, a.attcollation,
+                                     a.atthasdef, a.attidentity, a.attgenerated)
                                      ORDER BY a.attnum)
                     FROM pg_attribute a
                     WHERE a.attrelid = 'gasha_physical_witness.retirement_observers'::regclass
                       AND a.attnum > 0 AND NOT a.attisdropped),
+        'constraints', (SELECT jsonb_agg(jsonb_build_array(c.oid, c.conname,
+                                     c.contype, c.conkey, c.confrelid, c.confkey, c.conindid,
+                                     c.convalidated, c.condeferrable, c.condeferred,
+                                     pg_get_constraintdef(c.oid),
+                                     i.indrelid, i.indisvalid, i.indisready, i.indislive,
+                                     i.indisunique, i.indisprimary, i.indimmediate,
+                                     i.indkey::text, i.indclass::text, i.indcollation::text,
+                                     i.indoption::text, pg_get_indexdef(i.indexrelid))
+                                     ORDER BY c.conname)
+                        FROM pg_constraint c LEFT JOIN pg_index i ON i.indexrelid = c.conindid
+                        WHERE c.conrelid = 'gasha_physical_witness.retirement_observers'::regclass),
+        'foreign_key_triggers', (SELECT jsonb_agg(jsonb_build_array(t.oid, t.tgrelid,
+                                     t.tgconstraint, t.tgfoid, t.tgenabled,
+                                     pg_get_triggerdef(t.oid)) ORDER BY t.oid)
+                                 FROM pg_trigger t JOIN pg_constraint c ON c.oid = t.tgconstraint
+                                 WHERE c.conrelid = 'gasha_physical_witness.retirement_observers'::regclass
+                                   AND c.contype = 'f' AND t.tgisinternal),
         'triggers', (SELECT jsonb_agg(jsonb_build_array(t.oid, t.tgname, t.tgfoid,
                                      t.tgenabled, pg_get_triggerdef(t.oid)) ORDER BY t.tgname)
                      FROM pg_trigger t
