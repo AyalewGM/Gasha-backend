@@ -282,10 +282,21 @@ def _record_legacy_phase(db, installation, generation, witness_started, phase):
         INSERT INTO gasha_physical_witness.legacy_observer_containment_v3
             (installation, generation, witness_started, phase)
         VALUES (%s, %s, %s, %s)
-        ON CONFLICT DO NOTHING
+        ON CONFLICT (installation, generation, witness_started, phase) DO NOTHING
         """,
         (installation, generation, witness_started, phase),
     )
+    # A successful INSERT command is not proof of the intended observation:
+    # an unexpected constraint or a suppressed write must not imply completion.
+    if db.execute(
+        """
+        SELECT 1 FROM gasha_physical_witness.legacy_observer_containment_v3
+        WHERE installation = %s AND generation = %s
+          AND witness_started = %s AND phase = %s
+        """,
+        (installation, generation, witness_started, phase),
+    ).fetchone() != (1,):
+        raise PermissionError("missing durable legacy containment observation")
 
 
 def seal_observer_login(db, installation, generation, login, expected_oid):

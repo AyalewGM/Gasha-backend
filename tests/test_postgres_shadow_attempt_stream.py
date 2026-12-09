@@ -1406,6 +1406,29 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         ).fetchone() == (0,)
                     finally:
                         admin.execute(restore)
+            # An unexpected unique index could suppress the second phase under
+            # an untargeted conflict handler. Attestation must reject it up front.
+            unique_drift = (
+                "CREATE UNIQUE INDEX drifted_legacy_phase ON "
+                "gasha_physical_witness.legacy_observer_containment_v3 "
+                "(installation, generation, witness_started)"
+            )
+            admin.execute(unique_drift)
+            try:
+                with pytest.raises(PermissionError, match="unverified"):
+                    discover_legacy_containment(admin, old_identity[0])
+                with pytest.raises(PermissionError, match="unverified"):
+                    contain_unquarantined_legacy_observer(
+                        admin, *old_identity, legacy, legacy_oid,
+                    )
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                ).fetchone() == (True,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.legacy_observer_containment_v3"
+                ).fetchone() == (0,)
+            finally:
+                admin.execute("DROP INDEX gasha_physical_witness.drifted_legacy_phase")
             assert discover_legacy_containment(admin, old_identity[0]) == target
             assert discover_legacy_containment(admin, identity[0]) == []
             with connect(provisioner) as db, pytest.raises(PermissionError):
@@ -1449,9 +1472,52 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 assert admin.execute(phases).fetchall() == [("credentials_disabled",)]
                 # The established session survived the injected interruption.
                 assert legacy_db.execute("SELECT 1").fetchone() == (1,)
+                # Inject actual PostgreSQL write failures inside the final
+                # transaction, after the runtime catalog check. This is a test
+                # seam, not a claim of independently concurrent DDL.
+                original_record = retirement._record_legacy_phase
+
+                def conflicting_phase(db, installation, generation, started, phase):
+                    if phase == "absence_sampled":
+                        db.execute(unique_drift)
+                    original_record(db, installation, generation, started, phase)
+
+                def suppressed_phase(db, installation, generation, started, phase):
+                    if phase == "absence_sampled":
+                        db.execute("""
+                            CREATE FUNCTION gasha_physical_witness.suppress_phase()
+                            RETURNS trigger LANGUAGE plpgsql AS $fn$
+                            BEGIN RETURN NULL; END;
+                            $fn$
+                        """)
+                        db.execute("""
+                            CREATE TRIGGER suppress_phase
+                            BEFORE INSERT ON gasha_physical_witness.legacy_observer_containment_v3
+                            FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.suppress_phase()
+                        """)
+                    original_record(db, installation, generation, started, phase)
+
                 with psycopg.connect(DSN, autocommit=True) as recovery:
                     assert discover_legacy_containment(recovery, old_identity[0]) == target
                     generation, login, pinned_oid = target[0]
+                    for injected, error, message in (
+                        (conflicting_phase, psycopg.errors.UniqueViolation, "drifted_legacy_phase"),
+                        (suppressed_phase, PermissionError, "missing durable"),
+                    ):
+                        with monkeypatch.context() as patch:
+                            patch.setattr(retirement, "_record_legacy_phase", injected)
+                            with pytest.raises(error, match=message):
+                                contain_unquarantined_legacy_observer(
+                                    recovery, old_identity[0], generation, login, pinned_oid,
+                                )
+                        assert admin.execute(phases).fetchall() == [("credentials_disabled",)]
+                        assert admin.execute(
+                            "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
+                            (legacy_oid,),
+                        ).fetchone() == (False, True)
+                        assert discover_legacy_containment(recovery, old_identity[0]) == target
+                        with pytest.raises(psycopg.OperationalError):
+                            connect(legacy).close()
                     contain_unquarantined_legacy_observer(
                         recovery, old_identity[0], generation, login, pinned_oid,
                     )
