@@ -1122,12 +1122,89 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                         admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
                         admin.execute(migration)
                     assert admin.execute(definition).fetchone() == old_definition
+            # The same schema drift must be rejected both before v2 capture and
+            # after a genuine v2 receipt, even with no duplicate registrations.
+            registration_drifts = (
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DROP CONSTRAINT retirement_observers_login_oid_key"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ALTER COLUMN login_oid DROP NOT NULL"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ALTER COLUMN login_oid TYPE bigint USING login_oid::bigint"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DROP CONSTRAINT retirement_observers_installation_generation_fkey, "
+                    "ADD FOREIGN KEY (installation, generation) "
+                    "REFERENCES gasha_physical_witness.bindings (installation, generation) "
+                    "ON DELETE RESTRICT ON UPDATE RESTRICT NOT VALID"
+                ),
+            )
+            # An unsafe inherited guard must not be recorded as a trusted baseline.
+            for drift in (
+                *registration_drifts,
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER immutable_retirement_observer"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "ENABLE REPLICA TRIGGER immutable_retirement_observer"
+                ),
+                (
+                    "CREATE OR REPLACE FUNCTION gasha_physical_witness.reject_mutation() "
+                    "RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp "
+                    "AS $guard$ BEGIN RETURN NULL; END; $guard$"
+                ),
+                (
+                    "ALTER FUNCTION gasha_physical_witness.reject_mutation() "
+                    "SET search_path = public"
+                ),
+                (
+                    "CREATE TRIGGER unexpected_registration_guard BEFORE INSERT "
+                    "ON gasha_physical_witness.retirement_observers FOR EACH STATEMENT "
+                    "EXECUTE FUNCTION gasha_physical_witness.reject_mutation()"
+                ),
+                sql.SQL("GRANT CREATE ON SCHEMA gasha_physical_witness TO {}").format(
+                    provisioner_name,
+                ),
+                sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}"
+                ).format(owner_name, provisioner_name),
+            ):
+                with admin.transaction(force_rollback=True):
+                    admin.execute(drift)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                        admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        admin.execute(migration)
+                    assert admin.execute(definition).fetchone() == old_definition
+                    assert admin.execute(
+                        "SELECT to_regclass('gasha_physical_witness.registration_receipt_v2')"
+                    ).fetchone() == (None,)
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.retirement_observers"
+                    ).fetchall() == prior
+            # Base + v1 has the named trigger, but no transactional v2 receipt.
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                admin.execute(inventory_migration)
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3')"
+            ).fetchone() == (None,)
             # A failed/aborted migration cannot partially change registration policy.
             with admin.transaction(force_rollback=True):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(migration)
                 assert admin.execute(definition).fetchone() != old_definition
             assert admin.execute(definition).fetchone() == old_definition
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.registration_receipt_v2')"
+            ).fetchone() == (None,)
             with admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(migration)
@@ -1145,10 +1222,213 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
             ).fetchone()[0]
             with pytest.raises(psycopg.errors.UndefinedTable):
                 discover_legacy_containment(admin, old_identity[0])
+            receipt_query = (
+                "SELECT catalog FROM gasha_physical_witness.registration_receipt_v2"
+            )
+            receipt = admin.execute(receipt_query).fetchone()
+            for drift in (
+                *registration_drifts,
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ALTER COLUMN recorded_at DROP NOT NULL"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ALTER COLUMN recorded_at SET DEFAULT 'infinity'::timestamptz"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "DROP CONSTRAINT registration_receipt_v2_pkey"
+                ),
+                (
+                    "CREATE INDEX drifted_provenance_index ON "
+                    "gasha_physical_witness.registration_receipt_v2 (recorded_at)"
+                ),
+                "GRANT SELECT ON gasha_physical_witness.registration_receipt_v2 TO PUBLIC",
+                (
+                    "GRANT UPDATE (catalog) ON "
+                    "gasha_physical_witness.registration_receipt_v2 TO PUBLIC"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "DISABLE TRIGGER immutable_registration_receipt"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.registration_receipt_v2 "
+                    "ENABLE REPLICA TRIGGER immutable_registration_receipt"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER validate_disabled_observer_credentials"
+                ),
+                (
+                    "ALTER TABLE gasha_physical_witness.retirement_observers "
+                    "DISABLE TRIGGER validate_retirement_observer"
+                ),
+                (
+                    "ALTER FUNCTION gasha_physical_witness.validate_observer_binding() "
+                    "SET search_path = public"
+                ),
+                (
+                    "GRANT EXECUTE ON FUNCTION "
+                    "gasha_physical_witness.validate_observer_binding() TO PUBLIC"
+                ),
+                "GRANT SELECT ON gasha_physical_witness.retirement_observers TO PUBLIC",
+            ):
+                with admin.transaction(force_rollback=True):
+                    admin.execute(drift)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                        admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        admin.execute(inventory_migration)
+                    assert admin.execute(receipt_query).fetchone() == receipt
+                    assert admin.execute(
+                        "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3'), "
+                        "to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                    ).fetchone() == (None, None)
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.retirement_observers"
+                    ).fetchall() == prior
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}"
+                ).format(owner_name, provisioner_name))
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute(inventory_migration)
+                assert admin.execute(
+                    "SELECT to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                ).fetchone() == (None,)
+                assert admin.execute(receipt_query).fetchone() == receipt
+            with admin.transaction(force_rollback=True):
+                admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                admin.execute(inventory_migration)
+            assert admin.execute(
+                "SELECT to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+            ).fetchone() == (None,)
             with admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(inventory_migration)
             target = [(old_identity[1], legacy, legacy_oid)]
+            # Emulate an already-installed v3 with no provenance receipt.
+            # Use committed DDL so idle-admin runtime entry points are exercised.
+            admin.execute(
+                "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                "RENAME TO unattested_inventory_receipt"
+            )
+            try:
+                with pytest.raises(psycopg.errors.UndefinedTable):
+                    discover_legacy_containment(admin, old_identity[0])
+                with pytest.raises(psycopg.errors.UndefinedTable):
+                    contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute(migration)
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                ).fetchone() == (True,)
+            finally:
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.unattested_inventory_receipt "
+                    "RENAME TO inventory_receipt_v3"
+                )
+            # Committed drift must fail both idle-admin entry points before
+            # credentials or containment observations are changed.
+            for relation, trigger in (
+                ("registration_receipt_v2", "immutable_registration_receipt"),
+                ("inventory_receipt_v3", "immutable_inventory_receipt"),
+                ("legacy_observer_inventory_v3", "immutable_legacy_inventory"),
+                ("legacy_observer_containment_v3", "immutable_legacy_containment"),
+            ):
+                table = sql.Identifier(SCHEMA, relation)
+                guard_name = sql.Identifier(trigger)
+                time_column = sql.Identifier(
+                    "inventoried_at" if relation == "legacy_observer_inventory_v3" else "recorded_at"
+                )
+                primary_key = sql.Identifier(relation + "_pkey")
+                drift_key = sql.Identifier("drifted_provenance_pkey")
+                drift_index = sql.Identifier("drifted_provenance_index")
+                for drift, restore in (
+                    (
+                        sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
+                            table, primary_key, drift_key,
+                        ),
+                        sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
+                            table, drift_key, primary_key,
+                        ),
+                    ),
+                    (
+                        sql.SQL("CREATE INDEX {} ON {} ({})").format(
+                            drift_index, table, time_column,
+                        ),
+                        sql.SQL("DROP INDEX {}").format(
+                            sql.Identifier(SCHEMA, "drifted_provenance_index"),
+                        ),
+                    ),
+                    (
+                        sql.SQL("ALTER TABLE {} ALTER COLUMN {} DROP NOT NULL").format(
+                            table, time_column,
+                        ),
+                        sql.SQL("ALTER TABLE {} ALTER COLUMN {} SET NOT NULL").format(
+                            table, time_column,
+                        ),
+                    ),
+                    (
+                        sql.SQL(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT 'infinity'::timestamptz"
+                        ).format(table, time_column),
+                        sql.SQL(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT clock_timestamp()"
+                        ).format(table, time_column),
+                    ),
+                    (
+                        sql.SQL("GRANT SELECT ON {} TO PUBLIC").format(table),
+                        sql.SQL("REVOKE SELECT ON {} FROM PUBLIC").format(table),
+                    ),
+                    (
+                        sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(table, guard_name),
+                        sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(table, guard_name),
+                    ),
+                ):
+                    admin.execute(drift)
+                    try:
+                        with pytest.raises(PermissionError, match="unverified"):
+                            discover_legacy_containment(admin, old_identity[0])
+                        with pytest.raises(PermissionError, match="unverified"):
+                            contain_unquarantined_legacy_observer(
+                                admin, *old_identity, legacy, legacy_oid,
+                            )
+                        assert admin.execute(
+                            "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                        ).fetchone() == (True,)
+                        assert admin.execute(
+                            "SELECT count(*) FROM "
+                            "gasha_physical_witness.legacy_observer_containment_v3"
+                        ).fetchone() == (0,)
+                    finally:
+                        admin.execute(restore)
+            # An unexpected unique index could suppress the second phase under
+            # an untargeted conflict handler. Attestation must reject it up front.
+            unique_drift = (
+                "CREATE UNIQUE INDEX drifted_legacy_phase ON "
+                "gasha_physical_witness.legacy_observer_containment_v3 "
+                "(installation, generation, witness_started)"
+            )
+            admin.execute(unique_drift)
+            try:
+                with pytest.raises(PermissionError, match="unverified"):
+                    discover_legacy_containment(admin, old_identity[0])
+                with pytest.raises(PermissionError, match="unverified"):
+                    contain_unquarantined_legacy_observer(
+                        admin, *old_identity, legacy, legacy_oid,
+                    )
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                ).fetchone() == (True,)
+                assert admin.execute(
+                    "SELECT count(*) FROM gasha_physical_witness.legacy_observer_containment_v3"
+                ).fetchone() == (0,)
+            finally:
+                admin.execute("DROP INDEX gasha_physical_witness.drifted_legacy_phase")
             assert discover_legacy_containment(admin, old_identity[0]) == target
             assert discover_legacy_containment(admin, identity[0]) == []
             with connect(provisioner) as db, pytest.raises(PermissionError):
@@ -1192,9 +1472,52 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 assert admin.execute(phases).fetchall() == [("credentials_disabled",)]
                 # The established session survived the injected interruption.
                 assert legacy_db.execute("SELECT 1").fetchone() == (1,)
+                # Inject actual PostgreSQL write failures inside the final
+                # transaction, after the runtime catalog check. This is a test
+                # seam, not a claim of independently concurrent DDL.
+                original_record = retirement._record_legacy_phase
+
+                def conflicting_phase(db, installation, generation, started, phase):
+                    if phase == "absence_sampled":
+                        db.execute(unique_drift)
+                    original_record(db, installation, generation, started, phase)
+
+                def suppressed_phase(db, installation, generation, started, phase):
+                    if phase == "absence_sampled":
+                        db.execute("""
+                            CREATE FUNCTION gasha_physical_witness.suppress_phase()
+                            RETURNS trigger LANGUAGE plpgsql AS $fn$
+                            BEGIN RETURN NULL; END;
+                            $fn$
+                        """)
+                        db.execute("""
+                            CREATE TRIGGER suppress_phase
+                            BEFORE INSERT ON gasha_physical_witness.legacy_observer_containment_v3
+                            FOR EACH ROW EXECUTE FUNCTION gasha_physical_witness.suppress_phase()
+                        """)
+                    original_record(db, installation, generation, started, phase)
+
                 with psycopg.connect(DSN, autocommit=True) as recovery:
                     assert discover_legacy_containment(recovery, old_identity[0]) == target
                     generation, login, pinned_oid = target[0]
+                    for injected, error, message in (
+                        (conflicting_phase, psycopg.errors.UniqueViolation, "drifted_legacy_phase"),
+                        (suppressed_phase, PermissionError, "missing durable"),
+                    ):
+                        with monkeypatch.context() as patch:
+                            patch.setattr(retirement, "_record_legacy_phase", injected)
+                            with pytest.raises(error, match=message):
+                                contain_unquarantined_legacy_observer(
+                                    recovery, old_identity[0], generation, login, pinned_oid,
+                                )
+                        assert admin.execute(phases).fetchall() == [("credentials_disabled",)]
+                        assert admin.execute(
+                            "SELECT rolcanlogin, rolpassword IS NULL FROM pg_authid WHERE oid = %s",
+                            (legacy_oid,),
+                        ).fetchone() == (False, True)
+                        assert discover_legacy_containment(recovery, old_identity[0]) == target
+                        with pytest.raises(psycopg.OperationalError):
+                            connect(legacy).close()
                     contain_unquarantined_legacy_observer(
                         recovery, old_identity[0], generation, login, pinned_oid,
                     )
