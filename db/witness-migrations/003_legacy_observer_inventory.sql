@@ -32,6 +32,22 @@ BEGIN
 END;
 $guard$;
 LOCK TABLE gasha_physical_witness.retirement_observers IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE gasha_physical_witness.attempt_quarantine_v1 IN SHARE MODE;
+-- The protected owner is intentionally not BYPASSRLS. Never permit a
+-- filtered scan to become immutable evidence, even if catalog flags match.
+SET LOCAL row_security = off;
+DO $unfiltered$
+BEGIN
+    IF (SELECT count(*) FROM pg_catalog.pg_class c
+        WHERE c.oid IN (
+            'gasha_physical_witness.retirement_observers'::regclass,
+            'gasha_physical_witness.attempt_quarantine_v1'::regclass
+        ) AND c.relkind = 'r' AND c.relpersistence = 'p'
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) <> 2 THEN
+        RAISE EXCEPTION 'unfiltered legacy inventory sources required' USING ERRCODE = '42501';
+    END IF;
+END;
+$unfiltered$;
 
 DO $v3$
 BEGIN
@@ -54,7 +70,6 @@ BEGIN
     END IF;
 END;
 $v3$;
-LOCK TABLE gasha_physical_witness.attempt_quarantine_v1 IN SHARE MODE;
 
 CREATE TABLE gasha_physical_witness.legacy_observer_inventory_v3 (
     installation uuid NOT NULL,
@@ -124,7 +139,10 @@ SELECT 3, catalog, 'gasha_physical_witness.legacy_observer_inventory_v3'::regcla
         ),
         gasha_physical_witness.legacy_relation_shape(
             'gasha_physical_witness.legacy_observer_containment_v3'::regclass
-        )
+        ),
+        -- This marker is written only at creation, never by upgrading an
+        -- existing receipt whose inventory may already be incomplete.
+        'complete_unfiltered_inventory_v1'::text
     )
 FROM gasha_physical_witness.registration_receipt_v2 WHERE version = 2;
 CREATE TRIGGER immutable_inventory_receipt

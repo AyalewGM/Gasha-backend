@@ -55,6 +55,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_class c
         WHERE c.oid = registration AND c.relkind = 'r' AND c.relpersistence = 'p'
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
     ) OR (SELECT count(*) FROM pg_catalog.pg_attribute a
           WHERE a.attrelid = registration AND a.attnum > 0 AND NOT a.attisdropped) <> 3
        OR (SELECT count(*) FROM pg_catalog.pg_attribute a
