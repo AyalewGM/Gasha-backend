@@ -3,6 +3,11 @@
 -- No role changes, historical backfill, terminal outcomes or admission authority.
 DO $guard$
 BEGIN
+    -- A transaction-wide snapshot can omit a registration committed before
+    -- the inventory locks. Require fresh statement snapshots under the locks.
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'legacy inventory requires read committed' USING ERRCODE = '22023';
+    END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_namespace n
         JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
@@ -142,7 +147,7 @@ SELECT 3, catalog, 'gasha_physical_witness.legacy_observer_inventory_v3'::regcla
         ),
         -- This marker is written only at creation, never by upgrading an
         -- existing receipt whose inventory may already be incomplete.
-        'complete_unfiltered_inventory_v1'::text
+        'complete_unfiltered_read_committed_inventory_v1'::text
     )
 FROM gasha_physical_witness.registration_receipt_v2 WHERE version = 2;
 CREATE TRIGGER immutable_inventory_receipt

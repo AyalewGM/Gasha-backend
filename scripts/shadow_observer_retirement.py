@@ -121,7 +121,7 @@ def _require_legacy_inventory_provenance(db):
                   gasha_physical_witness.legacy_relation_shape(
                       'gasha_physical_witness.legacy_observer_containment_v3'::regclass
                   ),
-                  'complete_unfiltered_inventory_v1'::text
+                  'complete_unfiltered_read_committed_inventory_v1'::text
               )
           AND gasha_physical_witness.protected_legacy_relation(
               'gasha_physical_witness.registration_receipt_v2'::regclass,
