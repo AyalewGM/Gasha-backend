@@ -1025,12 +1025,14 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
         provision_disabled_observer,
     )
 
-    owner, provisioner, gateway, old_gateway, legacy, active, observer = (
-        "v2_" + uuid4().hex[:16] for _ in range(7)
-    )
+    (
+        owner, provisioner, gateway, old_gateway, legacy, active, observer,
+        concurrent_gateway, concurrent_observer,
+    ) = ("v2_" + uuid4().hex[:16] for _ in range(9))
     password = uuid4().hex
     identity = (str(uuid4()), str(uuid4()))
     old_identity = (str(uuid4()), str(uuid4()))
+    concurrent_identity = (str(uuid4()), str(uuid4()))
     binding = (
         "INSERT INTO gasha_physical_witness.retirement_observers "
         "(installation, generation, login_oid) SELECT %s, %s, oid "
@@ -1052,7 +1054,7 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
         try:
             admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(owner)))
             created.append(owner)
-            for login in (provisioner, gateway, old_gateway, legacy, active):
+            for login in (provisioner, gateway, old_gateway, legacy, active, concurrent_gateway):
                 admin.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                     sql.Identifier(login), sql.Literal(password),
                 ))
@@ -1082,7 +1084,10 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 "provision(name,uuid,uuid,integer,inet,integer,inet) TO {}"
             ).format(sql.Identifier(provisioner)))
             with connect(provisioner) as db:
-                for login, target, port in ((gateway, identity, 5432), (old_gateway, old_identity, 5433)):
+                for login, target, port in (
+                    (gateway, identity, 5432), (old_gateway, old_identity, 5433),
+                    (concurrent_gateway, concurrent_identity, 5434),
+                ):
                     db.execute(
                         "SELECT gasha_physical_witness.provision(%s,%s,%s,2,"
                         "'127.0.0.1',%s,'127.0.0.1')",
@@ -1189,6 +1194,29 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                     assert admin.execute(
                         "SELECT * FROM gasha_physical_witness.retirement_observers"
                     ).fetchall() == prior
+            # A forced policy can hide an existing row even from the protected
+            # owner. Prove that precondition, then refuse to attest it.
+            with admin.transaction(force_rollback=True):
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.retirement_observers ENABLE ROW LEVEL SECURITY; "
+                    "ALTER TABLE gasha_physical_witness.retirement_observers FORCE ROW LEVEL SECURITY"
+                )
+                with admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute("SET LOCAL row_security = on")
+                    assert admin.execute(
+                        "SELECT * FROM gasha_physical_witness.retirement_observers"
+                    ).fetchall() == []
+                    admin.execute("RESET ROLE")
+                assert admin.execute(
+                    "SELECT * FROM gasha_physical_witness.retirement_observers"
+                ).fetchall() == prior
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                    admin.execute(migration)
+                assert admin.execute(
+                    "SELECT to_regclass('gasha_physical_witness.registration_receipt_v2')"
+                ).fetchone() == (None,)
             # Base + v1 has the named trigger, but no transactional v2 receipt.
             with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
@@ -1226,6 +1254,58 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 "SELECT catalog FROM gasha_physical_witness.registration_receipt_v2"
             )
             receipt = admin.execute(receipt_query).fetchone()
+            # Two stale snapshots predate a valid disabled registration committed
+            # on the independent admin connection. Neither may attest inventory.
+            registered = (
+                "SELECT login_oid FROM gasha_physical_witness.retirement_observers "
+                "WHERE installation = %s AND generation = %s"
+            )
+            with (
+                psycopg.connect(DSN, autocommit=True) as stale,
+                psycopg.connect(DSN, autocommit=True) as serial,
+                stale.transaction(), serial.transaction(),
+            ):
+                stale.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                serial.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                for db in (stale, serial):
+                    assert db.execute(registered, concurrent_identity).fetchone() is None
+                concurrent_oid = provision_disabled_observer(
+                    admin, *concurrent_identity, concurrent_observer,
+                )
+                created.append(concurrent_observer)
+                assert admin.execute(registered, concurrent_identity).fetchone() == (concurrent_oid,)
+                for db in (stale, serial):
+                    assert db.execute(registered, concurrent_identity).fetchone() is None
+                    with pytest.raises(
+                        psycopg.errors.InvalidParameterValue,
+                        match="legacy inventory requires read committed",
+                    ), db.transaction():
+                        db.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                        db.execute(inventory_migration)
+                assert admin.execute(receipt_query).fetchone() == receipt
+                assert admin.execute(
+                    "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3'), "
+                    "to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                ).fetchone() == (None, None)
+            prior = admin.execute(
+                "SELECT * FROM gasha_physical_witness.retirement_observers"
+            ).fetchall()
+            # Both inputs must be unfiltered, including quarantine, which was
+            # not part of the v2 registration catalog receipt.
+            for relation in ("retirement_observers", "attempt_quarantine_v1"):
+                for clause in ("ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY"):
+                    with admin.transaction(force_rollback=True):
+                        admin.execute(sql.SQL("ALTER TABLE {} " + clause).format(
+                            sql.Identifier(SCHEMA, relation),
+                        ))
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                            admin.execute(sql.SQL("SET LOCAL ROLE {}").format(owner_name))
+                            admin.execute(inventory_migration)
+                        assert admin.execute(receipt_query).fetchone() == receipt
+                        assert admin.execute(
+                            "SELECT to_regclass('gasha_physical_witness.legacy_observer_inventory_v3'), "
+                            "to_regclass('gasha_physical_witness.inventory_receipt_v3')"
+                        ).fetchone() == (None, None)
             for drift in (
                 *registration_drifts,
                 (
@@ -1309,6 +1389,77 @@ def test_v2_disabled_registration_under_protected_owner(monkeypatch):
                 admin.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(owner)))
                 admin.execute(inventory_migration)
             target = [(old_identity[1], legacy, legacy_oid)]
+            assert discover_legacy_containment(admin, old_identity[0]) == target
+            assert discover_legacy_containment(admin, concurrent_identity[0]) == [
+                (concurrent_identity[1], concurrent_observer, concurrent_oid),
+            ]
+            # Simulate an older, incomplete immutable v3 and its original
+            # three-element receipt. Only the disposable fixture is mutated.
+            inventory_row = admin.execute(
+                "SELECT * FROM gasha_physical_witness.legacy_observer_inventory_v3 "
+                "WHERE installation = %s AND generation = %s", old_identity,
+            ).fetchone()
+            with admin.transaction():
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.legacy_observer_inventory_v3 "
+                    "DISABLE TRIGGER immutable_legacy_inventory"
+                )
+                admin.execute(
+                    "DELETE FROM gasha_physical_witness.legacy_observer_inventory_v3 "
+                    "WHERE installation = %s AND generation = %s", old_identity,
+                )
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.legacy_observer_inventory_v3 "
+                    "ENABLE TRIGGER immutable_legacy_inventory"
+                )
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                    "DISABLE TRIGGER immutable_inventory_receipt"
+                )
+                admin.execute(
+                    "UPDATE gasha_physical_witness.inventory_receipt_v3 "
+                    "SET provenance_shape = provenance_shape - 3"
+                )
+                admin.execute(
+                    "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                    "ENABLE TRIGGER immutable_inventory_receipt"
+                )
+            try:
+                with pytest.raises(PermissionError, match="unverified legacy inventory"):
+                    discover_legacy_containment(admin, old_identity[0])
+                with pytest.raises(PermissionError, match="unverified legacy inventory"):
+                    contain_unquarantined_legacy_observer(admin, *old_identity, legacy, legacy_oid)
+                assert admin.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE oid = %s", (legacy_oid,),
+                ).fetchone() == (True,)
+            finally:
+                with admin.transaction():
+                    admin.execute(
+                        "ALTER TABLE gasha_physical_witness.legacy_observer_inventory_v3 "
+                        "DISABLE TRIGGER immutable_legacy_inventory"
+                    )
+                    admin.execute(
+                        "INSERT INTO gasha_physical_witness.legacy_observer_inventory_v3 "
+                        "VALUES (%s,%s,%s,%s,%s)", inventory_row,
+                    )
+                    admin.execute(
+                        "ALTER TABLE gasha_physical_witness.legacy_observer_inventory_v3 "
+                        "ENABLE TRIGGER immutable_legacy_inventory"
+                    )
+                    admin.execute(
+                        "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                        "DISABLE TRIGGER immutable_inventory_receipt"
+                    )
+                    admin.execute(
+                        "UPDATE gasha_physical_witness.inventory_receipt_v3 SET provenance_shape = "
+                        "provenance_shape || "
+                        "jsonb_build_array('complete_unfiltered_read_committed_inventory_v1'::text)"
+                    )
+                    admin.execute(
+                        "ALTER TABLE gasha_physical_witness.inventory_receipt_v3 "
+                        "ENABLE TRIGGER immutable_inventory_receipt"
+                    )
+            assert discover_legacy_containment(admin, old_identity[0]) == target
             # Emulate an already-installed v3 with no provenance receipt.
             # Use committed DDL so idle-admin runtime entry points are exercised.
             admin.execute(

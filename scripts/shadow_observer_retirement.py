@@ -86,6 +86,8 @@ def provision_disabled_observer(db, installation, generation, login):
 def _require_legacy_inventory_provenance(db):
     # Missing receipts are errors, never an empty legacy inventory.
     db.execute("LOCK TABLE gasha_physical_witness.retirement_observers IN SHARE MODE")
+    db.execute("LOCK TABLE gasha_physical_witness.attempt_quarantine_v1 IN SHARE MODE")
+    db.execute("SET LOCAL row_security = off")
     db.execute(
         "LOCK TABLE gasha_physical_witness.registration_receipt_v2, "
         "gasha_physical_witness.inventory_receipt_v3, "
@@ -100,6 +102,12 @@ def _require_legacy_inventory_provenance(db):
         SELECT 1 FROM gasha_physical_witness.inventory_receipt_v3 i
         JOIN gasha_physical_witness.registration_receipt_v2 r ON r.version = 2
         WHERE i.version = 3 AND i.registration_catalog = r.catalog
+          AND (SELECT count(*) FROM pg_catalog.pg_class c
+               WHERE c.oid IN (
+                   'gasha_physical_witness.retirement_observers'::regclass,
+                   'gasha_physical_witness.attempt_quarantine_v1'::regclass
+               ) AND c.relkind = 'r' AND c.relpersistence = 'p'
+                 AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity) = 2
           AND r.catalog = gasha_physical_witness.registration_catalog_v2()
           AND i.inventory_oid = 'gasha_physical_witness.legacy_observer_inventory_v3'::regclass::oid
           AND i.containment_oid = 'gasha_physical_witness.legacy_observer_containment_v3'::regclass::oid
@@ -112,7 +120,8 @@ def _require_legacy_inventory_provenance(db):
                   ),
                   gasha_physical_witness.legacy_relation_shape(
                       'gasha_physical_witness.legacy_observer_containment_v3'::regclass
-                  )
+                  ),
+                  'complete_unfiltered_read_committed_inventory_v1'::text
               )
           AND gasha_physical_witness.protected_legacy_relation(
               'gasha_physical_witness.registration_receipt_v2'::regclass,
